@@ -497,7 +497,8 @@ long meminfo_kb(const std::string& name) {
 // VmallocUsed before and after 4 GiB. The least of three, because other processes share the counter.
 void runtime_term() {
   size_t free = 0, total = 0;
-  if (gpu::own_memory(&free, &total) == gpu::kSuccess && total) return;
+  const char* why = nullptr;
+  if (gpu::own_memory(&free, &total, &why) == gpu::kSuccess && total) return;
   const size_t block = size_t(4) << 30, none = advisor::Glm53StageModel::runtime_bytes(0);
   const long planned = long((advisor::Glm53StageModel::runtime_bytes(block) - none) >> 20);
   void* first = nullptr;  // the context's own allocations come with it

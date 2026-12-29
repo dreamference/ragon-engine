@@ -51,12 +51,9 @@ class StageLease {
 };
 StageMemory sample() {
 #if defined(_WIN32) && defined(RAGON_BACKEND_HIP)
-  return windows_memory([](long* f, long* t) {
-    size_t free, total;
-    packed_check(gpu::own_memory(&free, &total));
-    *f = static_cast<long>(free >> 20);
-    *t = static_cast<long>(total >> 20);
-  });
+  const StageMemory memory = windows_memory();
+  if (memory.unread) throw std::runtime_error(memory.unread);
+  return memory;
 #else
   throw std::runtime_error("packed stage admission requires Windows DXGI on the AMD adapter");
 #endif
@@ -77,7 +74,8 @@ std::string machine_identity() {
 size_t shared_usage() {
 #if defined(_WIN32) && defined(RAGON_BACKEND_HIP)
   size_t bytes;
-  packed_check(gpu::shared_usage(&bytes));
+  const char* why;
+  if (gpu::shared_usage(&bytes, &why) != gpu::kSuccess) throw std::runtime_error(why);
   return bytes;
 #else
   throw std::runtime_error("packed stage admission requires a shared-segment reading");

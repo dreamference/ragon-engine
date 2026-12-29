@@ -100,16 +100,6 @@ size_t Glm53StageModel::plan_bytes(const std::string& dir, int first, int last, 
 
 size_t Glm53StageModel::runtime_bytes(size_t device) { return gpu::runtime_bytes(device); }
 
-#ifdef _WIN32
-void Glm53StageModel::dedicated_memory(long* free_mb, long* total_mb) {
-  size_t free = 0, total = 0;
-  *free_mb = *total_mb = -1;
-  if (gpu::own_memory(&free, &total) != gpu::kSuccess || !total) return;
-  *free_mb = static_cast<long>(free >> 20);
-  *total_mb = static_cast<long>(total >> 20);
-}
-#endif
-
 Glm53StageModel::~Glm53StageModel() {
   for (auto& [id, s] : sessions_) m_->close_session(*s);
   for (auto& s : idle_) m_->close_session(*s);

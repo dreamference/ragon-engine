@@ -9,16 +9,3 @@
 #define _WIN32 1
 #include "../../../src/backend/hip/mem_info.cpp"
 #undef _WIN32
-
-#include "advisor/glm53_stage.hpp"
-
-namespace ragon::advisor {
-// As in src/advisor/glm53_stage.cu, which needs a GPU compiler.
-void Glm53StageModel::dedicated_memory(long* free_mb, long* total_mb) {
-  size_t free = 0, total = 0;
-  *free_mb = *total_mb = -1;
-  if (gpu::own_memory(&free, &total) != gpu::kSuccess || !total) return;
-  *free_mb = static_cast<long>(free >> 20);
-  *total_mb = static_cast<long>(total >> 20);
-}
-}  // namespace ragon::advisor

@@ -54,20 +54,21 @@ inline Error get_device(int* d) { return hipGetDevice(d); }
 // free = the adapter's local budget less its current usage, total = the budget (backend/hip/mem_info.cpp).
 Error mem_info(size_t* free_b, size_t* total_b);
 // What this process holds in memory the device shares with the host, on the device's adapter, 0 when it holds none. An
-// error when it cannot be read; *bytes is then 0 and no reading.
-Error shared_usage(size_t* bytes);
+// error when it cannot be read; *bytes is then 0 and no reading, and *why says the cause as own_memory's does.
+Error shared_usage(size_t* bytes, const char** why);
 // The device's own memory, which is not the host's: on an integrated GPU with a carve-out its dedicated segment, which
 // the device's allocations take first (total = DXGI's dedicated video memory, free = total less what every process
 // holds there, 65,360 MB on a 64 GiB carve-out). An error when one of the two readings fails; total is then the size if
 // that was read, else 0, and free 0. hipMemGetInfo and the budget above count shared memory too and are per process, so
-// neither is it.
-Error own_memory(size_t* free_b, size_t* total_b);
+// neither is it. *why: the cause of an error in words that last as long as the process, for the caller to say where it
+// says things; null when there are none.
+Error own_memory(size_t* free_b, size_t* total_b, const char** why);
 #else
 inline Error mem_info(size_t* free_b, size_t* total_b) { return hipMemGetInfo(free_b, total_b); }
 // The device's own memory: the amdgpu driver's VRAM of the device's PCI function, on an integrated GPU the carve-out
 // the firmware reserves (64 GiB on a 128 GB Strix Halo, which MemTotal leaves out), total less what every process
-// holds there (backend/hip/mem_info.cpp), and errors as on Windows.
-Error own_memory(size_t* free_b, size_t* total_b);
+// holds there (backend/hip/mem_info.cpp), and errors as on Windows, without words.
+Error own_memory(size_t* free_b, size_t* total_b, const char** why);
 #endif
 // What the runtime takes of the host's memory beside `device` bytes of allocations: not measured here, so not planned.
 inline size_t runtime_bytes(size_t /*device*/) { return 0; }

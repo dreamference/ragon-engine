@@ -24,7 +24,6 @@ class Glm53StageModel final : public StageModel {
     for (int layer = first; layer <= last; ++layer)
       checkpoint.get("model.language_model.layers." + std::to_string(layer) + ".fixture");
   }
-  static void dedicated_memory(long* free_mb, long* total_mb);  // windows/own_memory.cpp
   static void check_split(int layers, const std::vector<int>& cuts, int stage, int first, int last) {
     const auto slice = glm53_stages(layers, cuts).at(stage);
     if (slice.layer_begin != first || slice.layer_end != last + 1) throw std::invalid_argument("fixture split");

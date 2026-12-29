@@ -108,7 +108,7 @@ void check_dedicated_usage(StageMemory memory, size_t planned) {
       return true;
     });
   };
-  // As Glm53StageModel::dedicated_memory reports it: an unreadable usage leaves -1 for both.
+  // As windows_memory reports it: an unreadable usage leaves -1 for both.
   auto admit = [&](long long used) {
     const long total = used < 0 ? -1 : 98304;
     PackedPressure{}.admit({memory.host_mb, used < 0 ? -1 : total - long(used / mib), memory.commit_mb, true, total,

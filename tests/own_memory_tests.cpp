@@ -51,24 +51,25 @@ int main() {
     return 1;
   }
   int failures = 0;
+  const char* why = nullptr;
   size_t free_b = 0, total_b = 0;
-  if (ragon::gpu::own_memory(&free_b, &total_b) != ragon::gpu::kSuccess || !total_b || free_b > total_b) {
-    std::printf("FAIL a service's account: the GPU's own memory is unreadable\n");
+  if (ragon::gpu::own_memory(&free_b, &total_b, &why) != ragon::gpu::kSuccess || !total_b || free_b > total_b) {
+    std::printf("FAIL a service's account: the GPU's own memory is unreadable (%s)\n", why ? why : "no cause given");
     ++failures;
   }
   // Pinned host memory is shared memory of this process: 64 MiB of it must show, so a reading that is always 0 fails.
   constexpr size_t pinned = size_t(64) << 20;
   size_t shared_before = 0, shared_after = 0;
   void* block = nullptr;
-  if (ragon::gpu::shared_usage(&shared_before) != ragon::gpu::kSuccess) {
-    std::printf("FAIL a service's account: this process's shared GPU memory is unreadable\n");
+  if (ragon::gpu::shared_usage(&shared_before, &why) != ragon::gpu::kSuccess) {
+    std::printf("FAIL a service's account: this process's shared GPU memory is unreadable (%s)\n", why);
     ++failures;
   }
   if (ragon::gpu::host_alloc(&block, pinned, ragon::gpu::kHostAllocDefault) != ragon::gpu::kSuccess) {
     std::printf("FAIL no pinned memory\n");
     ++failures;
   }
-  if (ragon::gpu::shared_usage(&shared_after) != ragon::gpu::kSuccess || shared_after < shared_before + pinned) {
+  if (ragon::gpu::shared_usage(&shared_after, &why) != ragon::gpu::kSuccess || shared_after < shared_before + pinned) {
     std::printf("FAIL a service's account: 64 MiB pinned, shared memory %zu MiB before and %zu after\n",
                 shared_before >> 20, shared_after >> 20);
     ++failures;
@@ -76,7 +77,7 @@ int main() {
   RevertToSelf();
   CloseHandle(token);
   size_t shared_own = 0;
-  if (ragon::gpu::shared_usage(&shared_own) != ragon::gpu::kSuccess || shared_own != shared_after) {
+  if (ragon::gpu::shared_usage(&shared_own, &why) != ragon::gpu::kSuccess || shared_own != shared_after) {
     std::printf("FAIL this account reads %zu bytes of shared memory, a service's account %zu\n", shared_own,
                 shared_after);
     ++failures;
@@ -88,7 +89,7 @@ int main() {
   std::printf("shared memory with 64 MiB pinned: %zu MiB as a service's account (%zu before), %zu as this one\n",
               shared_after >> 20, shared_before >> 20, shared_own >> 20);
   size_t free_own = 0, total_own = 0;
-  if (ragon::gpu::own_memory(&free_own, &total_own) != ragon::gpu::kSuccess || total_own != total_b) {
+  if (ragon::gpu::own_memory(&free_own, &total_own, &why) != ragon::gpu::kSuccess || total_own != total_b) {
     std::printf("FAIL this account reads %zu MiB, a service's account %zu\n", total_own >> 20, total_b >> 20);
     ++failures;
   }

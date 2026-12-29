@@ -644,7 +644,7 @@ void test_watchdog_reads() {
   long seen = -2;
   int calls = 0;
   {
-    MemoryWatchdog w(path, kFloorMb, 10ms, [&](long mb) {
+    MemoryWatchdog w(path, kFloorMb, 10ms, [&](long mb, const char*) {
       std::lock_guard<std::mutex> l(m);
       seen = mb, ++calls;
       cv.notify_all();
@@ -672,7 +672,7 @@ void test_watchdog_skips_unreadable() {
   const std::string path = temp_path("missing");
   int calls = 0;
   {
-    MemoryWatchdog w(path, kFloorMb, 10ms, [&](long) { ++calls; });
+    MemoryWatchdog w(path, kFloorMb, 10ms, [&](long, const char*) { ++calls; });
     std::this_thread::sleep_for(100ms);
   }
   expect(calls == 0, "an unreadable meminfo: no call, and the watchdog stops with its owner");

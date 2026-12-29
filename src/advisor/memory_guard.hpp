@@ -103,6 +103,7 @@ struct StageMemory {
   long boost_mb = 0;  // the kernel's raise of the low watermarks, which lowers host_mb or adds to cold_mb (start_memory)
   long parked_mb = 0;  // free pages in the kernel's lists per CPU, not in host_mb (start_memory)
   bool cpu_lists = false;  // the kernel keeps such lists (Linux): a stage plans for their growth (lists_grow_mb)
+  const char* unread = nullptr;  // why the adapter gave no reading (gpu::own_memory), for whoever says the consequence
 
   // Why a dedicated box cannot hold any stage: a reading is missing or contradicts another, or the segment is below
   // 98,048 MiB. Empty otherwise.
@@ -235,16 +236,18 @@ struct StageMemoryPolicy {
         pause();
         memory = sample();
       }
-      const std::string why = memory.refusal(planned);
-      return why.empty() || waited == 0 ? why : why + " The start waited " + std::to_string(waited) + " s for that.";
+      std::string why = memory.refusal(planned);
+      if (why.empty()) return why;
+      if (memory.unread) why += std::string(" (") + memory.unread + ")";
+      return waited == 0 ? why : why + " The start waited " + std::to_string(waited) + " s for that.";
     }
     if (memory.host_mb < 0) return "Darwin memory pressure or unavailable memory reading";
     return refuse_load(memory.host_mb, planned, kMacHeadroomMb);
   }
 
   // The watchdog's reading. An unknown dedicated or commit counter cannot establish headroom during loading.
-  long available_mb() const {
-    const StageMemory memory = sample();
+  long available_mb() const { return available_mb(sample()); }
+  static long available_mb(const StageMemory& memory) {
     const long available = memory.available_mb();
     return memory.dedicated && available < 0 ? 0L : available;
   }
@@ -284,7 +287,8 @@ inline StageMemoryPolicy stage_memory_policy() {
 // unreadable runtime sample. The Mac chain defers on pressure, a failed read or low headroom.
 class MemoryWatchdog {
  public:
-  using OnLow = std::function<void(long avail_mb)>;
+  // `unread`: why the adapter gave no reading (StageMemory), or null.
+  using OnLow = std::function<void(long avail_mb, const char* unread)>;
 
   explicit MemoryWatchdog(std::string path = kMeminfo, long floor_mb = kFloorMb,
                           std::chrono::milliseconds period = std::chrono::milliseconds(100), OnLow on_low = exit_low)
@@ -307,10 +311,11 @@ class MemoryWatchdog {
   MemoryWatchdog& operator=(const MemoryWatchdog&) = delete;
 
   // One line on stderr, if somebody reads it, then exit code kLowMemoryExit (last_words.hpp).
-  static void exit_low(long avail_mb) {
+  static void exit_low(long avail_mb, const char* unread) {
     last_words("memory guard: MemAvailable " + std::to_string(avail_mb) + " MiB is below the " + std::to_string(kFloorMb) +
                    " MiB floor; the stage exits (code " + std::to_string(kLowMemoryExit) +
-                   ") before the box's OOM killer picks another process\n",
+                   ") before the box's OOM killer picks another process" +
+                   (unread ? std::string(" (") + unread + ")\n" : "\n"),
                kLowMemoryExit);
   }
 
@@ -320,7 +325,7 @@ class MemoryWatchdog {
     thread_ = std::thread([this] { run(); });
   }
 
-  static void exit_mac_low(long available) {
+  static void exit_mac_low(long available, const char*) {
     last_words(available < 0
                    ? std::string("memory guard: Darwin memory pressure or unavailable memory reading; deferring stage\n")
                    : "memory guard: " + std::to_string(available) + " MiB available, below 16 GiB; deferring stage\n",
@@ -330,10 +335,11 @@ class MemoryWatchdog {
   void run() {
     std::unique_lock<std::mutex> l(m_);
     while (!stop_) {
-      const long avail = policy_.available_mb();
+      const StageMemory memory = policy_.sample();
+      const long avail = policy_.available_mb(memory);
       if (avail < floor_mb_ && (policy_.mac_chain || avail >= 0)) {
         l.unlock();
-        on_low_(avail);
+        on_low_(avail, memory.unread);
         return;
       }
       cv_.wait_for(l, period_, [this] { return stop_; });

@@ -4,11 +4,18 @@
 #include <psapi.h>
 
 #include "advisor/memory_guard.hpp"
+#include "backend/runtime.hpp"
+
 namespace ragon::advisor {
-inline StageMemory windows_memory(void (*adapter)(long*, long*)) {
+// What a stage's Windows box has now. The adapter's memory stays unknown (-1) when it cannot be read.
+inline StageMemory windows_memory() {
   StageMemory memory{-1};
   memory.dedicated = true;
-  adapter(&memory.dedicated_mb, &memory.dedicated_total_mb);
+  size_t free = 0, total = 0;
+  if (gpu::own_memory(&free, &total, &memory.unread) == gpu::kSuccess && total) {
+    memory.dedicated_mb = static_cast<long>(free >> 20);
+    memory.dedicated_total_mb = static_cast<long>(total >> 20);
+  }
 
   MEMORYSTATUSEX host{};
   host.dwLength = sizeof(host);

@@ -2,7 +2,8 @@
 // runs on, found by its LUID; gpu::own_memory on Linux from the amdgpu driver's counters (at the end). mem_info is the DXGI budget: hipMemGetInfo reports the carve-out plus shared memory under WDDM and
 // over-reports what the process may use (AMD §1.1); the budget (IDXGIAdapter3::QueryVideoMemoryInfo, local segment)
 // is what the OS lets this process keep resident. No silent fallback: an adapter that cannot be found or queried is
-// an error.
+// an error. own_memory and shared_usage hand its cause to their caller and write nothing: a stage of the advisor reads
+// them at its start and every 100 ms, and a write to a full stderr that nobody reads would hold it for good.
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -24,26 +25,31 @@
 namespace ragon::gpu {
 namespace {
 
-// The DXGI adapter of the current HIP device and its LUID, or an error (said on stderr).
-Error find_adapter(IDXGIAdapter3** adapter, LUID* luid_out) {
+// The error of a reading that failed in Windows and not in the HIP runtime, with its cause.
+Error unread(const char** why, const char* cause) {
+  *why = cause;
+  return hipErrorUnknown;
+}
+
+// The DXGI adapter of the current HIP device and its LUID, or an error and in *why its cause.
+Error find_adapter(IDXGIAdapter3** adapter, LUID* luid_out, const char** why) {
   int dev = 0;
-  if (Error e = hipGetDevice(&dev); e != hipSuccess) return e;
   hipDeviceProp_t prop{};
-  if (Error e = hipGetDeviceProperties(&prop, dev); e != hipSuccess) return e;
+  Error e = hipGetDevice(&dev);
+  if (e == hipSuccess) e = hipGetDeviceProperties(&prop, dev);
+  if (e != hipSuccess) {
+    *why = hipGetErrorString(e);
+    return e;
+  }
   LUID luid{};
   static_assert(sizeof(luid) == sizeof(prop.luid));
   std::memcpy(&luid, prop.luid, sizeof(luid));
   IDXGIFactory4* factory = nullptr;
-  if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory)))) {
-    std::fprintf(stderr, "memory info: no DXGI factory\n");
-    return hipErrorUnknown;
-  }
+  if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory4), reinterpret_cast<void**>(&factory))))
+    return unread(why, "memory info: no DXGI factory");
   const HRESULT found = factory->EnumAdapterByLuid(luid, __uuidof(IDXGIAdapter3), reinterpret_cast<void**>(adapter));
   factory->Release();
-  if (FAILED(found)) {
-    std::fprintf(stderr, "memory info: no DXGI adapter with the HIP device's LUID\n");
-    return hipErrorUnknown;
-  }
+  if (FAILED(found)) return unread(why, "memory info: no DXGI adapter with the HIP device's LUID");
   *luid_out = luid;
   return hipSuccess;
 }
@@ -84,10 +90,15 @@ bool read_segments(LUID luid, bool own_process, Visit visit) {
 
 }  // namespace
 
+// Only ragon-serve's engine asks for it, and it says its own messages on stderr: so does this.
 Error mem_info(size_t* free_b, size_t* total_b) {
   IDXGIAdapter3* adapter = nullptr;
   LUID luid{};
-  if (Error e = find_adapter(&adapter, &luid); e != hipSuccess) return e;
+  const char* why = nullptr;
+  if (Error e = find_adapter(&adapter, &luid, &why); e != hipSuccess) {
+    std::fprintf(stderr, "%s\n", why);
+    return e;
+  }
   DXGI_QUERY_VIDEO_MEMORY_INFO info{};
   const HRESULT queried = adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info);
   adapter->Release();
@@ -100,42 +111,36 @@ Error mem_info(size_t* free_b, size_t* total_b) {
   return hipSuccess;
 }
 
-Error shared_usage(size_t* bytes) {
+Error shared_usage(size_t* bytes, const char** why) {
   *bytes = 0;
+  *why = nullptr;
   IDXGIAdapter3* adapter = nullptr;
   LUID luid{};
-  if (Error e = find_adapter(&adapter, &luid); e != hipSuccess) return e;
+  if (Error e = find_adapter(&adapter, &luid, why); e != hipSuccess) return e;
   adapter->Release();
   const auto used = process_shared_usage([&](auto visit) { return read_segments(luid, true, visit); });
-  if (used < 0) {
-    std::fprintf(stderr, "memory info: this process's shared GPU memory is unreadable\n");
-    return hipErrorUnknown;
-  }
+  if (used < 0) return unread(why, "memory info: this process's shared GPU memory is unreadable");
   *bytes = static_cast<size_t>(used);
   return hipSuccess;
 }
 
 // own_memory: the adapter's dedicated video memory (a carve-out's size, or the 512 MB to 2 GB an integrated GPU keeps
 // when it borrows host memory) less what every process holds in it now (own_memory_readings).
-Error own_memory(size_t* free_b, size_t* total_b) {
+Error own_memory(size_t* free_b, size_t* total_b, const char** why) {
   *free_b = *total_b = 0;
+  *why = nullptr;
   IDXGIAdapter3* adapter = nullptr;
   LUID luid{};
-  if (Error e = find_adapter(&adapter, &luid); e != hipSuccess) return e;
+  if (Error e = find_adapter(&adapter, &luid, why); e != hipSuccess) return e;
   DXGI_ADAPTER_DESC1 desc{};
   const HRESULT described = adapter->GetDesc1(&desc);
   adapter->Release();
-  if (FAILED(described)) {
-    std::fprintf(stderr, "memory info: the DXGI adapter description failed\n");
-    return hipErrorUnknown;
-  }
+  if (FAILED(described)) return unread(why, "memory info: the DXGI adapter description failed");
   const auto usage = [&] {
     return adapter_dedicated_usage([&](auto visit) { return read_segments(luid, false, visit); });
   };
-  if (!own_memory_readings(static_cast<long long>(desc.DedicatedVideoMemory), usage, free_b, total_b)) {
-    std::fprintf(stderr, "memory info: the adapter's dedicated usage is unreadable\n");
-    return hipErrorUnknown;
-  }
+  if (!own_memory_readings(static_cast<long long>(desc.DedicatedVideoMemory), usage, free_b, total_b))
+    return unread(why, "memory info: the adapter's dedicated usage is unreadable");
   return hipSuccess;
 }
 
@@ -153,8 +158,9 @@ namespace ragon::gpu {
 // own_memory: the amdgpu driver's VRAM of the HIP device's PCI function (mem_info_vram_total, mem_info_vram_used in
 // sysfs, which the container sees read-only): the dedicated segment, used by every process, as DXGI reports it on
 // Windows (own_memory_readings).
-Error own_memory(size_t* free_b, size_t* total_b) {
+Error own_memory(size_t* free_b, size_t* total_b, const char** why) {
   *free_b = *total_b = 0;
+  *why = nullptr;
   int dev = 0;
   char bus[64] = {};
   if (Error e = hipGetDevice(&dev); e != hipSuccess) return e;
