@@ -312,6 +312,93 @@ void test_routes() {
   EXPECT(refusal(parse_responses_request(tb)) == "invalid_request_error|text.format.schema must be an object");
 }
 
+// The arguments the output parser reads from an answer that is one call, in no order; null when it reads none, or several.
+nlohmann::json parsed_arguments(const Request& r, const std::string& text) {
+  OutputParser parser(false, r.tools);
+  std::vector<ToolCall> calls = parser.push(text).tool_calls;
+  for (ToolCall& c : parser.finish().tool_calls) calls.push_back(std::move(c));
+  return calls.size() == 1 ? nlohmann::json::parse(calls[0].arguments) : nlohmann::json();
+}
+
+// #5300: `additionalProperties` true, or a schema, lets a call write a parameter the tool does not declare, wherever a
+// grammar is built. false, or no such keyword, keeps the declared names only, with the grammar's text unchanged.
+void test_auto_open_tool_extra_key() {
+  const auto call = [](const std::string& body) {
+    return "<tool_call>\n<function=annotate>\n" + body + "</function>\n</tool_call>";
+  };
+  const auto arg = [](const std::string& key, const std::string& value) {
+    return "<parameter=" + key + ">\n" + value + "\n</parameter>\n";
+  };
+  const std::string path = arg("path", "a"), color = arg("color", "blue");
+  const nlohmann::json both = {{"path", "a"}, {"color", "blue"}};
+  const json choices = {"auto", "required", {{"type", "function"}, {"function", {{"name", "annotate"}}}}};
+  const auto body = [](const json& additional, const json& choice, json properties) {
+    json b = chat_body();
+    b["tools"] = json::array({json{{"type", "function"}, {"function", {{"name", "annotate"},
+        {"parameters", {{"type", "object"}, {"properties", std::move(properties)}}}}}}});
+    if (!additional.is_null()) b["tools"][0]["function"]["parameters"]["additionalProperties"] = additional;
+    b["tool_choice"] = choice;
+    return b;
+  };
+  const json one = {{"path", {{"type", "string"}}}};
+  const json two = {{"line", {{"type", "integer"}}}, {"path", {{"type", "string"}}}};
+  for (const json& choice : choices) {
+    for (const json& properties : {one, two}) {
+      for (const json& open : {json(true), json::object(), json{{"type", "string"}}}) {
+        const Request r = parse_request(body(open, choice, properties), true);
+        const auto g = request_grammar(*g_comp, r, true);
+        EXPECT(g && complete(*g, call(path)) && complete(*g, call("")));
+        for (const std::string& text : {call(path + color), call(color + path)}) {
+          EXPECT(g && complete(*g, text));
+          EXPECT(parsed_arguments(r, text) == both);
+        }
+        EXPECT(g && complete(*g, call(color)) && complete(*g, call(arg("data-x.y z", "1") + arg("\u00e9t\u00e9", "2"))));
+        // A name ends at its `>`, on its own line, and holds no markup; a block ends at its own close.
+        for (const char* key : {"", " ", "a\nb", "a\rb", "a<b", "a>b", "a\tb", "a\x7f"})
+          EXPECT(g && !complete(*g, call(arg(key, "blue"))));
+        EXPECT(g && !complete(*g, call("<parameter=color\nblue\n</parameter>\n")) &&
+               !complete(*g, call("<parameter=color>\nblue\n")) && !complete(*g, call("<parameter=color>blue\n</parameter>\n")) &&
+               !complete(*g, call("color: blue\n")) && !complete(*g, call(path + "color: blue\n")));
+      }
+      const auto absent = request_grammar(*g_comp, parse_request(body(json(), choice, properties), true), true);
+      const auto closed = request_grammar(*g_comp, parse_request(body(false, choice, properties), true), true);
+      EXPECT(absent && closed && absent->ebnf() == closed->ebnf());
+      for (const auto& g : {absent, closed})
+        EXPECT(g && complete(*g, call(path)) && !complete(*g, call(path + color)) && !complete(*g, call(color + path)));
+    }
+    // No declared name: any body, whatever the keyword says.
+    const auto absent = request_grammar(*g_comp, parse_request(body(json(), choice, json::object()), true), true);
+    for (const json& additional : {json(true), json(false), json::object()}) {
+      const auto g = request_grammar(*g_comp, parse_request(body(additional, choice, json::object()), true), true);
+      EXPECT(g && absent && g->ebnf() == absent->ebnf() && complete(*g, call(color)));
+    }
+  }
+  // The text of a grammar of closed tools, with one declared name and with two.
+  const std::string value = R"("content":{"type":"any_text"},"end":"\n</parameter>\n"})";
+  const std::string line = R"({"type":"tag","begin":"<parameter=line>\n",)" + value;
+  const std::string file = R"({"type":"tag","begin":"<parameter=path>\n",)" + value;
+  for (const bool pair : {false, true}) {
+    const std::string params = pair ? R"({"type":"or","elements":[)" + line + "," + file + "]}" : file;
+    const std::string want =
+        R"({"type":"structural_tag","format":{"type":"triggered_tags","triggers":["<tool_call>"],"tags":[{"type":"tag",)"
+        R"("begin":"<tool_call>\n<function=annotate>\n","content":{"type":"star","content":)" + params +
+        R"(},"end":"</function>\n</tool_call>"}],"at_least_one":false,"stop_after_first":false}})";
+    const auto g = request_grammar(*g_comp, parse_request(body(json(), "auto", pair ? two : one), true), true);
+    EXPECT(g && g->ebnf() == want);
+  }
+  // Beside a custom tool with a grammar, as the launcher offers them, and with one call at most: no setting needed.
+  json rb = responses_body();
+  rb["tools"][0]["parameters"]["additionalProperties"] = true;
+  auto g = request_grammar(*g_comp, parse_responses_request(rb), false);
+  const std::string shell = "<tool_call>\n<function=shell>\n" + arg("command", "ls") + arg("workdir", "/tmp") +
+                            "</function>\n</tool_call>";
+  EXPECT(g && complete(*g, "Looking.\n\n" + shell) && complete(*g, shell + "\n" + shell));
+  json single = body(true, "auto", one);
+  single["parallel_tool_calls"] = false;
+  g = request_grammar(*g_comp, parse_request(single, true), false);
+  EXPECT(g && complete(*g, call(path + color)) && !complete(*g, call(path + color) + "\n" + call(path)));
+}
+
 void test_refusals() {
   json b = chat_body();
   b["response_format"] = {{"type", "json_schema"}, {"json_schema", {{"name", "x"}, {"schema", {{"type", "string"}, {"pattern", "a+"}}}}}};
@@ -439,6 +526,7 @@ int main(int argc, char** argv) {
       {"refusals", test_refusals},
       {"ordinary", test_ordinary},
       {"routes", test_routes},
+      {"auto_open_tool_extra_key", test_auto_open_tool_extra_key},
       {"drive_schema", test_drive_schema},
       {"drive_required", test_drive_required},
   };
