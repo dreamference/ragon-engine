@@ -80,6 +80,20 @@ void check_runtime_start(StageMemory memory, size_t planned) {
         must_refuse("packed load spilled into shared memory",
                     [&] { pinned(windows).sample(memory, spilled << 20); });
   }
+  // Measured on a Radeon 8060S with 96 GiB set aside, the same in every run: the start with its repeats, four windows of
+  // exactly their size, and nothing for a block of 83 GiB, its fill and the copies after it.
+  constexpr size_t measured = 12832768, late = 983040;
+  PackedPressure load;
+  load.admit(memory, planned, 0);
+  load.after_start(memory, measured);
+  for (size_t i = 1; i <= 4; ++i) load.after_pin(memory, measured + i * packed_window, packed_window);
+  load.sample(memory, measured + 4 * packed_window);
+  // A start with one use of each kind left that late part to the first fill of the load, which is refused as a spill.
+  PackedPressure once;
+  once.admit(memory, planned, 0);
+  once.after_start(memory, measured - late);
+  for (size_t i = 1; i <= 4; ++i) once.after_pin(memory, measured - late + i * packed_window, packed_window);
+  must_refuse("packed load spilled into shared memory", [&] { once.sample(memory, measured + 4 * packed_window); });
   // A spill at the start itself is no start.
   PackedPressure spilt;
   spilt.admit(memory, planned, 0);
@@ -90,10 +104,10 @@ void check_runtime_start(StageMemory memory, size_t planned) {
     PackedPressure p;
     p.admit(memory, planned, before);
     must_refuse("the GPU runtime took more shared memory than its bound",
-                [&] { p.after_start(memory, before + (size_t(8) << 20) + 1); });
-    p.after_start(memory, before + (size_t(8) << 20));
+                [&] { p.after_start(memory, before + (size_t(13) << 20) + 1); });
+    p.after_start(memory, before + (size_t(13) << 20));
     // What the start took is no allowance for later: the next byte is a spill.
-    must_refuse("packed load spilled into shared memory", [&] { p.sample(memory, before + (size_t(8) << 20) + 1); });
+    must_refuse("packed load spilled into shared memory", [&] { p.sample(memory, before + (size_t(13) << 20) + 1); });
   }
 }
 

@@ -179,7 +179,7 @@ class PackedScriptsTest(unittest.TestCase):
         self.assertEqual(fixtures("exit 77"), 1, "a skipped long fixture passed")
         self.assertEqual(fixtures("exit 0", "exit 8"), 1)
 
-    def shared(self, *args, start=7643136, window=64 << 20, blocks=(0, 0, 0), copy=0, body=None, edit=None, script="advisor_shared_memory.ps1"):
+    def shared(self, *args, start=12832768, window=64 << 20, blocks=(0, 0, 0), copy=0, body=None, edit=None, script="advisor_shared_memory.ps1"):
         """The measurement with a probe that reads these changes: of the start, of each window and of each device block.
 
         edit: (sequence, a function that changes the list of its lines)."""
@@ -314,8 +314,9 @@ class PackedScriptsTest(unittest.TestCase):
         # The last two: the largest block of `device` is also the one of `load`, and a cost that grows shows in both.
         for rule, readings in (
             ("A", {}),
-            ("A", {"start": 8 << 20}),
-            ("E", {"start": (8 << 20) + 1}),
+            ("A", {"start": 13 << 20}),
+            ("E", {"start": (13 << 20) + 1}),
+            ("D", {"start": 11849728, "copy": 983040}),  # as measured after a start with one use of each kind
             ("B", {"window": (64 << 20) + 1}),
             ("D", {"copy": 4096}),
             ("D", {"blocks": (1363968, 1363968, 1363968)}),
@@ -327,6 +328,8 @@ class PackedScriptsTest(unittest.TestCase):
                     code, last, said = self.shared(*args, **readings)
                     self.assertEqual((code, last), (int(rule != "A"), f"rule={rule}"), said)
         self.assertIn("ragon-shared-memory-probe load 83", self.calls.read_text())
+        header = (SCRIPTS.parent / "src/advisor/packed_pressure.hpp").read_text()
+        self.assertIn("kRuntimeSharedBytes = size_t(13) << 20;", header, "the loader has another bound than this script")
 
     def test_a_measurement_that_broke_off_names_no_rule(self):
         for body in ("out end\nexit 1", "out nothing", "out end"):
