@@ -26,12 +26,17 @@ PACKED_HD inline Bf bf(float f) {
 }
 PACKED_HD inline float rounded(float x) { return real(bf(x)); }
 PACKED_HD inline float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
+PACKED_HD inline float from_bits(uint32_t bits) {
+  float f;
+  __builtin_memcpy(&f, &bits, sizeof f);
+  return f;
+}
+// 0 0.5 1 1.5 2 3 4 6 and their negatives. Without a table: a GPU would read it from memory for every weight.
 PACKED_HD inline float fp4(unsigned x) {
-  constexpr float mag[] = {0, .5f, 1, 1.5f, 2, 3, 4, 6};
-  return (x & 8 ? -1.f : 1.f) * mag[x & 7];
+  return from_bits((x & 8u) << 28 | 0x3f000000u) * float(0xc8643210u >> (4 * (x & 7)) & 15u);
 }
 PACKED_HD inline float fp8(unsigned b) {
-  return b < 8 ? ldexpf(float(b), -9) : ldexpf(1.f + float(b & 7) / 8.f, int(b >> 3) - 7);
+  return b < 8 ? float(b) * 0x1p-9f : from_bits(((b >> 3) + 120u) << 23 | (b & 7u) << 20);
 }
 // Nearest even with saturation, including the subnormal range of the unsigned E4M3 block scale.
 PACKED_HD inline unsigned encode8(float x) {
@@ -70,6 +75,20 @@ struct Matrix {
     const unsigned s = tiled ? values[(i / 16) * 9 + 8] : blocks[i / 16];
     return fp4(pair >> (4 * (i & 1))) * fp8(s);
   }
+  // unit() of the 16 columns from c on; c and the matrix's columns are multiples of 16. A GPU lane that fetches its
+  // row byte by byte takes 40 to 80 times as long as with one read for 16 weights (measured on a Radeon 8060S).
+  PACKED_HD void units(int r, int c, float* out) const {
+    const size_t block = (size_t(r) * columns + c) / 16;
+    uint32_t words[4];
+    if (!blocks && !tiled) {
+      __builtin_memcpy(words, values + block * 16, 16);
+      for (int j = 0; j < 16; ++j) out[j] = float(int8_t(words[j / 4] >> (8 * (j % 4))));
+      return;
+    }
+    __builtin_memcpy(words, values + block * (tiled ? 9 : 8), 8);
+    const float s = fp8(tiled ? values[block * 9 + 8] : blocks[block]);
+    for (int j = 0; j < 16; ++j) out[j] = fp4(words[j / 8] >> (4 * (j % 8)) & 15u) * s;
+  }
   PACKED_HD float scale_at(int r) const { return scale[blocks || tiled ? 0 : r]; }
 };
 
@@ -83,7 +102,15 @@ struct Linear {
     int r = rows_per_input ? index % rows_per_input : index;
     const Bf* input = x + (rows_per_input ? size_t(index / rows_per_input) * w.columns : 0);
     float sum = 0;
-    for (int k = 0; k < w.columns; ++k) sum += real(input[k]) * w.unit(r, k);
+    const int whole = w.columns % 16 ? 0 : w.columns;
+    for (int k = 0; k < whole; k += 16) {
+      float weights[16];
+      Bf values[16];
+      w.units(r, k, weights);
+      __builtin_memcpy(values, input + k, sizeof values);
+      for (int j = 0; j < 16; ++j) sum += real(values[j]) * weights[j];
+    }
+    for (int k = whole; k < w.columns; ++k) sum += real(input[k]) * w.unit(r, k);
     float v = sum * w.scale_at(r);
     if (floats)
       floats[index] = v;

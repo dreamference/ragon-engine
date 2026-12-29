@@ -83,11 +83,13 @@ struct ExpertProject {
     const int e = picks[pair];
     const Matrix w{reinterpret_cast<const uint8_t*>(blocks[e]) + skip, nullptr, scales + 3 * e + projection, columns,
                    true};
-    const uint8_t* row = x + size_t(pair / slots) * (columns / 16) * 9;
+    const Matrix activations{x, nullptr, nullptr, columns, true};
     float sum = 0;
-    for (int k = 0; k < columns; ++k) {
-      const uint8_t* tile = row + (k / 16) * 9;
-      sum += w.unit(r, k) * (fp4(tile[(k % 16) / 2] >> (4 * (k & 1))) * fp8(tile[8]));
+    for (int k = 0; k < columns; k += 16) {
+      float weights[16], values[16];
+      w.units(r, k, weights);
+      activations.units(pair / slots, k, values);
+      for (int j = 0; j < 16; ++j) sum += weights[j] * values[j];
     }
     y[size_t(pair) * rows + r] = bf(sum * (input * w.scale_at(r)));
   }

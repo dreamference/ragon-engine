@@ -10,7 +10,7 @@ namespace ragon::advisor::packed {
 #endif
 
 constexpr const char* kCases[]{"linear", "mHC", "KDA", "activation rounding", "routing",
-                                "experts", "sparse selection", "pooled keys", "wide sums"};
+                                "experts", "sparse selection", "pooled keys", "wide sums", "whole rows"};
 struct OperatorCase {
   int* errors;
   CASE_HD void operator()(int kind) const {
@@ -147,6 +147,45 @@ struct OperatorCase {
       float score[2]{-1, -1};
       for (int g = 0; g < 2; ++g) GroupScore{&query, &weight, pooled, score, 3, 2, 1, 1}(g);
       ok = ok && score[0] == 6.f && score[1] == -1.f;
+    } else if (kind == 9) {
+      // Sixteen weights in one read against one at a time: every code, each way to store them, sums bit for bit.
+      const float magnitude[]{0, .5f, 1, 1.5f, 2, 3, 4, 6};
+      ok = true;
+      for (unsigned b = 0; b < 127; ++b)
+        ok = ok && fp8(b) == (b < 8 ? ldexpf(float(b), -9) : ldexpf(1.f + float(b & 7) / 8.f, int(b >> 3) - 7));
+      for (unsigned c = 0; c < 16; ++c)
+        ok = ok && fp4(c) == (c & 8 ? -1.f : 1.f) * magnitude[c & 7] && (1.f / fp4(c) < 0) == (c > 7);
+      uint8_t bytes[129], blocks[4]{57, 3, 66, 49}, tiles[37], active[18];
+      for (int i = 0; i < 129; ++i) bytes[i] = uint8_t(i * 151 + 29);
+      for (int i = 0; i < 37; ++i) tiles[i] = i % 9 == 0 && i ? uint8_t(40 + i) : uint8_t(i * 89 + 7);
+      for (int i = 0; i < 18; ++i) active[i] = i % 9 == 8 ? uint8_t(50 + i) : uint8_t(i * 57 + 3);
+      Bf x[32];
+      for (int k = 0; k < 32; ++k) x[k] = bf(float(k * 37 % 23 - 11) * .3f);
+      float scales[4]{.5f, .3f, 1.5f, 1}, got[4]{};
+      // The rows of the second and third start at an odd address, as in a file. Twenty columns take the slow way.
+      const Matrix kinds[]{{bytes, nullptr, scales, 32, false},
+                           {bytes + 1, blocks, scales, 32, false},
+                           {tiles + 1, nullptr, scales, 32, true},
+                           {bytes, nullptr, scales, 20, false}};
+      for (const Matrix& m : kinds)
+        for (int r = 0; r < 2; ++r) {
+          float sum = 0;
+          for (int k = 0; k < m.columns; ++k) sum += real(x[k]) * m.unit(r, k);
+          Linear{m, x, nullptr, got}(r);
+          ok = ok && sum != 0 && got[r] == sum * m.scale_at(r);
+        }
+      uint8_t expert[16 * 18];
+      for (int i = 0; i < 16 * 18; ++i) expert[i] = i % 9 == 8 ? uint8_t(45 + i % 20) : uint8_t(i * 73 + 11);
+      const uint64_t address = reinterpret_cast<uint64_t>(expert);
+      const int zero = 0;
+      Bf y[16]{};
+      for (int r = 0; r < 16; ++r) {
+        const Matrix w{expert, nullptr, scales, 32, true}, v{active, nullptr, nullptr, 32, true};
+        float sum = 0;
+        for (int k = 0; k < 32; ++k) sum += w.unit(r, k) * v.unit(0, k);
+        ExpertProject{&address, scales, &zero, &zero, active, y, 0, .7f, 0, 1, 16, 32, 1}(r);
+        ok = ok && sum != 0 && y[r] == bf(sum * (.7f * w.scale_at(r)));
+      }
     } else {
       // Beside a term of 2^24, F32 drops each following 1. The norm and the gate sums must keep all of them.
       Bf x[80]{};
