@@ -446,7 +446,7 @@ class ResponsesRoute {
   Model model_;
   struct {
     const Model *tok, *engine;
-    bool vision = false, repetition_completed = false;
+    bool vision = false, repetition_completed = false, late_reminders = true;
     const char* unsupported_image_backend = nullptr;
     int keepalive_ms = 15000;
     RepetitionDetection repetition = kRepetitionDefault;

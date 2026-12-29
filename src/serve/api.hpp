@@ -198,8 +198,9 @@ Request parse_request(const json& body, bool chat, bool vision = false, const ch
 // `type: namespace` tool (Codex's multi_agent_v1) are offered as plain functions and Request::tool_namespaces maps
 // each name back, so ResponseItems returns the call with its `namespace` and the agent routes it. Hosted tools
 // (`web_search`) are not offered: the server has nothing to run them with.
+// Without `late_reminders` (--late-reminders off) every developer message joins the leading system message.
 Request parse_responses_request(const json& body, bool vision = false, bool namespaces = false,
-                                const char* unsupported_backend = nullptr);
+                                const char* unsupported_backend = nullptr, bool late_reminders = true);
 
 struct ToolCall {
   std::string name;

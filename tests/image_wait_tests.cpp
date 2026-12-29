@@ -104,6 +104,7 @@ struct Context {
   const Model *tok = &model, *engine = &model;
   bool vision = true, repetition_completed = false;
   const char* unsupported_image_backend = nullptr;
+  bool late_reminders = true;
   int image_pad = kPad, keepalive_ms = 0;
   RepetitionDetection repetition = kRepetitionDefault;
   ImageRegistry registry;

@@ -1111,6 +1111,7 @@ struct Server {
   ragon::grammar::Compiler* grammar_compiler = nullptr;
 #endif
   bool auto_tool_grammar = false;  // --auto-tool-grammar: ordinary tools requests take a grammar too
+  bool late_reminders = true;      // --late-reminders: a late developer message stays in its place
 };
 
 // Drains the job's outbox to the socket until the engine closes it; keep-alives while the engine has not written.
@@ -1149,7 +1150,7 @@ bool pump(int fd, Outbox& box, Job& job, int keepalive_ms, const std::function<v
 Request parse_body(const Server& S, const std::string& text, const std::string& route, std::vector<int>& prompt) {
   const json body = json::parse(text);
   // No vision tower on Metal: image parts are refused (400) before the text-only parser would drop them.
-  Request q = route == "responses" ? parse_responses_request(body, false, true, "Metal")
+  Request q = route == "responses" ? parse_responses_request(body, false, true, "Metal", S.late_reminders)
                                    : parse_request(body, route.empty() ? body.contains("messages") : route == "chat", false, "Metal");
   if (!adapter_of(q.model, S.model_name).empty())  // "<base>+<adapter>": the Metal model loads none
     throw std::invalid_argument("adapters are not supported on the Metal backend");
@@ -1609,7 +1610,7 @@ int usage() {
                "[--repetition-report incomplete|completed] [--api-key KEY] [--pretokenizer production|checkpoint] "
                "[--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--sessions N] [--reopen memory|off|DIR (default memory)] "
                "[--host-reserve-mb MB] [--admit-reserve-mb MB] [--start-wait-seconds S (default 120)] [--telemetry ENDPOINT] "
-               "[--auto-tool-grammar on|off] [--stray-think-end on|off]\n");
+               "[--auto-tool-grammar on|off] [--stray-think-end on|off] [--late-reminders on|off]\n");
   return 2;
 }
 
@@ -1669,10 +1670,11 @@ int main(int argc, char** argv, char** envp) try {
     std::optional<std::string> telemetry;  // --telemetry: the local telemetry writer's endpoint
     long admit_reserve_mb = metal_admit_reserve_mb(memsize);
     long start_wait_s = kMetalStartWaitSeconds;
-    bool auto_tool_grammar = false, stray_think_end = true;
+    bool auto_tool_grammar = false, stray_think_end = true, late_reminders = true;
     const ragon::serve::Switch switches[] = {
         {"--auto-tool-grammar", "RAGON_AUTO_TOOL_GRAMMAR", &auto_tool_grammar},
         {"--stray-think-end", "RAGON_STRAY_THINK_END", &stray_think_end},
+        {"--late-reminders", "RAGON_LATE_REMINDERS", &late_reminders},
     };
     for (int i = 1; i < argc; ++i) {
       const std::string a = argv[i];
@@ -1885,6 +1887,8 @@ int main(int argc, char** argv, char** envp) try {
     std::fprintf(stderr, "%s\n",
                  ragon::serve::auto_tool_grammar_line(S.grammar_compiler != nullptr, auto_tool_grammar).c_str());
     std::fprintf(stderr, "%s\n", ragon::serve::stray_think_end_line(stray_think_end));
+    S.late_reminders = late_reminders;
+    std::fprintf(stderr, "%s\n", ragon::serve::late_reminders_line(late_reminders));
     std::fprintf(stderr, "metal serve: reopen %s\n", reopen == "off" || snaps == 0 ? "off" : drive ? "memory and drive" : "memory");
     S.engine = &engine;
     if (saves) {

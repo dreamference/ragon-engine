@@ -1072,7 +1072,8 @@ json as_parts(const json& c) {
 
 }  // namespace
 
-Request parse_responses_request(const json& sent, bool vision, bool namespaces, const char* unsupported_backend) {
+Request parse_responses_request(const json& sent, bool vision, bool namespaces, const char* unsupported_backend,
+                                bool late_reminders) {
   if (!sent.is_object()) throw std::invalid_argument("the request body must be a JSON object");
   const std::optional<json> omitted = unsupported_backend ? omit_history_images(sent, true, unsupported_backend) : std::nullopt;
   const json& body = omitted ? *omitted : sent;
@@ -1133,6 +1134,9 @@ Request parse_responses_request(const json& sent, bool vision, bool namespaces, 
           text = (text ? *text + "\n\n" : std::string()) + p["text"].get<std::string>();
     return text;
   };
+  // Without late_reminders no system message is a later one: all of them lead, in their order.
+  if (!late_reminders)
+    std::stable_partition(merged.begin(), merged.end(), [](const json& m) { return m["role"] == "system"; });
   // The system messages before the first other message are one leading system message. A later one stays where it is,
   // a message of its own, and the template renders it as a <system-reminder>: moved to the front, or joined to the
   // one before it, it would change text the last request already sent, and everything after that is read again (100 %

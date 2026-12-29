@@ -120,3 +120,29 @@ def test_tool_call_over_http(tiny_server):
     assert response["status"] == "completed" and item["status"] == "completed"
     assert item["type"] == "function_call" and item["call_id"] and item["name"] == "lookup"
     assert json.loads(item["arguments"]) == {"key": "sample"}
+
+
+@pytest.mark.parametrize("flags, env, on", [
+    ((), {}, True), (("--late-reminders", "off"), {}, False), ((), {"RAGON_LATE_REMINDERS": "0"}, False)],
+    ids=["default", "option", "environment"])
+def test_the_late_reminders_setting(tmp_path, flags, env, on):
+    """A developer message after the user's stays there as a reminder, which costs its own turn; with the setting off
+    the prompt is the one with that message in front."""
+    write_checkpoint(tmp_path)
+
+    def message(role, text):
+        return {"type": "message", "role": role, "content": [{"type": "input_text", "text": text}]}
+
+    def prompt_tokens(client, *messages):
+        body = {"model": client.model, "instructions": "Reply.", "input": list(messages), "max_output_tokens": 1,
+                "reasoning": {"effort": "none"}, "store": False}
+        return client.post("/v1/responses", body)["usage"]["input_tokens"]
+
+    user, late = message("user", "Go."), message("developer", "Briefly.")
+    with running_server(tmp_path, "--sessions", "1", "--batch", "1", "--max-context", "256", "--no-kv-pages",
+                        "--prefix-kv-mb", "0", *flags, env=env) as client:
+        first, last = prompt_tokens(client, late, user), prompt_tokens(client, user, late)
+        log = client.log().splitlines()
+    assert last > first if on else last == first
+    assert ("late instructions: a reminder in their place (--late-reminders on, the default)" if on else
+            "late instructions: moved to the leading system message (--late-reminders off)") in log

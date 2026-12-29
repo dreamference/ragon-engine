@@ -838,10 +838,19 @@ static void test_stray_think_end_line() {
   EXPECT(std::string(stray_think_end_line(false)) == "stray </think> with thinking off: text (--stray-think-end off)");
 }
 
+static void test_late_reminders_line() {
+  using ragon::serve::late_reminders_line;
+  EXPECT(std::string(late_reminders_line(true)) ==
+         "late instructions: a reminder in their place (--late-reminders on, the default)");
+  EXPECT(std::string(late_reminders_line(false)) ==
+         "late instructions: moved to the leading system message (--late-reminders off)");
+}
+
 int main() {
   test_switches();
   test_auto_tool_grammar_line();
   test_stray_think_end_line();
+  test_late_reminders_line();
   test_matched_stop();
   test_continue_final();
   test_thinking_budget_field();
@@ -948,10 +957,11 @@ int main() {
     // request always replaces with the turn the model wrote.
     namespace rs = ragon::serve;
     const std::string generation = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    bool late_reminders = true;
     auto prompt = [&](std::initializer_list<const char*> items) {
       json body = json::parse(R"({"instructions":"Base.","reasoning":{"effort":"none"},"input":[]})");
       for (const char* i : items) body["input"].push_back(json::parse(i));
-      const std::string t = rs::parse_responses_request(body).prompt_text;
+      const std::string t = rs::parse_responses_request(body, false, false, nullptr, late_reminders).prompt_text;
       EXPECT(t.size() > generation.size() && t.compare(t.size() - generation.size(), generation.size(), generation) == 0);
       return t.substr(0, t.size() - generation.size());
     };
@@ -1032,14 +1042,31 @@ int main() {
     EXPECT(served({rules, reply, second}).rfind("<|im_start|>system\nBase.\n\nRules.<|im_end|>\n<|im_start|>user\nreply", 0) == 0);
 
     // The drafter's rule reads the item before the notice (MULTI_DRAFTER §2.2).
-    auto last_item = [](std::initializer_list<const char*> items) {
+    auto last_item = [&](std::initializer_list<const char*> items) {
       json body = json::parse(R"({"input":[]})");
       for (const char* i : items) body["input"].push_back(json::parse(i));
-      return rs::parse_responses_request(body).last_item;
+      return rs::parse_responses_request(body, false, false, nullptr, late_reminders).last_item;
     };
     EXPECT(last_item({go, call_a, out_a}) == rs::LastItem::kToolResult && last_item({go, call_a, out_a, notice, second}) == rs::LastItem::kToolResult);
     EXPECT(last_item({go}) == rs::LastItem::kUser && last_item({go, notice}) == rs::LastItem::kUser);
     EXPECT(last_item({go, reply}) == rs::LastItem::kOther && last_item({go, reply, notice}) == rs::LastItem::kOther);
+
+    // --late-reminders off: every developer message joins the leading system message, so the tool results of one turn
+    // are grouped again and a last assistant message is still the last. Without a late one nothing changes.
+    const std::string plain = prompt({rules, go, call_a, call_b, out_a, out_b});
+    late_reminders = false;
+    const std::string joined =
+        "<|im_start|>system\nBase.\n\nRules.\n\nN1\n\nN2<|im_end|>\n<|im_start|>user\ngo<|im_end|>\n";
+    EXPECT(prompt({rules, go, call_a, call_b, out_a, out_b}) == plain);
+    EXPECT(prompt({rules, go, notice}) == joined);
+    EXPECT(prompt({rules, go, call_a, call_b, out_a, notice, out_b}) ==
+           joined + calls +
+               "<|im_start|>user\n<tool_response>\nA\n</tool_response>\n<tool_response>\nB\n</tool_response><|im_end|>\n");
+    EXPECT(prompt({rules, go, reply, notice}) == joined + "<|im_start|>user\nreply<|im_end|>\n");
+    EXPECT(prompt({go, notice, second}) ==
+           "<|im_start|>system\nBase.\n\nN1\n\nN2\n\nM<|im_end|>\n<|im_start|>user\ngo<|im_end|>\n");
+    EXPECT(last_item({go, call_a, out_a, notice}) == rs::LastItem::kToolResult && last_item({go, notice}) == rs::LastItem::kUser);
+    late_reminders = true;
 
     // Direct chat keeps its own reading: the last message is the last item, whatever its role.
     const rs::Request direct = rs::parse_request(json::parse(R"({"enable_thinking":false,"messages":[{"role":"user","content":"go"},
