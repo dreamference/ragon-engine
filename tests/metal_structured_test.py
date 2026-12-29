@@ -92,6 +92,10 @@ def start_server(server_bin: str, model_dir: Path, draft_dir: Path | None, real_
     return proc, out, log, port
 
 
+# The start log's line on an ordinary tools request while structured output is off, in a build without the library too.
+TOOLS_OFF = "ordinary tool requests: no grammar, structured output is off (--auto-tool-grammar off)"
+
+
 def run_case(server_bin: str, model_dir: Path, draft_dir: Path | None, real_model: bool, grammar: bool) -> int:
     chat_body = {
         "messages": [{"role": "user", "content": PROSE}],
@@ -121,6 +125,7 @@ def run_case(server_bin: str, model_dir: Path, draft_dir: Path | None, real_mode
         proc, out, log, port = start_server(server_bin, model_dir, draft_dir, real_model, None, tmp)
         try:
             assert "structured output off (the Metal default; RAGON_STRUCTURED=1 turns it on)" in log.read_text()
+            assert TOOLS_OFF in log.read_text(), log.read_text()
             st_off, res_off = http_request(port, "/v1/chat/completions", chat_body)
             assert st_off == 200, res_off
             ans_off = res_off["choices"][0]["message"]["content"]
@@ -144,6 +149,7 @@ def run_case(server_bin: str, model_dir: Path, draft_dir: Path | None, real_mode
         try:
             txt = log.read_text()
             if not grammar and "this build has no grammar library (RAGON_GRAMMAR)" in txt:
+                assert TOOLS_OFF in txt, txt
                 print("metal structured: skipped (RAGON_GRAMMAR=OFF)")
                 return 77
             assert "structured output on: " in txt, txt

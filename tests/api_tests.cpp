@@ -799,6 +799,16 @@ static void test_tool_stream_bytes() {
   EXPECT(differ == 0 && arrays > 300 && strings > 3000);
 }
 
+// Sets an environment variable of this process; a null value removes it. The Windows C runtime has no setenv.
+static void set_env(const char* name, const char* value) {
+#ifdef _WIN32
+  _putenv_s(name, value ? value : "");
+#else
+  if (value) setenv(name, value, 1);
+  else unsetenv(name);
+#endif
+}
+
 // The on/off start options: the values they take, the environment over the option, a bad value named.
 static void test_switches() {
   using ragon::serve::Switch;
@@ -809,13 +819,13 @@ static void test_switches() {
   EXPECT(s->set("on") && a && s->set("off") && !a && s->set("1") && a && s->set("0") && !a);
   EXPECT(s->set("on") && !s->set("yes") && !s->set("") && a);
   EXPECT(!ragon::serve::read_switch_env(all) && a && b);
-  setenv("RAGON_TEST_SWITCH_A", "off", 1);
+  set_env("RAGON_TEST_SWITCH_A", "off");
   EXPECT(!ragon::serve::read_switch_env(all) && !a && b);
-  setenv("RAGON_TEST_SWITCH_B", "maybe", 1);
+  set_env("RAGON_TEST_SWITCH_B", "maybe");
   const char* bad = ragon::serve::read_switch_env(all);
   EXPECT(bad && std::string(bad) == "RAGON_TEST_SWITCH_B" && b);
-  unsetenv("RAGON_TEST_SWITCH_A");
-  unsetenv("RAGON_TEST_SWITCH_B");
+  set_env("RAGON_TEST_SWITCH_A", nullptr);
+  set_env("RAGON_TEST_SWITCH_B", nullptr);
 }
 
 // The start log says what an ordinary tools request takes; without structured output the setting does nothing.

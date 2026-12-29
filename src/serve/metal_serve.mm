@@ -1868,12 +1868,14 @@ int main(int argc, char** argv, char** envp) try {
     std::unique_ptr<ragon::grammar::Vocab> grammar_vocab;
     std::unique_ptr<ragon::grammar::Compiler> grammar_compiler;
 #endif
+    bool structured = false;
     if (const char* e = std::getenv("RAGON_STRUCTURED"); e && std::string(e) == "1") {
 #ifdef RAGON_HAS_GRAMMAR
       grammar_vocab = std::make_unique<ragon::grammar::Vocab>(tok, m.vocab());
       grammar_compiler = std::make_unique<ragon::grammar::Compiler>(*grammar_vocab);
       S.grammar_vocab = grammar_vocab.get();
       S.grammar_compiler = grammar_compiler.get();
+      structured = true;
       std::fprintf(stderr, "structured output on: response_format, text.format, tool_choice, parallel_tool_calls and "
                            "custom-tool grammars are enforced (RAGON_STRUCTURED=1)\n");
 #else
@@ -1885,7 +1887,7 @@ int main(int argc, char** argv, char** envp) try {
     }
     S.auto_tool_grammar = auto_tool_grammar;
     std::fprintf(stderr, "%s\n",
-                 ragon::serve::auto_tool_grammar_line(S.grammar_compiler != nullptr, auto_tool_grammar).c_str());
+                 ragon::serve::auto_tool_grammar_line(structured, auto_tool_grammar).c_str());
     std::fprintf(stderr, "%s\n", ragon::serve::stray_think_end_line(stray_think_end));
     S.late_reminders = late_reminders;
     std::fprintf(stderr, "%s\n", ragon::serve::late_reminders_line(late_reminders));
