@@ -236,7 +236,7 @@ int main(int argc, char** argv) try {
   auto loaded = [&](auto use) {
     packed_start();
     after_start = shared_usage();
-    std::cerr << "shared_bytes_after_start=" << after_start << "\n";
+    readings += "shared_bytes_after_start=" + std::to_string(after_start) + "\n";
     pressure.after_start(sample(), after_start);
     PackedDevice dst(half.weights, packed_window, sample_now, after_pin);
     PackedBuffer runtime;
