@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # est_minutes=3
-# runs/5300.sh BUILD: a tool whose schema has `additionalProperties` true, or a schema, can be called with a parameter it
-# does not declare; a closed one keeps its declared names and its grammar's text. BUILD is any build directory of this
+# runs/5300.sh BUILD: a tool whose schema has `additionalProperties` true, or a schema, can be called with a parameter
+# it does not declare; a closed one keeps its declared names and its grammar's text. BUILD is any build directory of this
 # checkout configured with RAGON_GRAMMAR=ON; the model's tokenizer.json is in the Hugging Face cache or named by
-# RAGON_TOKENIZER_JSON. No GPU. A skipped test, a build of another checkout or a changed file is a FAIL. A build that is
+# RAGON_TOKENIZER_JSON. No GPU and no server. A skipped test, a build of another checkout or a changed file is a FAIL. A build that is
 # behind this commit is brought up to it first (JOBS compilers, 4 by default).
 set -u
 build=${1:-build}
@@ -32,5 +32,5 @@ proof() {
 
 result=FAIL
 proof && result=PASS
-printf 'RUN-RESULT issue=5300 result=%s platform=%s head=%s needs=none\n' "$result" "$(uname -s)" "$head"
+printf 'RUN-RESULT issue=5300 result=%s platform=%s head=%s needs=model\n' "$result" "$(uname -s)" "$head"
 [[ $result == PASS ]]

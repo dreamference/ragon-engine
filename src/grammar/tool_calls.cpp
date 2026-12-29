@@ -26,8 +26,8 @@ using ojson = nlohmann::ordered_json;
 constexpr const char* kCallEnd = "</function>\n</tool_call>";
 constexpr const char* kLead = "root ::= \"\" | \"\\n\" | \"\\n\\n\"\n";  // at most 2 newlines after </think>
 
-// The rest of an open tool's `<parameter=` tag: a name check_name takes that is not blank, then `>` and the newline. The
-// name holds no `>` and no newline, so it ends where the output parser ends it.
+// The rest of an open tool's `<parameter=` tag: a name check_name takes that is not blank, then `>` and the newline.
+// The name holds no `>` and no newline, so it ends where the output parser ends it.
 constexpr const char* kAnyKey =
     "root ::= \" \"* [^\\x00-\\x20<>\\x7F] [^\\x00-\\x1F<>\\x7F]* \">\\n\"\n";
 

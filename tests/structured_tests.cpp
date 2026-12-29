@@ -312,7 +312,7 @@ void test_routes() {
   EXPECT(refusal(parse_responses_request(tb)) == "invalid_request_error|text.format.schema must be an object");
 }
 
-// The arguments the output parser reads from an answer that is one call, in no order; null when it reads none, or several.
+// The arguments the output parser reads from an answer that is one call, in no order; null when it reads none or more.
 nlohmann::json parsed_arguments(const Request& r, const std::string& text) {
   OutputParser parser(false, r.tools);
   std::vector<ToolCall> calls = parser.push(text).tool_calls;
@@ -320,7 +320,7 @@ nlohmann::json parsed_arguments(const Request& r, const std::string& text) {
   return calls.size() == 1 ? nlohmann::json::parse(calls[0].arguments) : nlohmann::json();
 }
 
-// #5300: `additionalProperties` true, or a schema, lets a call write a parameter the tool does not declare, wherever a
+// `additionalProperties` true, or a schema, lets a call write a parameter the tool does not declare, wherever a
 // grammar is built. false, or no such keyword, keeps the declared names only, with the grammar's text unchanged.
 void test_auto_open_tool_extra_key() {
   const auto call = [](const std::string& body) {
@@ -352,12 +352,14 @@ void test_auto_open_tool_extra_key() {
           EXPECT(g && complete(*g, text));
           EXPECT(parsed_arguments(r, text) == both);
         }
-        EXPECT(g && complete(*g, call(color)) && complete(*g, call(arg("data-x.y z", "1") + arg("\u00e9t\u00e9", "2"))));
+        EXPECT(g && complete(*g, call(color)) &&
+               complete(*g, call(arg("data-x.y z", "1") + arg("\u00e9t\u00e9", "2"))));
         // A name ends at its `>`, on its own line, and holds no markup; a block ends at its own close.
         for (const char* key : {"", " ", "a\nb", "a\rb", "a<b", "a>b", "a\tb", "a\x7f"})
           EXPECT(g && !complete(*g, call(arg(key, "blue"))));
         EXPECT(g && !complete(*g, call("<parameter=color\nblue\n</parameter>\n")) &&
-               !complete(*g, call("<parameter=color>\nblue\n")) && !complete(*g, call("<parameter=color>blue\n</parameter>\n")) &&
+               !complete(*g, call("<parameter=color>\nblue\n")) &&
+               !complete(*g, call("<parameter=color>blue\n</parameter>\n")) &&
                !complete(*g, call("color: blue\n")) && !complete(*g, call(path + "color: blue\n")));
       }
       const auto absent = request_grammar(*g_comp, parse_request(body(json(), choice, properties), true), true);

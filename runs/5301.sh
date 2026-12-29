@@ -42,7 +42,8 @@ from tiny_server import running_server
 with tempfile.TemporaryDirectory() as name:
     path = Path(name)
     write_checkpoint(path, context=2048)
-    with running_server(path, "--sessions", "1", "--max-context", "2048", "--no-kv-pages", "--prefix-kv-mb", "0") as client:
+    with running_server(path, "--sessions", "1", "--max-context", "2048", "--no-kv-pages",
+                        "--prefix-kv-mb", "0") as client:
         sys.exit(subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "test_ignore_eos.py",
              "-k", "test_auto_function_is_accepted or test_ignore_eos_refusals"],
