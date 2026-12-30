@@ -604,7 +604,12 @@ OutputParser::Delta OutputParser::push(const std::string& text) {
   return drain(false, false);
 }
 
-OutputParser::Delta OutputParser::finish(std::string& why) { return drain(true, why == "stop"); }
+OutputParser::Delta OutputParser::finish(std::string& why) {
+  const bool stopped = why == "stop";
+  Delta d = drain(true, stopped);
+  if (stopped && unfinished_) why = kMalformedCall;
+  return d;
+}
 
 void OutputParser::FenceTracker::feed(const std::string& text) {
   for (char c : text) {
@@ -729,19 +734,24 @@ OutputParser::Delta OutputParser::drain(bool final, bool stopped) {
         buf_.erase(0, kCallOpen.size());
         continue;
       }
-      if (!call_follows) break;  // too little text yet to tell; at the end, a call cut in its first tag
+      if (!call_follows) {  // too little text yet to tell
+        if (stopped) emit_content(d, buf_);  // the model wrote the marker alone; cut, it may be a call's first tag
+        if (final) buf_.clear();
+        break;
+      }
       const CallEnd end = call_end(buf_, stopped);
       if (end.kind != CallEnd::Closed) {
         if (stream_calls_ && !final) stream_call(d, std::string_view(buf_).substr(kCallOpen.size(), end.at - kCallOpen.size()), false);
         if (final) {
           // The answer ended inside the call. One whose `</function>` came before the end is a call the model
           // stopped short of closing (SWE-bench, sympy-13757: `</function>` and then the end of the turn), as
-          // SGLang reads it. Anything shorter is dropped: half a call is neither run nor an answer. A name that is no
-          // call's (callable) stays text.
+          // SGLang reads it. Anything shorter is dropped, and finish() says so: half a call is neither run nor an
+          // answer. A name that is no call's (callable) stays text.
           const std::string block = buf_.substr(kCallOpen.size());
           const auto call = parse_call(block);
           if (call && !callable(*call)) emit_content(d, buf_);
           else if (call && end.kind == CallEnd::FunctionClosed) finish_call(d, block, *call);
+          else unfinished_ = true;
           buf_.clear();
         }
         break;
@@ -750,7 +760,7 @@ OutputParser::Delta OutputParser::drain(bool final, bool stopped) {
       const std::string block = buf_.substr(kCallOpen.size(), close - kCallOpen.size());
       buf_.erase(0, close + kCallClose.size());
       auto call = parse_call(block);
-      if (call && callable(*call)) finish_call(d, block, *call);
+      if (call && callable(*call) && (!call->loose || block.find(kFunctionClose) != std::string::npos)) finish_call(d, block, *call);
       else emit_content(d, kCallOpen + block + kCallClose);  // the template's placeholder, or no call at all
       continue;
     }
@@ -955,10 +965,9 @@ std::optional<ToolCall> OutputParser::parse_call(const std::string& block) const
   ToolCall call;
   size_t f = block.find(fopen);
   if (f == std::string::npos) {
-    // `<tool_call>\n<parameter=NAME>` with `</function>` later: the function's name in the wrong tag.
+    // `<tool_call>\n<parameter=NAME>`: the function's name in the wrong tag. A call only with `</function>` later.
     const size_t first = block.find_first_not_of(" \t\r\n");
-    if (first == std::string::npos || block.compare(first, kParameterOpen.size(), kParameterOpen) != 0 ||
-        block.find("</function>") == std::string::npos)
+    if (first == std::string::npos || block.compare(first, kParameterOpen.size(), kParameterOpen) != 0)
       return std::nullopt;
     f = first;
     call.loose = true;
@@ -1387,9 +1396,10 @@ void ResponseItems::close() {
 }
 
 std::string end_response(json& response, const std::string& finish, bool repetition_completed) {
-  const bool repeated = finish == "repetition", cut = finish == "length" || (repeated && !repetition_completed);
+  const bool repeated = finish == "repetition", malformed = finish == kMalformedCall,
+             cut = finish == "length" || malformed || (repeated && !repetition_completed);
   response["status"] = cut ? "incomplete" : "completed";
-  if (cut) response["incomplete_details"] = {{"reason", repeated ? "repetition" : "max_output_tokens"}};
+  if (cut) response["incomplete_details"] = {{"reason", repeated || malformed ? finish : "max_output_tokens"}};
   if (repeated) response["stop_reason"] = "repetition";
   return cut ? "response.incomplete" : "response.completed";
 }

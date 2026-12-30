@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # est_minutes=4
 # runs/6378.sh [BUILD]: a streamed answer cut at its output limit ends with response.incomplete and its reason, and half
-# a tool call is neither run nor shown; an ordinary stop still delivers its call and ends with response.completed. Both
+# a tool call is neither run nor shown, also when its argument quotes the closing tags; an answer that stops by itself
+# inside a call says so; an ordinary stop still delivers its call and ends with response.completed. Both
 # servers' own source: ragon-serve's Responses route, and the Metal server on a stand-in model.
 # BUILD (default: a new directory, removed afterwards) is a CMake build directory of this checkout. No GPU, no model.
 # The Python that CMake finds needs pytest. A missing test, a build of another checkout or a changed file is a FAIL.
@@ -33,7 +34,8 @@ proof() {
         fail "$build was built from another checkout" || return
     cmake --build "$build" --parallel "${JOBS:-4}" --target ragon-request-span-tests ragon-metal-serve-standin ||
         fail "the tests do not compile" || return
-    passes responses_length_cut && passes responses_completed_call && passes metal_chat_fields_standin
+    passes responses_length_cut && passes responses_completed_call && passes responses_unfinished_call &&
+        passes metal_chat_fields_standin
 }
 
 result=FAIL

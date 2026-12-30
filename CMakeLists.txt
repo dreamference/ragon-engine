@@ -104,6 +104,7 @@ function(add_request_span_test)
     target_include_directories(ragon-request-span-tests PRIVATE ${route})
     add_test(NAME responses_length_cut COMMAND ragon-request-span-tests length)
     add_test(NAME responses_completed_call COMMAND ragon-request-span-tests stop)
+    add_test(NAME responses_unfinished_call COMMAND ragon-request-span-tests unfinished)
     # The test holds the sender's lock.
     target_link_options(ragon-request-span-tests PRIVATE -Wl,--wrap=pthread_mutex_trylock,--wrap=pthread_mutex_lock,--wrap=pthread_mutex_unlock)
     # Its folder cannot be written: one line with the path and the reason.

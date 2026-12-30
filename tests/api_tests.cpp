@@ -692,6 +692,32 @@ static void test_tool_stream() {
     OutputParser p(false, tools);
     EXPECT(feed(p, "<tool_call>\n" + open).tool_calls.empty());
   }
+  // Why the answer ended decides about the text a call may have begun with, and an answer that stopped inside a call
+  // does not end as a finished one. A name that is no call's stays text either way.
+  const std::string first = call(param("path", "b"));
+  struct Stop { std::string text, content; size_t calls; bool malformed; };
+  for (const Stop& stop : {Stop{"The marker is <tool_call>", "The marker is <tool_call>", 0, false},
+                           Stop{"The marker is <tool_call>\n<func", "The marker is <tool_call>\n<func", 0, false},
+                           Stop{"<tool_call>\n<parameter=text>\nx", "<tool_call>\n<parameter=text>\nx", 0, false},
+                           Stop{"Now. <tool_call>\n<function=wri", "Now. ", 0, true},
+                           Stop{"Now. <tool_call>\n<function=write>\n<parameter=text>\nhalf", "Now. ", 0, true},
+                           Stop{"<tool_call>\n<parameter=write>\n<parameter=text>\nhalf", "", 0, true},
+                           Stop{first + "\n<tool_call>\n<function=write>\n<parameter=text>\nhalf", "", 1, true},
+                           Stop{first, "", 1, false}, Stop{"Done.", "Done.", 0, false}})
+    for (const std::string end : {"stop", "length", "repetition"})
+      for (const bool pieces : {false, true}) {
+        OutputParser p(false, tools, pieces);
+        const OutputParser::Delta d = p.push(stop.text);
+        std::string why = end;
+        const OutputParser::Delta rest = p.finish(why);
+        size_t calls = d.tool_calls.size() + rest.tool_calls.size();
+        for (const auto* part : {&d, &rest})
+          for (const auto& c : part->call_pieces) calls += c.last;
+        EXPECT(calls == stop.calls);
+        EXPECT((why == ragon::serve::kMalformedCall) == (stop.malformed && end == "stop"));
+        if (end == "stop") EXPECT(d.content + rest.content == stop.content);
+        else EXPECT(why == end);
+      }
   // The field: chat only, a boolean.
   json body = {{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})}};
   EXPECT(!parse_request(body, true).tool_stream);
@@ -2058,6 +2084,8 @@ EOF
       EXPECT(ended("length", report) ==
              json({{"status", "incomplete"}, {"incomplete_details", {{"reason", "max_output_tokens"}}}}));
     }
+    EXPECT(ended("malformed_tool_call", false) ==
+           json({{"status", "incomplete"}, {"incomplete_details", {{"reason", "malformed_tool_call"}}}}));
     EXPECT(ended("repetition", false) == json({{"status", "incomplete"}, {"incomplete_details", {{"reason", "repetition"}}},
                                                {"stop_reason", "repetition"}}));
     EXPECT(ended("repetition", true) == json({{"status", "completed"}, {"stop_reason", "repetition"}}));

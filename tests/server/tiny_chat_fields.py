@@ -305,16 +305,61 @@ def test_only_a_finished_call_is_a_call(tmp_path, pieces, written):
         body = ask(client, tools=TOOLS, stream=True, tool_stream=True, **NO_THINKING)
         _, _, calls, finishes, _, _ = stream_chat_parts(client.stream(CHAT, body)[1])
         whole, = client.post(CHAT, ask(client, tools=TOOLS, **NO_THINKING))["choices"]
-    assert not whole["message"]["content"]
+    assert not whole["message"]["content"] and whole["finish_reason"] == finishes[0]
     assert bool(whole["message"].get("tool_calls")) == (written == "{}")
     arguments = "".join(call["function"]["arguments"] for call in calls)
     assert calls[0]["function"]["name"] == "lookup"
     if written == "{}":
         assert (arguments, finishes) == (written, ["tool_calls"])
         return
-    assert finishes == ["stop"] and arguments and written.startswith(arguments)
+    assert finishes == ["malformed_tool_call"] and arguments and written.startswith(arguments)
     with pytest.raises(json.JSONDecodeError):
         json.loads(arguments)
+
+
+def ended(path, pieces, **fields):
+    """The answer of `pieces`, which the model ends by itself, on every route: the Responses object and its last event's
+    name, whole and streamed, then the chat choice's content, calls (name and arguments) and finish, whole, streamed
+    and in pieces."""
+    write_checkpoint(path, tool_call=True, pieces=pieces)
+    with running_server(path, *FLAGS, env={"RAGON_STRUCTURED": "0"}) as client:
+        body = {"model": client.model, "input": "Reply.", "tools": [{"type": "function", **FUNCTION}],
+                "reasoning": {"effort": "none"}, "temperature": 0, **fields}
+        last = client.stream("/v1/responses", {**body, "stream": True})[1][-1]
+        responses = [(last["event"], last["data"]["response"]), (None, client.post("/v1/responses", body))]
+        chat = ask(client, tools=TOOLS, **NO_THINKING)
+        choice, = client.post(CHAT, chat)["choices"]
+        chats = [(choice["message"]["content"] or "", [c["function"] for c in choice["message"].get("tool_calls") or []],
+                  [choice["finish_reason"]])]
+        for tool_stream in (False, True):
+            events = client.stream(CHAT, {**chat, "stream": True, "tool_stream": tool_stream})[1]
+            content, _, pieces_, finishes, _, _ = stream_chat_parts(events)
+            calls = {}
+            for piece in pieces_:
+                call = calls.setdefault(piece["index"], {"name": piece["function"].get("name"), "arguments": ""})
+                call["arguments"] += piece["function"]["arguments"]
+            chats.append((content, list(calls.values()), finishes))
+    return responses, chats
+
+
+@pytest.mark.parametrize("pieces", [["The marker is ", "<tool_call>"], ["The marker is ", "<tool_call>", "\n<func"]],
+                         ids=["marker", "marker-and-more"])
+def test_a_marker_at_the_end_of_an_answer_is_text(tmp_path, pieces):
+    responses, chats = ended(tmp_path, pieces)
+    for event, answer in responses:
+        assert event in (None, "response.completed") and answer["status"] == "completed", answer
+        assert [item["content"][0]["text"] for item in answer["output"]] == ["".join(pieces)]
+    assert chats == [("".join(pieces), [], ["stop"])] * 3
+
+
+def test_an_answer_that_stops_inside_a_call_is_not_finished(tmp_path):
+    responses, chats = ended(tmp_path, ["Now. ", *CALL[:4]])
+    for event, answer in responses:
+        assert event in (None, "response.incomplete") and answer["status"] == "incomplete", answer
+        assert answer["incomplete_details"] == {"reason": "malformed_tool_call"}
+        assert [item["type"] for item in answer["output"]] == ["message"]
+    assert [chat[2] for chat in chats] == [["malformed_tool_call"]] * 3
+    assert chats[0] == chats[1] == ("Now. ", [], ["malformed_tool_call"])
 
 
 def test_cached_tokens(server):

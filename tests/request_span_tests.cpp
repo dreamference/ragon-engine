@@ -444,7 +444,7 @@ class ResponsesRoute {
         job.sink.text("Before the call. ");
         job.sink.text("<tool_call><function=write><parameter=text>quotes </tool_call> and </function></tool_call> here");
         if (finish == "stop") job.sink.text("</parameter></function></tool_call>");
-        job.sink.done(finish, 2, 8, 0, 0, "");
+        job.sink.done(finish == "unfinished" ? "stop" : finish, 2, 8, 0, 0, "");
         return;
       }
       std::thread([sink = std::move(job.sink)] { sink.error("the pool is full", "kv_pool_exhausted"); }).detach();
@@ -526,14 +526,15 @@ int test_responses_finish(const std::string& finish) {
   }
   if (terminal_events != 1 || !text.starts_with("Before the call. ")) std::abort();
 
-  if (finish == "length") {
+  if (finish != "stop") {  // cut at the limit, or stopped by the model itself
+    const std::string reason = finish == "length" ? "max_output_tokens" : "malformed_tool_call";
     check(terminal_event == "response.incomplete", "expected response.incomplete, got " + terminal_event);
     check(terminal.at("status") == "incomplete" &&
-              terminal.at("incomplete_details").at("reason") == "max_output_tokens" &&
+              terminal.at("incomplete_details").at("reason") == reason &&
               terminal.at("usage").at("output_tokens") == 8,
-          "last token carries the length limit and usage");
-    check(completed_calls == 0, "cut tool call is never completed");
-    check(text == "Before the call. ", "only prose survives the cut, got: " + text);
+          "last token carries the reason and usage");
+    check(completed_calls == 0, "unfinished tool call is never completed");
+    check(text == "Before the call. ", "only prose survives, got: " + text);
   } else {
     check(terminal_event == "response.completed" && terminal.at("status") == "completed" &&
               !terminal.contains("incomplete_details"),
@@ -1082,7 +1083,8 @@ void test_sender(const std::string& path) {
 int main(int argc, char** argv) {
   if (argc != 2) return 2;
 #ifndef _WIN32
-  if (std::string_view(argv[1]) == "length" || std::string_view(argv[1]) == "stop")
+  if (std::string_view(argv[1]) == "length" || std::string_view(argv[1]) == "stop" ||
+      std::string_view(argv[1]) == "unfinished")
     return test_responses_finish(argv[1]);
 #endif
   std::ifstream in(argv[1]);

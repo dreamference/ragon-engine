@@ -229,6 +229,7 @@ struct ToolCall {
 // reads as JSON: closing it would let the client run half a command. Unfinished is a call that ends inside a parameter's
 // value, whatever tags the value quotes, with or without `stream_calls` (call_end). An unfinished call is dropped: it is
 // neither run nor text of the answer.
+inline const std::string kMalformedCall = "malformed_tool_call";
 class OutputParser {
  public:
   OutputParser(bool reasoning, const json& tools, bool stream_calls = false)
@@ -248,7 +249,8 @@ class OutputParser {
     std::vector<CallPiece> call_pieces;
   };
   Delta push(const std::string& text);
-  // The end of the answer and why it came, the finish_reason: only its own "stop" can end a value left open.
+  // The end of the answer and why it came, the finish_reason. An answer that stopped by itself inside a call is no
+  // finished one: its "stop" becomes kMalformedCall.
   Delta finish(std::string& why);
 
  private:
@@ -309,6 +311,7 @@ class OutputParser {
   Delta drain(bool final, bool stopped);
 
   bool in_reasoning_;
+  bool unfinished_ = false;  // the answer ended inside a call
   bool stream_calls_;
   int calls_ = 0;  // the calls finished so far (stream_calls)
   OpenCall call_;
@@ -360,8 +363,8 @@ class StrayThinkEnd {
 std::string new_id(const std::string& prefix);
 
 // Ends a Responses object: its status, its reason when it was cut, and the name of the stream's last event, which
-// follows the status, so a cut answer never reads as a finished one. A length cut (`finish` "length") is incomplete; a
-// repetition stop (API §9) too, unless `repetition_completed` (--repetition-report completed), and says stop_reason
+// follows the status, so a cut answer never reads as a finished one. A length cut (`finish` "length") is incomplete, and
+// so is one that stopped inside a call (kMalformedCall); a repetition stop (API §9) too, unless `repetition_completed` (--repetition-report completed), and says stop_reason
 // "repetition" either way. Both servers end a response here.
 std::string end_response(json& response, const std::string& finish, bool repetition_completed);
 
