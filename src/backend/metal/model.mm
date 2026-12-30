@@ -2082,7 +2082,7 @@ void Model::commit(int n, int pos0) {
 
 namespace {
 // The target's sampling distribution for one row from its top-k logits (descending): temperature, top-p, min-p,
-// as core's speculative path builds it (target_dist in core/speculate.cpp).
+// as core's speculative path builds it (target_dist in core/accept.cpp).
 Dist row_dist(const float* vals, const int* ids, int k, const Model::SpecSampling& p) {
   std::vector<double> probs(static_cast<size_t>(k));
   double sum = 0;

@@ -137,8 +137,8 @@
 // unreadable, the defaults are --sessions 2, --batch 2, --max-context 65,536 as before. One start line says what
 // was chosen and why. Placement only: a server sized so computes what the same three flags given by hand compute.
 //
-// With --draft, requests decode speculatively with the DFlash2 drafter (requests that set penalties
-// decode plainly). GET /metrics exports SGLang's counter names, so M0's replay harness reads them as is.
+// With --draft, requests decode speculatively with the DFlash2 drafter. GET /metrics exports SGLang's counter names, so
+// M0's replay harness reads them as is.
 #if RAGON_MINI_HTTP
 // Builds without proxygen (the HIP engine on Windows): the same API subset over the built-in HTTP front.
 #include "serve/mini_http.hpp"
@@ -268,7 +268,10 @@ struct Metrics {
               {"tree_branch_steps", spec.tree_branch_steps}, {"tree_off_chain", spec.tree_off_chain},
               {"sparse_steps", spec.sparse_steps}, {"sparse_fallbacks", spec.sparse_fallbacks},
               {"drafter_off_steps", spec.drafter_off_steps}, {"drafter_switches", spec.drafter_switches},
-              {"ride_steps", spec.ride_steps}, {"shadow_total_steps", spec.shadow_total_steps}, {"shadow_dflash_all", spec.shadow_dflash_all},
+              {"ride_steps", spec.ride_steps},
+              {"plain_rows", {{"sampling", spec.plain_sampling}, {"guard_off", spec.drafter_off_steps},
+                              {"fanout", spec.plain_fanout}}},
+              {"shadow_total_steps", spec.shadow_total_steps}, {"shadow_dflash_all", spec.shadow_dflash_all},
               {"shadow_best", spec.shadow_best}};
     for (int b = 0; b < 5; ++b) {
       j["shadow_steps"].push_back(spec.shadow_steps[b]);
@@ -343,6 +346,11 @@ struct Metrics {
     }
     counter("ragon:drafter_off_steps_total", spec.drafter_off_steps,
             "Plain one-row steps taken because the drafter-off guard had switched a session's drafter off.");
+    out += "# HELP ragon:plain_rows_total Rows decoded one at a time although a drafter is loaded, by reason.\n"
+           "# TYPE ragon:plain_rows_total counter\n";
+    for (const auto& [reason, n] : std::initializer_list<std::pair<const char*, long>>{
+             {"sampling", spec.plain_sampling}, {"guard_off", spec.drafter_off_steps}, {"fanout", spec.plain_fanout}})
+      out += "ragon:plain_rows_total{model_name=\"" + model + "\",reason=\"" + reason + "\"} " + std::to_string(n) + "\n";
     counter("ragon:drafter_switches_total", spec.drafter_switches,
             "Times the drafter-off guard switched a session's drafter off or back on.");
     auto gauge = [&](const char* name, double v, const char* help) {
@@ -1763,6 +1771,7 @@ class Scheduler {
       if (r.job.req.logprobs) require_finite(r.rows);
     } else {
       r.logits = eng.step(r.pending.back());
+      eng.count_plain(r.job.session, r.job.req.sampling);
       r.rows.clear();  // emit reads r.logits, not an earlier batched step's row
       r.pending = {eng.sample(r.logits, r.job.req.sampling, eng.history())};
     }

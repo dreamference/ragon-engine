@@ -3,8 +3,8 @@
 
 The prompt asks for one word, so a default greedy request ends after a few tokens; with `ignore_eos` the same request
 must report exactly `max_tokens` completion tokens, finish with `length`, and begin with the default answer (the ban
-changes a choice only where a stop would have been chosen). `presence_penalty` set above 0 makes a request decode
-plainly (API §3), which is the plain path here. Fit's card sends the shape of FIT below.
+changes a choice only where a stop would have been chosen). Sampling with `top_k` 0 decodes plainly (API §3), at a
+temperature near 0 with the same choices, which is the plain path here. Fit's card sends the shape of FIT below.
 
     RAGON_SERVE_URL=http://<addr>:<port> python3 -m pytest tests/server/test_ignore_eos.py -q
 """
@@ -17,7 +17,7 @@ from conftest import stream_chat_parts
 SHORT = [{"role": "user", "content": "Answer with one word only: what colour is the sky on a clear day?"}]
 FIT = {"temperature": 0, "stream": True, "stream_options": {"include_usage": True},
        "chat_template_kwargs": {"enable_thinking": False}, "repetition_detection": False}
-PLAIN = {"presence_penalty": 0.01}  # decodes without the drafter
+PLAIN = {"temperature": 0.001, "top_k": 0, "seed": 1}  # decodes without the drafter
 LONG = [{"role": "user", "content": "Write a long, detailed essay on the history of bridges, from stepping stones to "
                                     "suspension bridges. Do not stop early."}]
 

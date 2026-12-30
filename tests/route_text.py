@@ -16,8 +16,7 @@ from pathlib import Path
 
 PARTS = [("serve/main.cpp", "struct JobSink {")]
 FILES = {
-    "spec_sampling.hpp": [("core/speculate.cpp", "Dist target_dist("),
-                          ("core/speculate.cpp", "bool Engine::can_speculate(")],
+    "spec_sampling.hpp": [("core/speculate.cpp", "bool Engine::can_speculate(")],
     "handler_parts.hpp": PARTS,
     "route_parts.hpp": [("serve/image_input.hpp", "struct ImageError :"), *PARTS],
     "generate_responses.hpp": [("serve/main.cpp", "  std::string take_body() {"),

@@ -19,6 +19,7 @@ LENGTH, TOKENS = 512, 150
 FLAGS = ["--sessions", 1, "--batch", 1, "--max-context", 1024, "--prefix-kv-mb", 0]
 # Every step drafts (the server stops drafting for an answer whose drafts are rarely right).
 DRAFT = ["--draft-head", "full", "--draft-off-below", 0]
+OFF = {"chat_template_kwargs": {"enable_thinking": False}}
 
 
 def blocks(seed: int) -> list:
@@ -81,6 +82,101 @@ def test_drafter_does_not_change_greedy_output(target, plain, flags, used):
     assert stats["accepted"] > 0 and stats["accept_histogram"][0] > 0, stats
     assert (stats["tree_steps"] > 0) == (flags != ["--tree", 0]), stats
     assert used is None or stats[used] > 0, stats
+
+
+# This model's best token leads by about 19 and its next one by about 10, hence the large values.
+PENALTIES = [{"presence_penalty": 20}, {"presence_penalty": -20}, {"repetition_penalty": 0.25},
+             {"presence_penalty": 6, "repetition_penalty": 4}, {}]
+SCHEMA = {"response_format": {"type": "json_schema", "json_schema": {"name": "one", "schema": {
+    "type": "object", "additionalProperties": False, "required": ["a"],
+    "properties": {"a": {"type": "string"}}}}}}
+
+
+def penalised(client, at_once: int, penalties=PENALTIES, schema=SCHEMA) -> list:
+    """The greedy answer to every prompt and penalty, `at_once` requests at a time, `schema` on every other prompt."""
+    def ask(case):
+        (text, _), penalty, more = case
+        result = client.post("/v1/chat/completions", {
+            "model": client.model, "messages": [{"role": "user", "content": text}], "max_tokens": 24, "temperature": 0,
+            "repetition_detection": False, **OFF, **penalty, **more})
+        return result["choices"][0]["message"]["content"], result["usage"]["completion_tokens"]
+
+    asked = [(case, penalty, schema if i % 2 else {}) for i, case in enumerate(list(cases().values())[4:10])
+             for penalty in penalties]
+    with ThreadPoolExecutor(at_once) as pool:
+        return list(pool.map(ask, asked))
+
+
+@pytest.fixture(scope="module")
+def penalised_plain(target):
+    with serve(target, *FLAGS) as client:
+        got = penalised(client, 1)
+    # Every penalty changes some answer, so a drafter that dropped one would show.
+    for i in range(len(PENALTIES) - 1):
+        assert any(got[at + i] != got[at + len(PENALTIES) - 1] for at in range(0, len(got), len(PENALTIES))), PENALTIES[i]
+    return got
+
+
+@pytest.mark.parametrize("at_once", [1, 2])
+@pytest.mark.parametrize("flags", [[], ["--tree", 0], ["--lookup", 2], ["--draft-off-below", 20]],
+                         ids=["tree", "chain", "lookup", "guard"])
+def test_a_penalised_answer_is_the_one_without_a_drafter(target, penalised_plain, flags, at_once):
+    with serve(target, "--sessions", at_once, "--batch", at_once, *FLAGS[4:], "--draft", target / "drafter", *DRAFT,
+               *flags) as client:
+        assert penalised(client, at_once) == penalised_plain
+        stats = client.request("/spec_stats")[1]
+    assert stats["drafted"] > stats["accepted"] > 0, stats
+    assert (stats["batched_steps"] > 0) == (at_once > 1), stats
+    rows = stats["plain_rows"]
+    assert (rows["guard_off"] > 0) == ("--draft-off-below" in flags), stats
+    assert (stats["ride_steps"] > 0) == ("--draft-off-below" in flags and at_once > 1), stats
+    assert rows["sampling"] == rows["fanout"] == 0, stats
+
+
+def test_a_penalised_request_rides_along(target):
+    """After this penalty every draft is wrong, which switches drafting off after 16 steps. The request then takes one row
+    in the batches of the three beside it, which draft on, and draws from all of that row."""
+    beside = [{"presence_penalty": -20}, {}, {}, {}]
+    with serve(target, *FLAGS) as client:
+        alone = penalised(client, 1, beside, {})
+    with serve(target, "--sessions", 4, "--batch", 4, *FLAGS[4:], "--draft", target / "drafter", "--draft-head", "full",
+               "--draft-off-below", 20) as client:
+        assert penalised(client, 4, beside, {}) == alone
+        assert client.request("/spec_stats")[1]["ride_steps"] > 5
+
+
+def test_every_penalty_drafts(target):
+    with serve(target, *FLAGS, "--draft", target / "drafter", *DRAFT) as client:
+        for penalty in PENALTIES[:-1]:
+            before = client.request("/spec_stats")[1]["drafted"]
+            client.post("/v1/completions", {"model": client.model, "prompt": cases()["runs-0"][0], "max_tokens": 40,
+                                            "repetition_detection": False, "seed": 1, **penalty})
+            assert client.request("/spec_stats")[1]["drafted"] > before, penalty
+
+
+def test_plain_rows_are_counted_by_reason(target):
+    text = cases()["runs-0"][0]
+    flags = ["--sessions", 2, "--batch", 2, *FLAGS[4:], "--fanout-plain-above", 1, "--draft", target / "drafter", *DRAFT]
+    with serve(target, *flags) as client:
+        def rows():
+            return client.request("/spec_stats")[1]["plain_rows"]
+
+        def ask(tokens, **fields):
+            client.post("/v1/completions", {"model": client.model, "prompt": text, "max_tokens": tokens, "temperature": 0,
+                                            "repetition_detection": False, **fields})
+
+        ask(30, presence_penalty=1.5)
+        assert rows() == {"sampling": 0, "guard_off": 0, "fanout": 0}
+        ask(30, temperature=1, top_k=0, ignore_eos=True)
+        assert rows() == {"sampling": 29, "guard_off": 0, "fanout": 0}
+        ask(2000, ignore_eos=True)  # to the context's end, drafting all the way
+        assert rows() == {"sampling": 29, "guard_off": 0, "fanout": 0}
+        ask(200, ignore_eos=True, n=2)
+        now = rows()
+        assert now["fanout"] > 0 and now["sampling"] == 29, now
+        metrics = client.request("/metrics")[1]
+        for reason, count in now.items():
+            assert re.search(rf'ragon:plain_rows_total{{model_name="[^"]*",reason="{reason}"}} {count}\n', metrics), reason
 
 
 @pytest.mark.parametrize("flags", [None, [], ["--tree", 0], ["--lookup", 2]], ids=["plain", "tree", "chain", "lookup"])
@@ -174,7 +270,6 @@ TOOLS = {"tools": [{"type": "function", "function": {"name": "f", "parameters": 
 # Each is chosen in another place: on the device, from its best few (the most it lists is 64), or from the whole row.
 CHOICES = [{"temperature": 0}, {"temperature": 0.01, "seed": 1}, {"temperature": 0.01, "seed": 1, "top_k": 64},
            {"temperature": 0.01, "seed": 1, "top_k": 0}, {"temperature": 0, "presence_penalty": 0.01}]
-OFF = {"chat_template_kwargs": {"enable_thinking": False}}
 TAG_ENDS = ["--stray-think-end", "on"]
 ENDS = [(key, END if key == "K" else value) for key, value in blocks(2)]
 ONCE = walk(ENDS, 60) + STOP_LINE  # the answer

@@ -6,6 +6,7 @@
 #include <random>
 #include <span>
 #include <stdexcept>
+#include <vector>
 
 namespace ragon {
 
@@ -18,6 +19,9 @@ struct SamplingParams {
   float repetition_penalty = 1.f;
   uint64_t seed = 0;  // 0 = random
 };
+
+// Whether p moves the logits of tokens already written.
+inline bool penalizes(const SamplingParams& p) { return p.presence_penalty != 0.f || p.repetition_penalty != 1.f; }
 
 // Logits that are not all finite (NaN or inf) mean the forward pass went wrong. Sampled anyway, they gave
 // token 0 ('!') over and over, or a uniform draw streamed as a healthy answer (sglang#33187, vllm#53305);
@@ -42,6 +46,16 @@ class ConstraintError : public std::runtime_error {
  public:
   using std::runtime_error::runtime_error;
 };
+
+// What the next token is chosen from, best first: one row's logits after the penalties over `output`, the allowed ones
+// under `mask` (null: all), the best one when greedy, else the top k. The plain draw and a draft's check both start
+// here, so a penalised draft is judged by the plain sampler's law. Throws as sample_logits_masked does.
+struct TopLogits {
+  std::vector<float> vals;
+  std::vector<int> ids;
+};
+TopLogits top_logits(std::span<const float> logits, const SamplingParams& p, std::span<const int> output,
+                     const int32_t* mask);
 
 // Picks the next token from one row of logits. Presence and repetition penalties apply once to each
 // distinct token of `output`, the tokens the request has generated so far: like production, they never

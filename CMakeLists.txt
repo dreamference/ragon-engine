@@ -502,11 +502,10 @@ target_include_directories(ragon-spec-tests PRIVATE src ${spec_text})
 target_compile_definitions(ragon-spec-tests PRIVATE RAGON_BACKEND_METAL)
 add_test(NAME spec COMMAND ragon-spec-tests)
 add_test(NAME spec_penalty_sampling COMMAND ragon-spec-tests penalty)
-set_tests_properties(spec_penalty_sampling PROPERTIES WILL_FAIL TRUE) # bug #5336
 add_test(NAME spec_penalty_rows COMMAND ragon-spec-tests penalty-rows)
 add_test(NAME spec_penalty_one COMMAND ragon-spec-tests penalty-one)
 add_test(NAME spec_penalty_two COMMAND ragon-spec-tests penalty-two)
-set_tests_properties(spec_penalty_rows spec_penalty_one spec_penalty_two PROPERTIES WILL_FAIL TRUE) # bug #5336
+add_test(NAME spec_penalty_tree COMMAND ragon-spec-tests penalty-tree)
 add_test(NAME spec_neutral_sampling COMMAND ragon-spec-tests neutral)
 
 # The GPU half, to the endif() at the end; not indented, so the platform branches' edits to it still apply.

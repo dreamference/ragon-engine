@@ -58,12 +58,20 @@ DraftTree build_tree(int anchor, const int* cand, const float* scores, int E, in
 // Fills the device description (kernels::TreeDesc). Returns the number of gdn paths.
 int describe_tree(const DraftTree& t, kernels::TreeDesc& d);
 
-// Greedy: argmax[r] is row r's target argmax. Returns the accepted path's rows (row 0 first); next: the token after.
-std::vector<int> accept_tree_greedy(const DraftTree& t, const int* argmax, int& next);
+// Greedy: argmax(r) is row r's target argmax, asked for the accepted path's rows only. Returns that path's rows (row 0
+// first); next: the token after.
+std::vector<int> accept_tree_greedy(const DraftTree& t, const std::function<int(int)>& argmax, int& next);
+inline std::vector<int> accept_tree_greedy(const DraftTree& t, const int* argmax, int& next) {
+  return accept_tree_greedy(t, [=](int r) { return argmax[r]; }, next);
+}
 
-// Sampled: P[r] is the target's distribution after row r; q(e, tok) the draft's probability of tok as the chain's
+// Sampled: P(r) is the target's distribution after row r, asked for the accepted path's rows only; q(e, tok) the draft's probability of tok as the chain's
 // token at depth e + 1 (the chain's rows were drawn from it). Returns the accepted path's rows; next: the token after.
-std::vector<int> accept_tree_sampled(const DraftTree& t, const std::vector<Dist>& P,
+std::vector<int> accept_tree_sampled(const DraftTree& t, const std::function<Dist(int)>& P,
                                      const std::function<double(int, int)>& q, std::mt19937_64& rng, int& next);
+inline std::vector<int> accept_tree_sampled(const DraftTree& t, const std::vector<Dist>& P,
+                                            const std::function<double(int, int)>& q, std::mt19937_64& rng, int& next) {
+  return accept_tree_sampled(t, [&](int r) { return P[r]; }, q, rng, next);
+}
 
 }  // namespace ragon

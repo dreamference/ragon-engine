@@ -19,6 +19,7 @@
 
 #include "core/accept.hpp"
 #include "core/lookup.hpp"
+#include "core/penalty_rows.hpp"
 #include "core/tree.hpp"
 #include "core/walk.hpp"
 #include "core/sampling.hpp"
@@ -50,7 +51,7 @@ double prob(const ragon::Dist& d, int t) {
   return 0;
 }
 
-// The extracted verifier functions use no device state except the presence of a drafter.
+// The extracted rule uses no device state except the presence of a drafter.
 using ragon::Dist;
 using ragon::SamplingParams;
 struct Engine {
@@ -88,7 +89,9 @@ bool check_penalty_sampling(bool neutral) {
     expected[c.second] = 1. - expected[c.first];
 
     const bool eligible = Engine{true}.can_speculate(sampling);
-    const Dist row = target_dist(logits.data(), ids.data(), ids.size(), sampling);
+    const std::vector<int> anchor{c.history.back()};
+    const Dist row = ragon::PenaltyRows{.p = sampling, .output = c.history, .token = anchor,
+                                        .logits = [&](int) { return std::span(logits); }}.dist(0);
     double error = 0.;
     for (int id : ids) error = std::max(error, std::abs(prob(row, id) - expected[id]));
 
@@ -153,32 +156,11 @@ std::array<double, kPenV> penalty_law(const SamplingParams& p, const std::vector
 }
 
 // One request's part of a verify: rows (the anchor, then the drafts) from row `row0` of the pass's logits.
-struct PenaltyVerify {
-  const SamplingParams& p;
-  const std::vector<int>& output;  // the request's output, its last token the anchor
-  const std::vector<int>& rows;
-  const std::vector<float>& logits;
-  int row0;
-
-  // The verifier's rule for a request without a penalty: it is given no output.
-  Dist dist(int r) const {
-    const float* row = logits.data() + size_t(row0 + r) * kPenV;
-    std::array<int, kPenV> ids{0, 1, 2, 3};
-    std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return row[a] > row[b]; });
-    std::array<float, kPenV> vals{};
-    for (int i = 0; i < kPenV; ++i) vals[i] = row[ids[i]];
-    return target_dist(vals.data(), ids.data(), p.temperature <= 0.f ? 1 : kPenV, p);
-  }
-  std::pair<int, int> accept(const std::function<double(int, int)>& q, std::mt19937_64& rng) const {
-    const int E = int(rows.size()) - 1;
-    std::vector<Dist> P;
-    for (int r = 0; r <= E; ++r) P.push_back(dist(r));
-    if (p.temperature > 0.f) return ragon::accept_sampled(P, std::vector<int>(rows.begin() + 1, rows.end()), q, rng);
-    int accepted = 0;
-    while (accepted < E && rows[accepted + 1] == P[accepted][0].first) ++accepted;
-    return {accepted, P[accepted][0].first};
-  }
-};
+ragon::PenaltyRows penalty_rows(const SamplingParams& p, const std::vector<int>& output, const std::vector<int>& rows,
+                                const std::vector<float>& logits, int row0) {
+  return {.p = p, .output = output, .token = rows, .cut = int(rows.size()) - 1,
+          .logits = [&logits, row0](int r) { return std::span(logits).subspan(size_t(row0 + r) * kPenV, kPenV); }};
+}
 
 struct PenaltyCase {
   const char* name;
@@ -199,8 +181,9 @@ bool check_penalty_rows() {
       for (int d = 0; d < 64; ++d) {
         const std::vector<int> rows{output.back(), d % 4, d / 4 % 4, d / 16};
         std::vector<float> logits;
+        logits.reserve(rows.size() * kPenV);
         for (int t : rows) logits.insert(logits.end(), kPenTarget[t].begin(), kPenTarget[t].end());
-        const PenaltyVerify v{p, output, rows, logits, 0};
+        const ragon::PenaltyRows v = penalty_rows(p, output, rows, logits, 0);
         std::vector<int> seen = output;
         for (int r = 0; r < int(rows.size()); ++r) {
           if (r) seen.push_back(rows[r]);
@@ -237,8 +220,9 @@ PenaltyRun penalty_decode(const std::vector<SamplingParams>& ps, int len, std::m
       for (int t : rows[i]) logits.insert(logits.end(), kPenTarget[t].begin(), kPenTarget[t].end());
     }
     for (int i = 0; i < n; ++i) {
-      const PenaltyVerify v{ps[i], run.out[i], rows[i], logits, i * (E + 1)};
-      const auto [accepted, next] = v.accept([&](int, int t) { return prob(drafter, t); }, rng);
+      const auto [path, next] = ragon::accept_penalized(penalty_rows(ps[i], run.out[i], rows[i], logits, i * (E + 1)),
+                                                        [&](int, int t) { return prob(drafter, t); }, rng);
+      const int accepted = int(path.size()) - 1;
       run.refused += accepted < E;
       for (int e = 2; e <= accepted; ++e)
         run.repeated += std::count(rows[i].begin() + 1, rows[i].begin() + e, rows[i][e]) > 0;
@@ -304,6 +288,70 @@ bool check_penalty_decode(int sessions) {
                 passed ? "ok" : "FAIL");
     ok &= passed;
   }
+  return ok;
+}
+
+// A tree's row counts the tokens on its own path and none of its siblings, and a masked row draws over the allowed tokens
+// after the penalties. Rows 1 and 2 are the chain, 3 a sibling of row 1, 4 its child, 5 a sibling of row 2.
+bool check_penalty_tree() {
+  ragon::DraftTree t;
+  t.E = 2;
+  t.parent = {-1, 0, 1, 0, 3, 1};
+  t.token = {0, 1, 2, 2, 2, 3};
+  t.children = {{1, 3}, {2, 5}, {}, {4}, {}, {}};
+  const std::vector<std::vector<int>> below{{}, {1}, {1, 2}, {2}, {2, 2}, {1, 3}};
+  const std::vector<int32_t> masks{0xb, 0xe, 0xf, 0x7, 0xd, 0x5};
+  std::vector<float> logits;
+  for (int x : t.token) logits.insert(logits.end(), kPenTarget[x].begin(), kPenTarget[x].end());
+  const Dist drafter{{1, .6}, {2, .4}};
+  constexpr int draws = 100000;
+  bool ok = true;
+  for (const PenaltyCase& c : kPenCases)
+    for (const bool masked : {false, true}) {
+      SamplingParams p{.temperature = 1.f, .top_k = 3, .top_p = 1.f, .presence_penalty = c.presence,
+                       .repetition_penalty = c.repetition};
+      const std::vector<int> output{3, 0};
+      ragon::PenaltyRows rows = penalty_rows(p, output, t.token, logits, 0);
+      rows.tree = &t;
+      if (masked) rows.masks = masks.data(), rows.words = 1;
+      const auto law = [&](int r) {
+        std::vector<int> seen = output;
+        seen.insert(seen.end(), below[r].begin(), below[r].end());
+        return penalty_law(p, seen, masked ? uint32_t(masks[r]) : 15u);
+      };
+      double error = 0;
+      for (int r = 0; r < t.rows(); ++r)
+        for (int x = 0; x < kPenV; ++x) error = std::max(error, std::abs(prob(rows.dist(r), x) - law(r)[x]));
+      // The first token of the step, whichever branch it came by; the drafts are drawn from q as the engine draws them.
+      std::mt19937_64 rng(5336);
+      std::array<double, kPenV> seen{};
+      for (int trial = 0; trial < draws; ++trial) {
+        t.token[1] = ragon::draw(drafter, rng), t.token[3] = 3 - t.token[1];
+        std::copy(kPenTarget[t.token[1]].begin(), kPenTarget[t.token[1]].end(), logits.begin() + kPenV);
+        std::copy(kPenTarget[t.token[3]].begin(), kPenTarget[t.token[3]].end(), logits.begin() + 3 * kPenV);
+        const auto [path, next] = ragon::accept_penalized(rows, [&](int, int x) { return prob(drafter, x); }, rng);
+        seen[path.size() > 1 ? t.token[path[1]] : next] += 1. / draws;
+      }
+      t.token[1] = 1, t.token[3] = 2;
+      std::copy(kPenTarget[1].begin(), kPenTarget[1].end(), logits.begin() + kPenV);
+      std::copy(kPenTarget[2].begin(), kPenTarget[2].end(), logits.begin() + 3 * kPenV);
+      double tv = 0;
+      for (int x = 0; x < kPenV; ++x) tv += std::abs(seen[x] - law(0)[x]) / 2;
+      // Greedy: each accepted row holds its parent row's best token, and the token after is the last row's.
+      p.temperature = 0.f;
+      const auto best = [&](int r) {
+        const std::array<double, kPenV> l = law(r);
+        return int(std::max_element(l.begin(), l.end()) - l.begin());
+      };
+      const auto [path, next] = ragon::accept_penalized(rows, nullptr, rng);
+      bool greedy = next == best(path.back());
+      for (size_t i = 1; i < path.size(); ++i) greedy &= t.parent[path[i]] == path[i - 1] && t.token[path[i]] == best(path[i - 1]);
+      for (int child : t.children[path.back()]) greedy &= t.token[child] != next;
+      const bool passed = error <= 1e-6 && tv <= .02 && greedy;
+      std::printf("penalty tree%s, %s: max error %.2e, TV %.4f, greedy %s: %s\n", masked ? " under masks" : "", c.name,
+                  error, tv, greedy ? "right" : "wrong", passed ? "ok" : "FAIL");
+      ok &= passed;
+    }
   return ok;
 }
 
@@ -1354,6 +1402,7 @@ bool check_thinking_budget() {
 int main(int argc, char** argv) {
   if (argc == 2 && std::string_view(argv[1]) == "penalty") return check_penalty_sampling(false) ? 0 : 1;
   if (argc == 2 && std::string_view(argv[1]) == "penalty-rows") return check_penalty_rows() ? 0 : 1;
+  if (argc == 2 && std::string_view(argv[1]) == "penalty-tree") return check_penalty_tree() ? 0 : 1;
   if (argc == 2 && std::string_view(argv[1]) == "penalty-one") return check_penalty_decode(1) ? 0 : 1;
   if (argc == 2 && std::string_view(argv[1]) == "penalty-two") return check_penalty_decode(2) ? 0 : 1;
   if (argc == 2 && std::string_view(argv[1]) == "neutral") return check_penalty_sampling(true) ? 0 : 1;

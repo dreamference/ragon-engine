@@ -47,6 +47,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 #include "backend/error.hpp"
 #include "core/load_profile.hpp"
@@ -55,6 +56,7 @@
 #include "core/engine.hpp"
 #include "core/kernels.cuh"
 #include "core/accept.hpp"
+#include "core/penalty_rows.hpp"
 #include "core/lookup.hpp"
 #include "core/walk.hpp"
 #include "core/safetensors.hpp"
@@ -137,38 +139,6 @@ struct StepSplit {
 StepSplit& step_split() {
   static StepSplit s;
   return s;
-}
-
-// The target's sampling distribution for one row from its top-K logits (sorted, descending): the chain
-// of Engine::sample (temperature, top-k, top-p, min-p), as (token, probability) pairs.
-Dist target_dist(const float* vals, const int* ids, int K, const SamplingParams& p) {
-  const int k = (p.top_k > 0 && p.top_k < K) ? p.top_k : K;
-  std::vector<double> probs(k);
-  double sum = 0;
-  for (int i = 0; i < k; ++i) sum += probs[i] = std::exp((double(vals[i]) - vals[0]) / p.temperature);
-  for (double& pr : probs) pr /= sum;
-  int keep = k;
-  if (p.top_p < 1.f) {
-    double cum = 0;
-    for (int i = 0; i < k; ++i) {
-      cum += probs[i];
-      if (cum >= p.top_p) {
-        keep = i + 1;
-        break;
-      }
-    }
-  }
-  if (p.min_p > 0.f) {
-    const double floor = probs[0] * p.min_p;
-    int n = 0;
-    while (n < keep && probs[n] >= floor) ++n;
-    keep = std::max(n, 1);
-  }
-  double kept = 0;
-  for (int i = 0; i < keep; ++i) kept += probs[i];
-  Dist d(keep);
-  for (int i = 0; i < keep; ++i) d[i] = {ids[i], probs[i] / kept};
-  return d;
 }
 
 // RAGON_DUMP_STEPS=FILE (a measurement aid for tree verification, BACKLOG 26): every one-stream speculative step appended
@@ -589,11 +559,14 @@ bool Engine::tree_step(const Session& s, bool use_lookup, bool want_logits, int 
 }
 
 bool Engine::can_speculate(const SamplingParams& p) const {
-  // Penalties are applied over the full vocabulary on the host; the accept step sees only each row's
-  // top-K. Requests that set them decode without speculation.
-  if (!draft_ || p.presence_penalty != 0.f || p.repetition_penalty != 1.f) return false;
   // Sampling needs the target's whole truncated distribution from the top 64 logits.
-  return p.temperature <= 0.f || (p.top_k > 0 && p.top_k <= 64);
+  return draft_ && (p.temperature <= 0.f || (p.top_k > 0 && p.top_k <= 64));
+}
+
+void Engine::count_plain(int session, const SamplingParams& p) {
+  if (!draft_) return;
+  SpecStats& spec = sessions_.at(session).spec;
+  ++(can_speculate(p) ? spec.plain_fanout : spec.plain_sampling);
 }
 
 void Engine::set_step_graphs(bool on) {
@@ -1298,6 +1271,7 @@ void Engine::plan_accept(StepPlan& sp, const float* vals, const int* ids) {
     for (int i = 0; i < V; ++i)
       valid[i] = require_finite_topk_masked({vals + size_t(i) * K, size_t(K)}, {ids + size_t(i) * K, size_t(K)},
                                             model_->config().vocab);
+    if (penalizes(*sp.p)) return plan_accept_penalized(sp);
     const int K16 = draft_->config().selector_top_k;
     if (sp.tree) {  // the tree under its masks: the rules of the unmasked tree, dead nodes never entered
       if (sp.greedy) {
@@ -1341,6 +1315,7 @@ void Engine::plan_accept(StepPlan& sp, const float* vals, const int* ids) {
     return;
   }
   require_finite_topk({vals, size_t(V) * K}, {ids, size_t(V) * K}, model_->config().vocab);
+  if (penalizes(*sp.p)) return plan_accept_penalized(sp);
   if (sp.tree) {  // BACKLOG 26: the accepted path through the tree (core/tree.hpp)
     if (sp.greedy) {
       sp.path = accept_tree_greedy(sp.tr, ids, sp.next);
@@ -1382,6 +1357,38 @@ void Engine::plan_accept(StepPlan& sp, const float* vals, const int* ids) {
   const auto [acc, tok] = accept_sampled(P, std::vector<int>(sp.rows.begin() + 1, sp.rows.end()), q_of, sp.s->rng);
   sp.accepted = acc;
   sp.next = tok;
+}
+
+void Engine::plan_accept_penalized(StepPlan& sp) {
+  const size_t vocab = model_->config().vocab;
+  const int K16 = draft_->config().selector_top_k;
+  std::vector<float> row(vocab);
+  PenaltyRows rows{.p = *sp.p, .output = output_with(*sp.s, sp.anchor), .token = sp.rows};
+  rows.tree = sp.tree ? &sp.tr : nullptr;
+  rows.cut = sp.masked ? sp.cut : sp.E;
+  rows.masks = !sp.masked ? nullptr : sp.mask ? sp.mask : mask_pin_;
+  rows.words = mask_words_;
+  rows.logits = [&](int r) -> std::span<const float> {
+    check(gpu::memcpy_sync(row.data(), logits_dev_ + size_t(sp.row0 + r) * vocab, vocab * sizeof(float), gpu::kD2H),
+          "penalised row");
+    return row;
+  };
+  const auto q_of = [&](int e, int token) {
+    if (sp.use_lookup) return token == sp.rows[e + 1] ? 1.0 : 0.0;  // a deterministic proposal
+    double qt = 0;
+    const int* cand = sp.cand.data() + size_t(e) * K16;
+    for (int k = 0; k < K16; ++k)
+      if (cand[k] == token) qt += sp.q[e][k];
+    return qt;
+  };
+  std::tie(sp.path, sp.next) = accept_penalized(rows, q_of, sp.s->rng);
+  sp.accepted = static_cast<int>(sp.path.size()) - 1;
+}
+
+std::vector<int> Engine::output_with(const Session& s, int anchor) const {
+  std::vector<int> out(s.history.begin() + std::min(s.history.size(), s.prompt_len), s.history.end());
+  out.push_back(anchor);
+  return out;
 }
 
 void Engine::plan_count(StepPlan& sp) {
@@ -1886,8 +1893,8 @@ void Engine::speculate_batch(std::span<SeqStep> seqs) {
         const int* ids = pin_->topk_ids + at;
         if (p.seed != 0 && p.temperature > 0.f) sp.s->rng.seed(p.seed + sp.s->history.size() + 1);
         sp.accepted = 0;
-        if (!own[i].empty()) {  // no penalties here (can_speculate), so the output so far does not matter
-          sp.next = sample_logits(own[i], p, {}, sp.s->rng);
+        if (!own[i].empty()) {
+          sp.next = sample_logits(own[i], p, output_with(*sp.s, sp.anchor), sp.s->rng);
           continue;
         }
         require_finite_topk({vals, size_t(sp.K)}, {ids, size_t(sp.K)}, static_cast<int>(vocab));

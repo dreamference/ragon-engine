@@ -254,6 +254,9 @@ struct SpecStats {
   // and its switches (off, or back on).
   long drafter_off_steps = 0, drafter_switches = 0;
   long ride_steps = 0;  // BATCHING §5.8 stage 10: of those, the ones that rode in a batch's verify (speculate_batch)
+  // With a drafter, a server's other rows decoded one at a time, by reason: sampling the drafter does not serve (top_k 0
+  // or above 64) and the plain fan-out. An answer ends before a block of one, so with drafter_off_steps they are all.
+  long plain_sampling = 0, plain_fanout = 0;
   // Shadow scoring, per bucket of match length (3, 4-7, 8-15, 16-31, 32+): steps with a proposal, the
   // tokens the proposal would have had accepted (its agreement with what was generated next), and the
   // drafter's accepted tokens on the same steps. `shadow_best` adds up the better of the two per step.
@@ -395,6 +398,8 @@ class Engine {
   const std::string& session_key(int i) const { return sessions_.at(i).key; }
   int session_history(int i) const { return static_cast<int>(sessions_.at(i).history.size()); }
   bool can_speculate(const SamplingParams& p) const;
+  // Counts a plain step of session i that was not speculate()'s (SpecStats::plain_sampling, plain_fanout).
+  void count_plain(int session, const SamplingParams& p);
   // `row_logits`, when given, receives the raw logits each returned token was chosen from: one row of
   // config().vocab floats per returned token, in the same order (the verify's rows, which the
   // row-invariant rows path makes bit for bit what plain decoding gives). Null by default: nothing is
@@ -887,9 +892,11 @@ class Engine {
   // the grammar refuses it).
   bool constraint_armed(const Session& s) const;
   // Whether q's plain step, taken inside a batch, is drawn as alone: by sample_logits from its whole row, not from the
-  // device's top K, which orders equal logits by id and does not see a bad value outside it. So with a constraint;
-  // a row is about 1 MB, so the other riders stay on the top K.
-  bool own_draw(const SeqStep& q) const { return q.drafter_off && constrained(q.session); }
+  // device's top K, which orders equal logits by id and does not see a bad value outside it. So with a constraint or
+  // a penalty, which needs every logit; a row is about 1 MB, so the other riders stay on the top K.
+  bool own_draw(const SeqStep& q) const {
+    return q.drafter_off && (constrained(q.session) || penalizes(*q.params));
+  }
   int sample_constrained(Session& s, std::span<const float> logits, const SamplingParams& p, std::span<const int> output);
   void constraint_advance(Session& s, int token);
   void commit_launch(int row0, int n);  // the anchor and n - 1 accepted drafts into the recurrent state and drafter KV
@@ -906,6 +913,8 @@ class Engine {
   void plan_fixed(StepPlan& sp);
   void plan_mask_rows(StepPlan& sp, int row0, int rows);  // a batch's constrained sequence: its mask rows  // structured output: a lookup chain's masks and cut (after its padding)
   void plan_accept(StepPlan& sp, const float* vals, const int* ids);  // rows' top K -> accepted, next
+  void plan_accept_penalized(StepPlan& sp);  // the same from the whole rows (core/penalty_rows.hpp)
+  std::vector<int> output_with(const Session& s, int anchor) const;  // the request's output so far, then the anchor
   void plan_gather(StepPlan& sp);                                     // a tree's accepted path to the first rows
   void plan_count(StepPlan& sp);                               // the session's counters and shadow records
   // The batch's verify: every plan's rows (pin_->rows) in one pass, then each sequence's top K at its rows.

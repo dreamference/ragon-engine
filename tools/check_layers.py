@@ -83,7 +83,7 @@ LAYERS: dict[str, tuple[str, ...]] = {
         # Drafting on the host: the draft tree's shape, the context lookup, the acceptance rule that checks a draft
         # against the model's rows, and the Metal arguments built from them. The engine calls them; both backends' models use them.
         "src/core/tree.hpp", "src/core/tree.cpp", "src/core/lookup.hpp", "src/core/lookup.cpp", "src/core/accept.hpp",
-        "src/core/accept.cpp", "src/backend/metal/args.hpp",
+        "src/core/accept.cpp", "src/core/penalty_rows.hpp", "src/backend/metal/args.hpp",
     ),
     "operators": (
         # The launch API and the translation units behind it; host sampling of a row of logits.

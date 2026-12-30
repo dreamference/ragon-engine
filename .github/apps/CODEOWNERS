@@ -279,6 +279,7 @@
 /runs/5302.sh @dreamference/engine
 /runs/5315.sh @dreamference/engine
 /runs/5316.sh @dreamference/engine
+/runs/5336.sh @dreamference/engine
 /runs/4621.sh @dreamference/engine
 /runs/4621.ps1 @dreamference/engine
 /runs/4669.sh @dreamference/engine
@@ -327,3 +328,4 @@
 /src/backend/metal/vision_weights.cpp @dreamference/engine
 /bench/replay/replay_test.py @dreamference/engine
 /runs/4698.sh @dreamference/engine
+/src/core/penalty_rows.hpp @dreamference/engine

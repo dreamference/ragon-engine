@@ -26,7 +26,7 @@ void check(gpu::Error e, const char* what) {
 // The top K a row's token needs: 1 for greedy, its top_k when the GPU's top K covers it, 0 when the host must see every
 // logit (penalties, or a top_k above what the kernel returns).
 int row_top_k(const SamplingParams& p) {
-  if (p.presence_penalty != 0.f || p.repetition_penalty != 1.f) return 0;
+  if (penalizes(p)) return 0;
   if (p.temperature <= 0.f) return 1;
   return p.top_k > 0 && p.top_k <= 64 ? p.top_k : 0;
 }
@@ -312,7 +312,10 @@ void Engine::step_batch(std::span<SeqStep> seqs) {
       continue;
     }
     s.pos += 1;
-    if (!seqs[i].drafter_off) s.spec.fanout_steps += 1;
+    if (!seqs[i].drafter_off) {
+      s.spec.fanout_steps += 1;
+      count_plain(seqs[i].session, *seqs[i].params);
+    }
   }
   check(gpu::stream_sync(stream_), "commit");
   prof("materialize");

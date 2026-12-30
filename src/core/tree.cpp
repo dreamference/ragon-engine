@@ -145,11 +145,11 @@ int describe_tree(const DraftTree& t, kernels::TreeDesc& d) {
   return d.ngdn;
 }
 
-std::vector<int> accept_tree_greedy(const DraftTree& t, const int* argmax, int& next) {
+std::vector<int> accept_tree_greedy(const DraftTree& t, const std::function<int(int)>& argmax, int& next) {
   std::vector<int> path{0};
   int u = 0;
   for (;;) {
-    const int x = argmax[u];
+    const int x = argmax(u);
     int child = -1;
     for (int c : t.children[u])
       if (t.token[c] == x && t.live(c)) {
@@ -165,17 +165,18 @@ std::vector<int> accept_tree_greedy(const DraftTree& t, const int* argmax, int& 
   }
 }
 
-std::vector<int> accept_tree_sampled(const DraftTree& t, const std::vector<Dist>& P,
+std::vector<int> accept_tree_sampled(const DraftTree& t, const std::function<Dist(int)>& P,
                                      const std::function<double(int, int)>& q, std::mt19937_64& rng, int& next) {
   std::uniform_real_distribution<double> uni(0.0, 1.0);
   std::vector<int> path{0};
   int u = 0;
   for (;;) {
     int x;
+    const Dist row = P(u);
     if (u < t.E && t.parent[u + 1] == u && t.live(u + 1)) {  // a chain row below its end: its child u + 1
       const int tok = t.token[u + 1];
       double pd = 0;
-      for (const auto& [tk, pr] : P[u])
+      for (const auto& [tk, pr] : row)
         if (tk == tok) pd = pr;
       const double qd = q(u, tok);
       if (uni(rng) * qd < pd) {  // accepted with probability min(1, p / q)
@@ -185,7 +186,7 @@ std::vector<int> accept_tree_sampled(const DraftTree& t, const std::vector<Dist>
       }
       Dist R;
       double total = 0;
-      for (const auto& [tk, pr] : P[u]) {
+      for (const auto& [tk, pr] : row) {
         const double r = std::max(0.0, pr - q(u, tk));
         if (r > 0) {
           R.push_back({tk, r});
@@ -193,13 +194,13 @@ std::vector<int> accept_tree_sampled(const DraftTree& t, const std::vector<Dist>
         }
       }
       if (total <= 0) {
-        x = draw(P[u], rng);
+        x = draw(row, rng);
       } else {
         for (auto& [tk, r] : R) r /= total;
         x = draw(R, rng);
       }
     } else {
-      x = draw(P[u], rng);
+      x = draw(row, rng);
     }
     int child = -1;
     for (int c : t.children[u])
