@@ -445,6 +445,7 @@ add_request_span_test()
 # host only: the --fair-pairing merge gate (bench/agentlong/fair_gate.py)
 add_test(NAME fair_gate COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/agentlong/fair_gate_test.py)
 add_test(NAME fork_bench COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/fork/fork_bench_test.py)
+add_test(NAME replay_ends COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/replay/replay_test.py)
 # The layer order on includes (rule 3) and its own test; the comparator of the pinned references (rule 4).
 add_test(NAME layers COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_layers.py)
 add_test(NAME layers_selftest COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_layers_test.py)

@@ -106,7 +106,7 @@ def send(url, body):
     t_first = None
     rid = None
     n_deltas = 0
-    usage = None
+    usage = end = None
     buf = b""
     while True:
         chunk = r.read1(65536)
@@ -132,11 +132,18 @@ def send(url, body):
                         t_first = time.perf_counter()
                 elif t == "response.created":
                     rid = (j.get("response") or {}).get("id")
-                elif t in ("response.completed", "response.incomplete"):  # the output is capped at the recorded one
-                    usage = (j.get("response") or {}).get("usage")
+                elif t in ("response.completed", "response.incomplete"):
+                    last = j.get("response") or {}
+                    usage = last.get("usage")
+                    end = {"event": t, "status": last.get("status"),
+                           "reason": (last.get("incomplete_details") or {}).get("reason") or last.get("stop_reason")}
     t1 = time.perf_counter()
-    return {"t_total": t1 - t0, "ttft": (t_first - t0) if t_first else None, "deltas": n_deltas,
-            "usage": usage, "rid": rid}
+    res = {"t_total": t1 - t0, "ttft": (t_first - t0) if t_first else None, "deltas": n_deltas,
+           "usage": usage, "rid": rid, "end": end}
+    # The output is capped at the recorded one. Any other early end, a repetition above all, is no such turn.
+    if end and (end["status"], end["reason"]) not in (("completed", None), ("incomplete", "max_output_tokens")):
+        res["error"] = f"ended early: {end['status']}, {end['reason']}"
+    return res
 
 
 def custom_as_function(tool):
