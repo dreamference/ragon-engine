@@ -363,9 +363,10 @@ class StrayThinkEnd {
 std::string new_id(const std::string& prefix);
 
 // Ends a Responses object: its status, its reason when it was cut, and the name of the stream's last event, which
-// follows the status, so a cut answer never reads as a finished one. A length cut (`finish` "length") is incomplete, and
-// so is one that stopped inside a call (kMalformedCall); a repetition stop (API §9) too, unless `repetition_completed` (--repetition-report completed), and says stop_reason
-// "repetition" either way. Both servers end a response here.
+// follows the status, so a cut answer never reads as a finished one. Incomplete are a length cut (`finish` "length"), an
+// answer that stopped inside a call (kMalformedCall) and a repetition stop (API §9), the last unless
+// `repetition_completed` (--repetition-report completed); it says stop_reason "repetition" either way. Both servers end
+// a response here.
 std::string end_response(json& response, const std::string& finish, bool repetition_completed);
 
 // The Responses API's output items, built from the parser's deltas as they stream (generate_responses), and the
