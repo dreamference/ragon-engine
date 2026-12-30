@@ -7,12 +7,14 @@
 //   --ckpt DIR --stage 0 --peer HOST:PORT --link-key FILE --link-peers FILE [--out FILE] with one of
 //       --tokens IDS[;IDS...] --max-new N
 //       --prompts FILE --tokenizer tokenizer.json [--efforts low|high|low,high] [--max-new N]   (prompt_jobs)
+//   stages 1 and 2: [--record FILE]   what a neighbor gets that asks what is installed here (docs/stage-link.md section 1)
 //   all three: [--up-wait SECONDS]   how long to wait for the next stage (default 900: it may be loading)
 //              [--layers A-B] [--stage-cuts 16,32]   the split the caller expects: any but the chain's own is refused
 //
 // --link-peers pins the key of the previous stage, on stage 0 that of stage 1; --next-link-peers that of the next one.
-// Replies return through the previous stage, so no stage needs a way to any but its neighbors. A stage says on `err` that
-// it listens only once the stages after it are there. Stage 0 prints a JSON line per answer (pair_run.hpp, answer_line),
+// Replies return through the previous stage, so no stage needs a way to any but its neighbors. A stage answers questions on
+// its port before it loads; it lets the previous stage in, and says on `err` that it listens, only once the stages after it
+// are there. Stage 0 prints a JSON line per answer (pair_run.hpp, answer_line),
 // or appends it to --out, where answers of the same run are kept and not asked again; a failed one goes to `err` and the
 // next prompt runs when the chain is whole again. With RAGON_ADVISOR_STREAM_IDS=1 and no --out each token id is printed on
 // a line of its own as soon as it is there, before its answer's line; a failed answer then ends the run

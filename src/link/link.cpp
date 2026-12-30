@@ -12,10 +12,13 @@
 #include <openssl/ssl.h>
 
 #include <algorithm>
+#include <charconv>
 #include <climits>
 #include <cstring>
+#include <fstream>
 #include <random>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 #include <nlohmann/json.hpp>
@@ -36,6 +39,16 @@ void tune(net::Socket fd, Ms handshake) {
   net::option(fd, IPPROTO_TCP, TCP_NODELAY, 1);
   net::option(fd, SOL_SOCKET, SO_KEEPALIVE, 1);
   net::timeouts(fd, handshake);
+}
+
+bool openssl_takes([[maybe_unused]] net::Socket fd, [[maybe_unused]] std::string* why) {
+#ifdef _WIN32
+  if (fd > static_cast<net::Socket>(INT_MAX)) {
+    *why = "socket handle exceeds the OpenSSL socket BIO range";
+    return false;
+  }
+#endif
+  return true;
 }
 
 bool write_all(SSL* ssl, const uint8_t* p, size_t n) {
@@ -135,6 +148,20 @@ bool recv_blocking(SSL* ssl, Header* h, std::string* payload, std::string* why) 
   return true;
 }
 
+// The questions a neighbor may ask on the listening port (docs/stage-link.md section 1). A line that does not start as a
+// frame does is one.
+constexpr std::string_view kFrameStart = "GLMS", kAskRecord = "advisor-record\n", kAskProbe = "advisor-probe ";
+constexpr size_t kMaxQuestion = 64, kMaxRecord = 16384, kMaxProbe = 64u << 20;
+constexpr size_t kMaxAskers = 16;       // connections that ask or are answered; the next one waits in the backlog
+constexpr Ms kAskTime{5000};            // from the connection to the end of its question; and an answer's longest pause
+
+// Whether the call that returned `rc` only waits for the socket, and for what.
+bool waits(SSL* ssl, int rc, short* event) {
+  const int err = SSL_get_error(ssl, rc);
+  *event = err == SSL_ERROR_WANT_WRITE ? POLLOUT : POLLIN;
+  return err == SSL_ERROR_WANT_WRITE || err == SSL_ERROR_WANT_READ;
+}
+
 std::string error_text(Code code, const std::string& text) {
   std::string p(4, '\0');
   uint32_t c = uint32_t(code);
@@ -160,12 +187,13 @@ Link::Link(LinkConfig cfg) : Link(std::move(cfg), SSL_write) {}
 
 Link::Link(LinkConfig cfg, Write write, Decode decode_header)
     : cfg_(std::move(cfg)), write_(std::move(write)), decode_header_(decode_header) {
-  if (cfg_.me.row_bytes == 0 || cfg_.fragment_bytes < cfg_.me.row_bytes) {
-    throw std::invalid_argument("a fragment must hold at least one row");
-  }
+  if (cfg_.me.row_bytes || !cfg_.advisor_ready) check_identity(cfg_.me);
   if (cfg_.window < cfg_.max_message) throw std::invalid_argument("the window must hold the largest message");
   if (cfg_.me.stages < 2 || cfg_.me.stage >= cfg_.me.stages) throw std::invalid_argument("stage out of range");
-  tls_ = std::make_unique<Tls>(cfg_.key, cfg_.pinned, cfg_.listen);
+  const bool serves = cfg_.listen && (!cfg_.advisor_record.empty() || cfg_.advisor_ready || !cfg_.advisor_peers.empty());
+  auto pinned = cfg_.pinned;
+  if (serves) pinned.insert(pinned.end(), cfg_.advisor_peers.begin(), cfg_.advisor_peers.end());
+  tls_ = std::make_unique<Tls>(cfg_.key, std::move(pinned), cfg_.listen);
   std::random_device rd;
   next_epoch_ = (rd() & 0x7fffffffu) | 1u;  // a restarted dialer never reuses its last connection's number
   if (cfg_.listen) {
@@ -178,7 +206,7 @@ Link::Link(LinkConfig cfg, Write write, Decode decode_header)
   try {
     lifecycle_ = std::thread([this] { lifecycle_loop(); });
     io_ = std::thread([this] { io_loop(); });
-    helper_ = std::thread([this] { cfg_.listen ? acceptor_loop() : connector_loop(); });
+    helper_ = std::thread([this, serves] { serves ? service_loop() : cfg_.listen ? acceptor_loop() : connector_loop(); });
   } catch (...) {
     stop();
     throw;
@@ -186,6 +214,17 @@ Link::Link(LinkConfig cfg, Write write, Decode decode_header)
 }
 
 Link::~Link() { stop(); }
+
+void Link::check_identity(const Identity& me) const {
+  if (me.row_bytes == 0 || cfg_.fragment_bytes < me.row_bytes) {
+    throw std::invalid_argument("a fragment must hold at least one row");
+  }
+}
+
+void Link::identify(Identity me) {
+  check_identity(me);
+  cfg_.me = std::move(me);
+}
 
 bool Link::stopped() const {
   std::lock_guard lk(mu_);
@@ -212,6 +251,7 @@ void Link::stop() {
   cv_.notify_all();
   if (lifecycle_.joinable()) lifecycle_.join();
   std::lock_guard lk(mu_);
+  asked_.clear();
   if (listen_fd_ != net::invalid) net::close(listen_fd_);
   listen_fd_ = net::invalid;
 }
@@ -459,13 +499,7 @@ bool Link::next(Event* e, Ms wait, uint32_t expected_epoch) {
 }
 
 SSL* Link::handshake(net::Socket fd, std::string* why) {
-#ifdef _WIN32
-  if (fd > static_cast<net::Socket>(INT_MAX)) {
-    *why = "socket handle exceeds the OpenSSL socket BIO range";
-    return nullptr;
-  }
-#endif
-  return tls_->handshake(static_cast<int>(fd), why);
+  return openssl_takes(fd, why) ? tls_->handshake(static_cast<int>(fd), why) : nullptr;
 }
 
 std::optional<Link::Conn> Link::dial(std::string* why) {
@@ -531,34 +565,36 @@ bool Link::validate(Conn& c, bool dialer, std::string* why) {
   return c.ssl && hello_exchange(c, dialer, why);
 }
 
+std::string Link::own_hello() const {
+  const auto text = [](const std::string& s) { return nlohmann::json(s).dump(); };
+  const auto field = [](const char* name, uint64_t v) { return std::string(",\"") + name + "\":" + std::to_string(v); };
+  // The members in name order, as every released stage writes them.
+  return "{\"build\":" + text(cfg_.me.build) + field("fragment_bytes", cfg_.fragment_bytes) +
+         ",\"manifest\":" + text(cfg_.me.manifest) + field("max_message", cfg_.max_message) +
+         field("row_bytes", cfg_.me.row_bytes) + field("stage", cfg_.me.stage) + field("stages", cfg_.me.stages) +
+         field("window", cfg_.window) + "}";
+}
+
+bool Link::read_hello(Conn& c, const std::string& text, std::string* err) const {
+  HelloReader hello;
+  if (!hello.read(text)) {
+    *err = "unreadable HELLO";
+    return false;
+  }
+  if (hello.fragment != cfg_.fragment_bytes || hello.message != cfg_.max_message) {
+    *err = "fragment or message size differs";
+    return false;
+  }
+  c.peer = std::move(hello.peer);
+  c.peer.row_bytes = uint32_t(hello.row_bytes);
+  c.peer.stage = uint32_t(hello.stage);
+  c.peer.stages = uint32_t(hello.stages);
+  c.peer_window = hello.window;
+  *err = identity_mismatch(c.peer, c.peer_window);
+  return err->empty();
+}
+
 bool Link::hello_exchange(Conn& c, bool dialer, std::string* why) {
-  auto mine = [&]() {
-    const auto text = [](const std::string& s) { return nlohmann::json(s).dump(); };
-    const auto field = [](const char* name, uint64_t v) { return std::string(",\"") + name + "\":" + std::to_string(v); };
-    // The members in name order, as every released stage writes them.
-    return "{\"build\":" + text(cfg_.me.build) + field("fragment_bytes", cfg_.fragment_bytes) +
-           ",\"manifest\":" + text(cfg_.me.manifest) + field("max_message", cfg_.max_message) +
-           field("row_bytes", cfg_.me.row_bytes) + field("stage", cfg_.me.stage) + field("stages", cfg_.me.stages) +
-           field("window", cfg_.window) + "}";
-  };
-  auto parse = [&](const std::string& text, std::string* err) -> bool {
-    HelloReader hello;
-    if (!hello.read(text)) {
-      *err = "unreadable HELLO";
-      return false;
-    }
-    if (hello.fragment != cfg_.fragment_bytes || hello.message != cfg_.max_message) {
-      *err = "fragment or message size differs";
-      return false;
-    }
-    c.peer = std::move(hello.peer);
-    c.peer.row_bytes = uint32_t(hello.row_bytes);
-    c.peer.stage = uint32_t(hello.stage);
-    c.peer.stages = uint32_t(hello.stages);
-    c.peer_window = hello.window;
-    *err = identity_mismatch(c.peer, c.peer_window);
-    return err->empty();
-  };
   Header h;
   std::string payload;
   if (dialer) {
@@ -570,7 +606,7 @@ bool Link::hello_exchange(Conn& c, bool dialer, std::string* why) {
     Header hello;
     hello.kind = Kind::Hello;
     hello.epoch = c.epoch;
-    if (!send_blocking(c.ssl, hello, mine())) {
+    if (!send_blocking(c.ssl, hello, own_hello())) {
       *why = "HELLO not sent: " + tls_error();
       return false;
     }
@@ -584,36 +620,41 @@ bool Link::hello_exchange(Conn& c, bool dialer, std::string* why) {
       return false;
     }
     std::string err;
-    if (!parse(payload, &err)) {
+    if (!read_hello(c, payload, &err)) {
       *why = std::string(code_name(Code::kVersionMismatch)) + ": " + err;
       return false;
     }
+    c.peer_key = peer_key(c.ssl);
+    return true;
+  }
+  return recv_blocking(c.ssl, &h, &payload, why) && answer_hello(c, h, payload, why);
+}
+
+// The listening side's half. Both frames it may send fit in a new connection's send buffer.
+bool Link::answer_hello(Conn& c, const Header& h, const std::string& payload, std::string* why) {
+  std::string err;
+  if (h.kind != Kind::Hello || h.seq != 0 || h.epoch == 0) {
+    err = "the first frame is not HELLO";
+  } else if (h.ver != kWireVersion) {
+    err = "wire version " + std::to_string(h.ver) + " against " + std::to_string(kWireVersion);
   } else {
-    if (!recv_blocking(c.ssl, &h, &payload, why)) return false;
-    std::string err;
-    if (h.kind != Kind::Hello || h.seq != 0 || h.epoch == 0) {
-      err = "the first frame is not HELLO";
-    } else if (h.ver != kWireVersion) {
-      err = "wire version " + std::to_string(h.ver) + " against " + std::to_string(kWireVersion);
-    } else {
-      parse(payload, &err);
-    }
-    if (!err.empty()) {
-      Header e;
-      e.kind = Kind::Error;
-      e.epoch = h.epoch;
-      send_blocking(c.ssl, e, error_text(Code::kVersionMismatch, err));
-      *why = std::string(code_name(Code::kVersionMismatch)) + ": " + err;
-      return false;
-    }
-    c.epoch = h.epoch;
-    Header ack;
-    ack.kind = Kind::HelloAck;
-    ack.epoch = c.epoch;
-    if (!send_blocking(c.ssl, ack, mine())) {
-      *why = "HELLO_ACK not sent: " + tls_error();
-      return false;
-    }
+    read_hello(c, payload, &err);
+  }
+  if (!err.empty()) {
+    Header e;
+    e.kind = Kind::Error;
+    e.epoch = h.epoch;
+    send_blocking(c.ssl, e, error_text(Code::kVersionMismatch, err));
+    *why = std::string(code_name(Code::kVersionMismatch)) + ": " + err;
+    return false;
+  }
+  c.epoch = h.epoch;
+  Header ack;
+  ack.kind = Kind::HelloAck;
+  ack.epoch = c.epoch;
+  if (!send_blocking(c.ssl, ack, own_hello())) {
+    *why = "HELLO_ACK not sent: " + tls_error();
+    return false;
   }
   c.peer_key = peer_key(c.ssl);
   return true;
@@ -667,9 +708,7 @@ void Link::acceptor_loop() {
     try {
       std::string why;
       if (!validate(c, false, &why)) {
-        if (why.empty()) continue;
-        std::lock_guard lk(mu_);
-        last_failure_ = "refused a connection: " + why;
+        if (!why.empty()) refused(why);
         continue;
       }
       std::lock_guard lk(mu_);
@@ -677,6 +716,226 @@ void Link::acceptor_loop() {
     } catch (const std::bad_alloc&) {
       // Only this candidate owns the socket. The active epoch stays usable.
     }
+  }
+}
+
+void Link::refused(const std::string& why) {
+  std::lock_guard lk(mu_);
+  last_failure_ = "refused a connection: " + why;
+}
+
+struct Link::Asker {
+  Conn c;
+  std::string said;
+  short wants = POLLIN;
+  bool secured = false;  // the TLS handshake is done
+  Clock::time_point until = Clock::now() + kAskTime;
+};
+
+// The acceptor of a port that also answers questions. No call in it waits for one client, so none holds up another, and
+// each has kAskTime in all, however it spreads its bytes. The answers are the I/O thread's to write.
+void Link::service_loop() {
+  net::block_sigpipe();
+  std::list<Asker> askers;
+  for (;;) {
+    bool room = false;
+    {
+      std::lock_guard lk(mu_);
+      if (stopping_) return;
+      room = askers.size() + answering_ < kMaxAskers;
+    }
+    net::Poll fds[1 + kMaxAskers] = {{listen_fd_, short(room ? POLLIN : 0), 0}};
+    int n = 1;
+    for (const Asker& a : askers) fds[n++] = {a.c.fd, a.wants, 0};
+    if (net::poll(fds, n, 100) < 0) continue;
+    n = 1;
+    for (auto a = askers.begin(); a != askers.end();) {
+      const bool event = fds[n++].revents != 0;
+      bool stays = Clock::now() < a->until;
+      try {
+        if (stays && event) stays = hear(*a);
+      } catch (const std::bad_alloc&) {
+        stays = false;  // as in acceptor_loop()
+      }
+      a = stays ? std::next(a) : askers.erase(a);
+    }
+    if (!room || !fds[0].revents) continue;
+    const auto fd = net::accept(listen_fd_);
+    if (fd == net::invalid) continue;
+    Conn c;
+    c.fd = fd;
+    try {
+      std::string why;
+      tune(fd, cfg_.handshake_timeout);
+      if (!net::nonblocking(fd, true)) continue;
+      if (openssl_takes(fd, &why)) c.ssl = tls_->session(static_cast<int>(fd), &why);
+      if (c.ssl) askers.emplace_back().c = std::move(c);
+      else refused(why);
+    } catch (const std::bad_alloc&) {
+    }
+  }
+}
+
+// Reads what is there; false once the client is refused or handed on. It reads no byte past the HELLO or the line, so the
+// link's I/O thread finds the frames after a HELLO.
+bool Link::hear(Asker& a) {
+  ERR_clear_error();
+  if (!a.secured) {
+    const int rc = SSL_accept(a.c.ssl);
+    if (rc != 1) {
+      if (waits(a.c.ssl, rc, &a.wants)) return true;
+      refused(Tls::refusal(a.c.ssl));
+      return false;
+    }
+    a.secured = true;
+  }
+  for (;;) {
+    const size_t have = a.said.size();
+    size_t want = have + 1;
+    if (a.said.starts_with(kFrameStart)) {
+      want = kHeaderBytes;
+      if (have >= kHeaderBytes) {
+        Header h;
+        decode(reinterpret_cast<const uint8_t*>(a.said.data()), &h);
+        if (h.bytes > kMaxHelloBytes) return false;
+        want += h.bytes;
+      }
+      if (have == want) {
+        take_hello(a);
+        return false;
+      }
+    }
+    a.said.resize(want);
+    const int n = SSL_read(a.c.ssl, a.said.data() + have, int(want - have));
+    a.said.resize(have + size_t(std::max(n, 0)));
+    if (n <= 0) return waits(a.c.ssl, n, &a.wants);
+    if (kFrameStart.starts_with(a.said) || a.said.starts_with(kFrameStart)) continue;
+    if (a.said.back() == '\n') {
+      answer(a);
+      return false;
+    }
+    if (a.said.size() == kMaxQuestion) return false;
+  }
+}
+
+// Closed without a reply while there is no stage to join, and for a neighbor that may only ask: the dialer tries again.
+void Link::take_hello(Asker& a) {
+  const Ed25519Key key = peer_key(a.c.ssl);
+  if (std::find(cfg_.pinned.begin(), cfg_.pinned.end(), key) == cfg_.pinned.end()) return;
+  if (cfg_.advisor_ready && !cfg_.advisor_ready()) return;
+  {
+    std::lock_guard lk(mu_);
+    if (stopping_ || incoming_) return;
+  }
+  Header h;
+  decode(reinterpret_cast<const uint8_t*>(a.said.data()), &h);
+  std::string why;
+  if (!answer_hello(a.c, h, a.said.substr(kHeaderBytes), &why)) return refused(why);
+  std::lock_guard lk(mu_);
+  offer_locked(std::move(a.c));
+}
+
+std::string Link::record() const {
+  std::string bytes(kMaxRecord + 1, '\0');
+  std::ifstream file(cfg_.advisor_record, std::ios::binary);
+  file.read(bytes.data(), std::streamsize(bytes.size()));
+  bytes.resize(size_t(file.gcount()));
+  return bytes.empty() || bytes.size() > kMaxRecord ? "not ready\n" : bytes;
+}
+
+void Link::answer(Asker& a) {
+  std::list<Answer> one(1);
+  Answer& reply = one.front();
+  std::string_view said = a.said;
+  if (said == kAskRecord) {
+    reply.bytes = record();
+    reply.left = reply.bytes.size();
+  } else if (said.starts_with(kAskProbe)) {
+    said.remove_prefix(kAskProbe.size());
+    const char* const end = said.data() + said.size() - 1;  // the LF
+    const auto [stop, error] = std::from_chars(said.data(), end, reply.left);
+    if (error != std::errc() || stop != end || said.front() == '0' || reply.left > kMaxProbe) return;
+    reply.probe = true;
+    reply.bytes.resize(std::min<size_t>(reply.left, cfg_.fragment_bytes));
+  } else {
+    return;
+  }
+  reply.wants = POLLOUT;
+#ifdef TCP_NOTSENT_LOWAT
+  // As for the link's own connection (adopt_locked): the kernel says "writable" only while less than this waits unsent.
+  net::option(a.c.fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, int(cfg_.fragment_bytes));
+#endif
+  {
+    std::lock_guard lk(mu_);
+    if (stopping_ || (reply.probe && probing_)) return;
+    probing_ = probing_ || reply.probe;
+    ++answering_;
+    reply.c = std::move(a.c);
+    reply.until = Clock::now() + kAskTime;
+    asked_.splice(asked_.end(), one);
+  }
+  wake();
+}
+
+void Link::end_answer(std::list<Answer>::iterator a) {
+  {
+    std::lock_guard lk(mu_);
+    --answering_;
+    if (a->probe && a->left) probing_ = false;
+  }
+  answers_.erase(a);
+}
+
+// At most one write, of at most one fragment, for the answer that has waited longest. The I/O thread calls it only when
+// the link itself has nothing to write and looks at the link again before the next call: a frame queued meanwhile waits
+// for this one write.
+void Link::write_answer() {
+  for (auto a = answers_.begin(); a != answers_.end();) {
+    const auto it = a++;
+    if (Clock::now() >= it->until) end_answer(it);
+  }
+  const auto a = std::find_if(answers_.begin(), answers_.end(), [](const Answer& x) { return x.writable; });
+  if (a == answers_.end()) return;
+  a->writable = false;
+  answers_.splice(answers_.end(), answers_, a);
+  if (a->left) {
+    const size_t at = a->bytes.size() - std::min(a->bytes.size(), a->left);
+    const size_t take = std::min<size_t>(a->bytes.size() - at, cfg_.fragment_bytes);
+    const int n = write_(a->c.ssl, a->bytes.data() + at, int(take));
+    if (n <= 0) {
+      if (!waits(a->c.ssl, n, &a->wants)) end_answer(a);
+      return;
+    }
+    a->wants = POLLOUT;
+    a->until = Clock::now() + kAskTime;
+    a->left -= size_t(n);
+    if (a->left) return;
+    if (a->probe) {  // before the client can see the end: its next probe is not the second one
+      std::lock_guard lk(mu_);
+      probing_ = false;
+    }
+  }
+  const int rc = SSL_shutdown(a->c.ssl);
+  if (rc < 0 && waits(a->c.ssl, rc, &a->wants)) return;
+  // A close with unread bytes resets the connection, and the client may lose the end of its answer.
+  char rest[1024];
+  for (int i = 0; i < 64 && recv(a->c.fd, rest, sizeof(rest), 0) > 0; ++i) {}
+  end_answer(a);
+}
+
+// The I/O thread's sleep: until the connection, a caller, or (when the link has nothing to write) an answer can go on.
+void Link::wait_io(short conn_events, int timeout, bool idle) {
+  net::Poll fds[2 + kMaxAskers] = {{wake_.reader(), POLLIN, 0}};
+  int n = 1;
+  if (conn_.fd != net::invalid) fds[n++] = {conn_.fd, conn_events, 0};
+  const int first = n;
+  if (idle)
+    for (const Answer& a : answers_) fds[n++] = {a.c.fd, a.wants, 0};
+  if (net::poll(fds, n, timeout) <= 0) return;
+  if (fds[0].revents) wake_.drain();
+  if (idle) {
+    n = first;
+    for (Answer& a : answers_) a.writable = fds[n++].revents != 0;
   }
 }
 
@@ -986,11 +1245,11 @@ void Link::io_loop() {
           if (last_open_ == UINT32_MAX) last_open_ = 0;
         }
         check_pending_locked();
+        answers_.splice(answers_.end(), asked_);
       }
       if (conn_.fd == net::invalid) {
-        net::Poll p{wake_.reader(), POLLIN, 0};
-        net::poll(&p, 1, 200);
-        wake_.drain();
+        write_answer();
+        wait_io(0, 200, true);
         continue;
       }
       bool want_out = false;
@@ -1050,11 +1309,15 @@ void Link::io_loop() {
       // socket would take): the next turn starts at once.
       bool capped = turn >= kTurnBytes;
       turn = 0;
+      bool idle = false;
       while (conn_.fd != net::invalid && turn < kTurnBytes) {
         if (woff_ == wbuf_.size()) {
           wbuf_.clear();
           woff_ = 0;
-          if (!fill_write_buffer()) break;
+          if (!fill_write_buffer()) {
+            idle = true;
+            break;
+          }
         }
         int n = write_(conn_.ssl, wbuf_.data() + woff_, int(wbuf_.size() - woff_));
         if (n > 0) {
@@ -1072,6 +1335,7 @@ void Link::io_loop() {
       }
       capped = capped || turn >= kTurnBytes;
       if (conn_.fd == net::invalid) continue;
+      if (idle) write_answer();
       auto now = Clock::now();
       if (now - last_rx_ > cfg_.dead_after) {
         drop(Code::kPeerLost, "nothing received for " + std::to_string(cfg_.dead_after.count()) + " ms");
@@ -1087,9 +1351,7 @@ void Link::io_loop() {
       }
       auto until = std::min(next_ping_, last_rx_ + cfg_.dead_after);
       int timeout = capped ? 0 : int(std::chrono::duration_cast<Ms>(until - now).count()) + 1;
-      net::Poll fds[2] = {{conn_.fd, short(POLLIN | (want_out ? POLLOUT : 0)), 0}, {wake_.reader(), POLLIN, 0}};
-      net::poll(fds, 2, timeout);
-      if (fds[1].revents) wake_.drain();
+      wait_io(short(POLLIN | (want_out ? POLLOUT : 0)), timeout, idle);
     } catch (const std::bad_alloc&) {
       drop_oom();
     }

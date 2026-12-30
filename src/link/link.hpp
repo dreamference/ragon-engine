@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -66,6 +67,11 @@ struct LinkConfig {
   Ms handshake_timeout{5000};
   Ms reconnect_min{50};
   Ms reconnect_max{2000};
+  // Listen: with any of these three the port also answers its neighbors' questions (docs/stage-link.md section 1), from
+  // the start of the link on. Without them it takes the link's frames only.
+  std::filesystem::path advisor_record;    // sent as it is to who asks for it, read anew each time; empty: there is none
+  std::function<bool()> advisor_ready;     // whether a HELLO is answered yet; none: always. Called on the link's thread
+  std::vector<Ed25519Key> advisor_peers;   // may ask, as `pinned` may, but not open the link
 };
 
 struct Message {
@@ -133,6 +139,9 @@ class Link {
   // Notify the stage's shared waiter whenever an event becomes available on this link.
   void notify_on_event(std::shared_ptr<EventSignal> signal);
   const Identity& identity() const { return cfg_.me; }
+  // A link that listens before its model is loaded names what it serves here, once, before advisor_ready says true. Until
+  // then the identity it was made with may leave row_bytes 0.
+  void identify(Identity me);
   void attach(EpochOwner& owner);
   void detach(EpochOwner& owner);
   void abort_epoch(uint32_t epoch, Code reason = Code::kPeerLost);
@@ -167,8 +176,31 @@ class Link {
     bool opening = false;      // its OPEN is queued and its last fragment not yet written
   };
 
+  // One that connected and has not yet said all of what it wants.
+  struct Asker;
+  // What it gets: `bytes` once, or for a probe `left` zeros from the same buffer.
+  struct Answer {
+    Conn c;
+    std::string bytes;
+    size_t left = 0;
+    bool probe = false;
+    short wants = 0;        // the poll() event its next write waits for
+    bool writable = false;  // that event is there
+    std::chrono::steady_clock::time_point until;  // moved on by every write that goes through
+  };
+
   void connector_loop();
   void acceptor_loop();
+  void service_loop();
+  bool hear(Asker& a);
+  void take_hello(Asker& a);
+  void answer(Asker& a);
+  std::string record() const;
+  void write_answer();
+  void end_answer(std::list<Answer>::iterator a);
+  void wait_io(short conn_events, int timeout, bool idle);
+  void check_identity(const Identity& me) const;
+  void refused(const std::string& why);
   void io_loop();
   void lifecycle_loop();
   void offer_locked(Conn c);
@@ -177,6 +209,9 @@ class Link {
   std::optional<Conn> dial(std::string* why);
   bool validate(Conn& c, bool dialer, std::string* why);
   bool hello_exchange(Conn& c, bool dialer, std::string* why);
+  bool answer_hello(Conn& c, const Header& h, const std::string& payload, std::string* why);
+  std::string own_hello() const;
+  bool read_hello(Conn& c, const std::string& text, std::string* err) const;
   std::string identity_mismatch(const Identity& peer, uint64_t peer_window) const;
   void adopt_locked(Conn c);
   void drop(Code code, const std::string& why);
@@ -237,6 +272,9 @@ class Link {
   std::deque<double> rtt_ms_;
   std::atomic<uint64_t> frames_sent_{0}, frames_received_{0};
   uint32_t next_epoch_;
+  std::list<Answer> asked_;  // for the I/O thread to take
+  size_t answering_ = 0;     // answers not ended yet
+  bool probing_ = false;     // one of them is a probe with bytes left
 
   // The I/O thread's own state.
   Conn conn_;
@@ -248,6 +286,7 @@ class Link {
   std::vector<uint8_t> rbuf_;
   size_t roff_ = 0;
   std::map<uint32_t, Message> assembling_;
+  std::list<Answer> answers_;
   std::chrono::steady_clock::time_point last_rx_, next_ping_;
 
   std::thread io_, helper_, lifecycle_;

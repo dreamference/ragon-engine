@@ -1,6 +1,7 @@
 #include "advisor/mac_stage_chain.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <map>
@@ -36,6 +37,7 @@ Options parse(const std::vector<std::string>& args) {
   const auto add = [](Words& to, const Words& more) { to.insert(to.end(), more.begin(), more.end()); };
   if (stage == "1") add(needs, {"--listen", "--peer", "--next-link-peers"});
   if (stage == "2") add(needs, {"--listen"});
+  if (stage != "0") add(takes, {"--record"});
   if (stage == "0") {
     add(needs, {"--peer"}), add(takes, {"--out"});
     if (o.count("--prompts") && o.count("--tokens")) throw Usage("stage 0 of the chain takes no --tokens beside --prompts");
@@ -133,8 +135,17 @@ int run(const Options& o, const StageMemoryPolicy& memory, const OpenStageRunner
   if (stage > 0) up.pinned = link::load_pinned_keys(o.at("--link-peers"));
   if (stage < kStages - 1) down.pinned = link::load_pinned_keys(o.at(stage == 0 ? "--link-peers" : "--next-link-peers"));
 
-  // Before the load: a taken port costs none.
-  if (stage > 0) up.held = std::make_shared<link::HeldPort>(up.host, up.port, "--listen", link::Addresses::every);
+  // It listens before the load, so its neighbors can ask it meanwhile and a taken port costs no load. The previous stage
+  // is let in only when this one and those after it can serve.
+  std::atomic<bool> ready{false};
+  std::unique_ptr<link::Link> previous;
+  if (stage > 0) {
+    up.me.stage = uint32_t(stage), up.me.stages = kStages;
+    if (o.count("--record")) up.advisor_record = o.at("--record");
+    up.advisor_ready = [&ready] { return ready.load(); };
+    up.advisor_peers = down.pinned;
+    previous = std::make_unique<link::Link>(up);
+  }
   const auto runner = open({[&output](const std::string& line) { output.note(line); }});
   const auto start = std::chrono::steady_clock::now();
   MacStage loaded(dir, stage, memory, runner->device(), [&] { return runner->buffers(); });
@@ -148,12 +159,10 @@ int run(const Options& o, const StageMemoryPolicy& memory, const OpenStageRunner
           << model.row_bytes() << " bytes";
   output.note(loading.str());
 
-  for (link::LinkConfig* c : {&up, &down}) {
-    c->me.build = "ragon-mac-stage " + build.substr(0, 16);
-    c->me.manifest = "mac chain " + model_id.dump() + " chunk " + std::to_string(model.max_rows());
-    c->me.row_bytes = model.row_bytes();
-    c->me.stage = uint32_t(stage), c->me.stages = kStages;
-  }
+  down.me = {"ragon-mac-stage " + build.substr(0, 16),
+             "mac chain " + model_id.dump() + " chunk " + std::to_string(model.max_rows()), model.row_bytes(),
+             uint32_t(stage), kStages};
+  if (previous) previous->identify(down.me);
   std::unique_ptr<link::Link> next;
   if (stage < kStages - 1) {
     next = std::make_unique<link::Link>(down);
@@ -165,9 +174,9 @@ int run(const Options& o, const StageMemoryPolicy& memory, const OpenStageRunner
   }
   const Say say = [&output](std::string_view line) { output.note(line); };
   if (stage > 0) {
-    link::Link previous(up);
-    StageServer server(model, previous, kMaxStageSessions, nullptr, next.get(), say);
-    output.note("stage " + std::to_string(stage) + " listening on port " + std::to_string(previous.port()));
+    StageServer server(model, *previous, kMaxStageSessions, nullptr, next.get(), say);
+    ready = true;
+    output.note("stage " + std::to_string(stage) + " listening on port " + std::to_string(previous->port()));
     server.run();
     return 0;
   }

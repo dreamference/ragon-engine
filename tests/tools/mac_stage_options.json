@@ -9,8 +9,8 @@
   },
   "stages": [
     {"layers": "0-15", "needs": ["--peer"]},
-    {"layers": "16-31", "needs": ["--listen", "--peer", "--next-link-peers"]},
-    {"layers": "32-47", "needs": ["--listen"]}
+    {"layers": "16-31", "needs": ["--listen", "--peer", "--next-link-peers"], "takes": ["--record"]},
+    {"layers": "32-47", "needs": ["--listen"], "takes": ["--record"]}
   ],
   "stage_0_asks_one_of": {
     "--tokens": {"needs": ["--max-new"], "takes": ["--out"]},
@@ -21,6 +21,7 @@
     "--stage-cuts": "exactly stage_cuts",
     "--listen": "[ADDR:]PORT",
     "--peer": "HOST:PORT",
+    "--record": "a file, read anew for each neighbor that asks for it; it may come later",
     "--up-wait": "seconds, a whole number above 0 (default 900)",
     "--max-new": "a whole number above 0 (default with --prompts: 2048 at low, 4096 at high)",
     "--efforts": "low, high or low,high (the default)",

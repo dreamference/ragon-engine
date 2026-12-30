@@ -447,7 +447,7 @@ class MacChain(unittest.TestCase):
         every, asks = OPTIONS["every_stage"], OPTIONS["stage_0_asks_one_of"]
         value = {"--stage-cuts": OPTIONS["stage_cuts"], "--listen": "7611", "--peer": "far:7611", "--up-wait": "9",
                  "--max-new": "8", "--efforts": "low,high", "--tokens": "1,2;3"}
-        places = [(stage, place["needs"], []) for stage, place in enumerate(OPTIONS["stages"]) if stage]
+        places = [(stage, place["needs"], place["takes"]) for stage, place in enumerate(OPTIONS["stages"]) if stage]
         places += [(0, [*OPTIONS["stages"][0]["needs"], ask, *more["needs"]], more["takes"]) for ask, more in asks.items()]
         words = {*every["needs"], *every["takes"], "--run", "--rows", "--weights", "--only", "--max-context", *asks}
         words |= {w for _, needs, takes in places for w in (*needs, *takes)}

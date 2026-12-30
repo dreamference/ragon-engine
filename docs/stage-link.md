@@ -21,6 +21,21 @@ the design note; where they differ, this note is the protocol.
   nobody. Every connection carries both directions, so no direct connection from the last stage to stage 0 (and no
   host routing) is needed. The dialer reconnects by itself (50 ms, doubling to 2 s). The ring form (stage N-1 dials
   stage 0) remains only in the stand-in used by the link tests (`src/link/standin.cpp`).
+- **Questions on the same port.** A stage of the Mac chain (section 5) also answers its two neighbors on its `--listen`
+  port, from before its load on, while it waits for the next stage, and beside a running link. The first bytes after the
+  handshake decide: `GLMS` starts the link's frames, anything else is one ASCII line that ends in LF, at most 64 bytes with
+  it. `advisor-record` LF is answered by the bytes of the file `--record` names, 1 to 16,384 of them, read anew each time and
+  not looked into, or by `not ready` LF when there is no such file, it is empty or it is larger. `advisor-probe N` LF, N
+  decimal without sign or leading zero from 1 to 67,108,864, is answered by N zero bytes. After either answer come TLS
+  `close_notify` and the end of the connection. Any other line, one that is not whole 5 s after the connection, and a
+  probe beside another one end the connection without a byte; so does a client that takes nothing of its answer for 5 s.
+  Up to 16 connections ask or are answered at once, and none waits for another's bytes. The next stage's key
+  (`--next-link-peers`) may ask and may not open the link. A `HELLO` that comes before the stage can serve is closed without
+  a reply, and the dialer tries again. The wire version stays 1.
+- An answer's bytes wait for the link's. The thread that writes the link's frames writes the answers too: one write of at
+  most one fragment, only when no frame is queued, and then it looks for frames again. So a frame waits for at most one
+  fragment of a probe. This holds for the connection to the previous stage. A middle stage's connection to the next stage
+  has a thread of its own: its frames wait for no probe and share the network with one.
 
 ## 2. Frames
 
@@ -138,9 +153,9 @@ option names. The cuts are fixed (layers 0-15, 16-31 and 32-47), a row is four s
 and every folder needs its own shards, `config.json`, `model.safetensors.index.json` and, for the stop tokens, the
 checkpoint's `generation_config.json`:
 
-    ragon-mac-stage --stage 2 --ckpt DIR --link-key KEY --link-peers STAGE1.pub --listen ADDR:PORT
+    ragon-mac-stage --stage 2 --ckpt DIR --link-key KEY --link-peers STAGE1.pub --listen ADDR:PORT [--record FILE]
     ragon-mac-stage --stage 1 --ckpt DIR --link-key KEY --link-peers STAGE0.pub --listen ADDR:PORT \
-        --peer STAGE2:PORT --next-link-peers STAGE2.pub
+        --peer STAGE2:PORT --next-link-peers STAGE2.pub [--record FILE]
     ragon-mac-stage --stage 0 --ckpt DIR --link-key KEY --link-peers STAGE1.pub --peer STAGE1:PORT \
         (--tokens IDS[;IDS...] --max-new N | --prompts FILE.jsonl --tokenizer TOKENIZER.json [--efforts low|high|low,high]
         [--max-new N]) [--out FILE.jsonl]
@@ -179,8 +194,8 @@ wrong options and 75 when it is switched off or the Mac has too little memory.
 
 Start the last stage first: stage 1 prints `stage 1 listening on port P` only once stage 2 has let it in, so that line
 means the rest of the chain is there. `--up-wait S` (900) is how long a stage waits for the next one.
-Every stage takes its `--listen` port before it loads and is refused at once when the port is taken; until it listens,
-whoever dials the port is refused. `HELLO` compares
+Every stage listens on its `--listen` port before it loads and is refused at once when the port is taken; until the rest
+of the chain is there it only answers questions (section 1) and closes a `HELLO` without a reply. `HELLO` compares
 the program's sha256 and the two model files that are whole on every Mac, so all three run the same copied binary.
 Stage 0 sees its own hop only: while the hop after it is down, every question fails at once with `advisor_peer_lost`.
 

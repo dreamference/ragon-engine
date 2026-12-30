@@ -43,6 +43,10 @@ class Tls {
   // A blocking handshake on a connected socket (its timeouts bound the wait). Returns the SSL on success, else
   // nullptr with the reason in *why.
   SSL* handshake(int fd, std::string* why);
+  // The two halves of it, for a caller that waits on many sockets: a session on a nonblocking one, for SSL_accept until
+  // that is done, and why it failed. nullptr as above.
+  SSL* session(int fd, std::string* why);
+  static std::string refusal(SSL* ssl);
   bool pinned(const uint8_t* pub, size_t n) const;
 
  private:

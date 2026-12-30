@@ -228,18 +228,27 @@ bool Tls::pinned(const uint8_t* pub, size_t n) const {
   return false;
 }
 
-SSL* Tls::handshake(int fd, std::string* why) {
+SSL* Tls::session(int fd, std::string* why) {
   ERR_clear_error();
   std::unique_ptr<SSL, decltype(&SSL_free)> owner(SSL_new(ctx_), SSL_free);
-  SSL* ssl = owner.get();
-  if (!ssl || SSL_set_fd(ssl, fd) != 1) {
+  if (!owner || SSL_set_fd(owner.get(), fd) != 1) {
     *why = "SSL_new: " + tls_error();
     return nullptr;
   }
-  int rc = server_ ? SSL_accept(ssl) : SSL_connect(ssl);
-  if (rc != 1) {
-    long verify = SSL_get_verify_result(ssl);
-    *why = verify == X509_V_ERR_CERT_REJECTED ? "the peer's key is not pinned" : "TLS handshake: " + tls_error();
+  return owner.release();
+}
+
+std::string Tls::refusal(SSL* ssl) {
+  return SSL_get_verify_result(ssl) == X509_V_ERR_CERT_REJECTED ? "the peer's key is not pinned"
+                                                                : "TLS handshake: " + tls_error();
+}
+
+SSL* Tls::handshake(int fd, std::string* why) {
+  std::unique_ptr<SSL, decltype(&SSL_free)> owner(session(fd, why), SSL_free);
+  SSL* ssl = owner.get();
+  if (!ssl) return nullptr;
+  if ((server_ ? SSL_accept(ssl) : SSL_connect(ssl)) != 1) {
+    *why = refusal(ssl);
     return nullptr;
   }
   return owner.release();
