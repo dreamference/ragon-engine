@@ -490,14 +490,11 @@ if(PCRE2_FOUND AND ICU_FOUND)
 endif()
 
 # The accept rule and the production verifier's sampler run on synthetic logits without a device.
-set(spec_text ${CMAKE_CURRENT_BINARY_DIR}/spec_text)
-add_custom_command(OUTPUT ${spec_text}/spec_sampling.hpp
-                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/route_text.py
-                           ${CMAKE_CURRENT_SOURCE_DIR}/src ${spec_text} spec_sampling.hpp
-                   DEPENDS tests/route_text.py src/core/speculate.cpp VERBATIM)
-add_executable(ragon-spec-tests tests/spec_tests.cpp ${spec_text}/spec_sampling.hpp
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/spec_text.cmake)
+add_executable(ragon-spec-tests tests/spec_tests.cpp
                src/core/accept.cpp src/core/lookup.cpp src/core/tree.cpp src/core/sampling.cpp)
-target_include_directories(ragon-spec-tests PRIVATE src ${spec_text})
+target_include_directories(ragon-spec-tests PRIVATE src)
+add_spec_text(ragon-spec-tests spec_sampling.hpp)
 # TreeDesc declarations need backend types, but this test links no device code.
 target_compile_definitions(ragon-spec-tests PRIVATE RAGON_BACKEND_METAL)
 add_test(NAME spec COMMAND ragon-spec-tests)

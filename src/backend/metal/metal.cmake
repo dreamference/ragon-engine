@@ -120,6 +120,8 @@ add_test(NAME metal_compare COMMAND ragon-metal-compare-tests)
 # host only: drafting, acceptance and structured output's walks (core), as the CUDA build's spec test
 add_executable(ragon-spec-tests tests/spec_tests.cpp)
 target_link_libraries(ragon-spec-tests PRIVATE ragon_metal ragon_api_host)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/spec_text.cmake)
+add_spec_text(ragon-spec-tests spec_sampling.hpp)
 add_test(NAME spec COMMAND ragon-spec-tests)
 add_executable(ragon-choices-tests tests/choices_tests.cpp)  # host only: choice seeds, logprobs shapes, usage over n
 target_link_libraries(ragon-choices-tests PRIVATE ragon_api_host)

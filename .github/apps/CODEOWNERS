@@ -329,3 +329,4 @@
 /bench/replay/replay_test.py @dreamference/engine
 /runs/4698.sh @dreamference/engine
 /src/core/penalty_rows.hpp @dreamference/engine
+/cmake/spec_text.cmake @dreamference/engine
