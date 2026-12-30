@@ -162,6 +162,7 @@ host windows_memory
 gpu paged
 gpu paged_head_major
 host pairing
+host pick_room
 gpu prefill
 gpu prefill_hip hip
 host prefill_stop

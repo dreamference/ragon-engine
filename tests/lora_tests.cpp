@@ -377,6 +377,7 @@ void test_slots() {
   EXPECT(s.acquire(20, &up) == 1 && up);
   EXPECT(s.acquire(30, &up) == 2 && up);
   EXPECT(s.acquire(40, &up) == -1);  // every slot in use
+  EXPECT(!s.available(40) && s.available(20) && s.refs(1) == 1);
   s.release(1);
   s.release(2);
   // 20 (slot 1) was used before 30 (slot 2): it goes first.

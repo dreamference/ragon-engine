@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # est_minutes=5
 # runs/5467.sh BUILD: a queued fork waits while its pages would come out of the running answer's reserve, and both answers
-# end whole.
+# end whole; one whose adapter has no slot keeps its idle parent.
 # BUILD is a CUDA or HIP build directory of this checkout with ragon-serve. The servers run on a generated checkpoint of
 # a few megabytes: a GPU, no model. All of it has to run: a missing part, a skipped test, a build of another checkout or
 # a changed file is a FAIL. A build that is behind this commit is brought up to it first (JOBS compilers, 4 by default).
@@ -30,9 +30,10 @@ proof() {
     # pwd -W: the drive-letter form of Git's shell on Windows, which CMake writes.
     [[ $(cached CMAKE_HOME_DIRECTORY) == "$(pwd -W 2>/dev/null || pwd -P)" ]] ||
         fail "$build was built from $(cached CMAKE_HOME_DIRECTORY)" || return
-    cmake --build "$build" --parallel "${JOBS:-4}" --target ragon-kv-price-tests ragon-serve ||
+    cmake --build "$build" --parallel "${JOBS:-4}" --target ragon-kv-price-tests ragon-pick-room-tests ragon-serve ||
         fail "the build has no server with its tests, or does not compile" || return
     passes kv_fork_price || return
+    passes pick_room || return
     # Not through ctest, which runs the whole file.
     serve=$build/ragon-serve
     [[ -f $serve.exe ]] && serve=$serve.exe

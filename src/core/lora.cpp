@@ -353,26 +353,27 @@ std::vector<std::string> LoraLibrary::names() const {
   return out;
 }
 
-int LoraSlots::acquire(uint64_t id, bool* upload) {
-  *upload = false;
+int LoraSlots::slot_for(uint64_t id) const {
   int pick = -1;
   for (size_t i = 0; i < slots_.size(); ++i) {
-    if (slots_[i].id == id) {
-      slots_[i].refs += 1;
-      slots_[i].used = ++clock_;
-      return static_cast<int>(i);
-    }
+    if (slots_[i].id == id) return static_cast<int>(i);
     if (slots_[i].refs > 0) continue;
     // An empty slot first (used 0, the smallest), else the least recently used.
     if (pick < 0 || slots_[i].used < slots_[size_t(pick)].used) pick = static_cast<int>(i);
   }
-  if (pick < 0) return -1;
-  Slot& s = slots_[size_t(pick)];
-  s.id = id;
-  s.refs = 1;
-  s.used = ++clock_;
-  *upload = true;
   return pick;
+}
+
+int LoraSlots::acquire(uint64_t id, bool* upload) {
+  *upload = false;
+  const int slot = slot_for(id);
+  if (slot < 0) return -1;
+  Slot& s = slots_[size_t(slot)];
+  *upload = s.id != id;
+  s.id = id;
+  s.refs += 1;
+  s.used = ++clock_;
+  return slot;
 }
 
 void LoraSlots::release(int slot) {

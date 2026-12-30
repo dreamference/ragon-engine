@@ -642,6 +642,10 @@ class Scheduler {
       const int from = plan[j].from;
       const int s = plan[j].slot;
       if (s < 0) continue;
+      // LORA §3: a job on an adapter is admitted with the adapter's GPU slot, and waits while every slot holds another
+      // adapter a running request uses (max_loras_per_batch); the jobs behind it may still run. Asked before the pool:
+      // making room for a job that then waits for a slot could evict its idle parent (12 pages) and admit nothing.
+      if (queue_[j].lora && !ctx_.lora_slots->available(queue_[j].lora->id)) continue;
       if (eng.kv_paged() && eng.kv_admit_pages(queue_[j].prompt.size()) <= eng.kv_pages_total()) {
         // (A prompt whose pages the whole pool could never hold is admitted to be answered at once: start().)
         const auto add = [&] {
@@ -660,11 +664,8 @@ class Scheduler {
         // so it is not counted, logged and bound as a fork of an emptied session.
         if (from >= 0 && eng.session_history(from) == 0) return pick(out);
       }
-      // LORA §3: a job on an adapter is admitted with the adapter's GPU slot, and waits while every slot holds another
-      // adapter a running request uses (max_loras_per_batch); the jobs behind it may still run.
-      int lslot = -1;
       bool upload = false;
-      if (queue_[j].lora && (lslot = ctx_.lora_slots->acquire(queue_[j].lora->id, &upload)) < 0) continue;
+      const int lslot = queue_[j].lora ? ctx_.lora_slots->acquire(queue_[j].lora->id, &upload) : -1;
       if (lifted)
         std::fprintf(stderr, "session %d: a new session's request that waited %.1f s takes it (protection lifted)\n", s,
                      std::chrono::duration<double>(now - queue_[j].received).count());

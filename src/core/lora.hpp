@@ -150,6 +150,7 @@ class LoraSlots {
  public:
   explicit LoraSlots(int n) : slots_(static_cast<size_t>(n)) {}
   int acquire(uint64_t id, bool* upload);
+  bool available(uint64_t id) const { return slot_for(id) >= 0; }  // whether acquire() would give a slot; takes none
   void release(int slot);
   // The slot holds no adapter after all (its upload failed): the next acquire of any id may take it, and uploads.
   void forget(int slot) { slots_[static_cast<size_t>(slot)].id = 0; }
@@ -164,6 +165,7 @@ class LoraSlots {
     int refs = 0;
     uint64_t used = 0;
   };
+  int slot_for(uint64_t id) const;  // the slot acquire() takes for id, -1: none
   std::vector<Slot> slots_;
   uint64_t clock_ = 0;
 };

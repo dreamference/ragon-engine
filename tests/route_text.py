@@ -1,10 +1,11 @@
 """Copies parts of ragon-serve's handler out of src/serve/main.cpp for tests without a GPU (request_span_tests.cpp,
-image_wait_tests.cpp).
+image_wait_tests.cpp, pick_room_tests.cpp).
 
 route_text.py SRC OUT writes into OUT, as they stand in SRC: generate_responses.hpp, the Responses route (member
 functions); handler_parts.hpp, the types and functions it uses beside it; route_parts.hpp, the same with the one type of
 image_input.hpp it needs, for a build without that file's libraries; image_wait.hpp, the member functions with which a
-request waits for room for its pictures, is answered and ends. main.cpp compiles only with the engine and its device; its
+request waits for room for its pictures, is answered and ends; pick.hpp, the member functions that choose the next job
+and make room for it in the page pool. main.cpp compiles only with the engine and its device; its
 text compiles anywhere. A block that is not there exactly once stops the build.
 """
 
@@ -20,6 +21,9 @@ FILES = {
     "image_wait.hpp": [("serve/main.cpp", start) for start in ("  void answer() noexcept {", "  void finish(bool delivered) {",
                                                                "  bool has_images(const Job& job) const {",
                                                                "  bool attach_images(Job& job) {")],
+    "pick.hpp": [("serve/main.cpp", start) for start in ("  bool pick(Job& out) {", "  KvPoolView kv_view(", "  bool kv_make_room(",
+                                                         "  int run_reserve() const {", "  bool kv_admission_room(",
+                                                         "  bool kv_admit_room(", "  bool kv_fork_room(")],
 }
 
 

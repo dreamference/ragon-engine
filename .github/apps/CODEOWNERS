@@ -11,6 +11,7 @@
 /tests/server/tiny_kv_pool.py @dreamference/engine
 /tests/server/tiny_paged_flat.py @dreamference/engine
 /tests/kv_price_tests.cpp @dreamference/engine
+/tests/pick_room_tests.cpp @dreamference/engine
 /tests/server/tiny_drafter.py @dreamference/engine
 /tests/server/tiny_tokenizer.py @dreamference/engine
 /tests/server/tiny_http.py @dreamference/engine
