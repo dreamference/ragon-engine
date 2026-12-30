@@ -316,7 +316,8 @@ void test_routes() {
 nlohmann::json parsed_arguments(const Request& r, const std::string& text) {
   OutputParser parser(false, r.tools);
   std::vector<ToolCall> calls = parser.push(text).tool_calls;
-  for (ToolCall& c : parser.finish().tool_calls) calls.push_back(std::move(c));
+  std::string why = "stop";
+  for (ToolCall& c : parser.finish(why).tool_calls) calls.push_back(std::move(c));
   return calls.size() == 1 ? nlohmann::json::parse(calls[0].arguments) : nlohmann::json();
 }
 
