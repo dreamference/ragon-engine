@@ -420,7 +420,9 @@ class Engine {
     std::vector<float>* row_logits = nullptr;
     std::vector<int> out;      // as speculate() returns: the accepted drafts, then the next token
     int rows = 0;              // the rows it verified in a batch: its block, or its tree (a batch of one: not set)
-    std::exception_ptr error;  // a non-finite row (NonFiniteLogits): nothing committed, the session reset
+    // A non-finite row (NonFiniteLogits): nothing committed, the session reset. A row whose grammar allows no token
+    // (ConstraintError) in speculate_batch: the anchor is committed, as by a plain step, and the session stands.
+    std::exception_ptr error;
     // step_batch: a speculative step taken plain because the drafter guard is off (drafter_off), counted as speculate()
     // counts it (the guard's next probe, drafter_off_steps) instead of as a fan-out step. speculate_batch: such a step
     // rides along, one row in the batch's verify after every drafting sequence (BATCHING §5.8 stage 10).
@@ -913,7 +915,9 @@ class Engine {
   void plan_fixed(StepPlan& sp);
   void plan_mask_rows(StepPlan& sp, int row0, int rows);  // a batch's constrained sequence: its mask rows  // structured output: a lookup chain's masks and cut (after its padding)
   void plan_accept(StepPlan& sp, const float* vals, const int* ids);  // rows' top K -> accepted, next
-  void plan_accept_penalized(StepPlan& sp);  // the same from the whole rows (core/penalty_rows.hpp)
+  // The same from the whole rows (core/penalty_rows.hpp). ConstraintError when the anchor's row allows no token; the
+  // caller then commits the anchor. A later row that allows none ends the step before it.
+  void plan_accept_penalized(StepPlan& sp);
   std::vector<int> output_with(const Session& s, int anchor) const;  // the request's output so far, then the anchor
   void plan_gather(StepPlan& sp);                                     // a tree's accepted path to the first rows
   void plan_count(StepPlan& sp);                               // the session's counters and shadow records

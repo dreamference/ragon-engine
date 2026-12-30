@@ -19,6 +19,7 @@
 //     how far one pass gets (tests/spec_tests.cpp checks the joint distribution).
 #pragma once
 
+#include <algorithm>
 #include <functional>
 #include <random>
 #include <vector>
@@ -60,18 +61,88 @@ int describe_tree(const DraftTree& t, kernels::TreeDesc& d);
 
 // Greedy: argmax(r) is row r's target argmax, asked for the accepted path's rows only. Returns that path's rows (row 0
 // first); next: the token after.
-std::vector<int> accept_tree_greedy(const DraftTree& t, const std::function<int(int)>& argmax, int& next);
+template <class Rows>
+std::vector<int> accept_tree_greedy_rows(const DraftTree& t, const Rows& argmax, int& next) {
+  std::vector<int> path{0};
+  int u = 0;
+  for (;;) {
+    const int x = argmax(u);
+    int child = -1;
+    for (int c : t.children[u])
+      if (t.token[c] == x && t.live(c)) {
+        child = c;
+        break;
+      }
+    if (child < 0) {
+      next = x;
+      return path;
+    }
+    path.push_back(child);
+    u = child;
+  }
+}
 inline std::vector<int> accept_tree_greedy(const DraftTree& t, const int* argmax, int& next) {
-  return accept_tree_greedy(t, [=](int r) { return argmax[r]; }, next);
+  return accept_tree_greedy_rows(t, [=](int r) { return argmax[r]; }, next);
 }
 
-// Sampled: P(r) is the target's distribution after row r, asked for the accepted path's rows only; q(e, tok) the draft's probability of tok as the chain's
-// token at depth e + 1 (the chain's rows were drawn from it). Returns the accepted path's rows; next: the token after.
-std::vector<int> accept_tree_sampled(const DraftTree& t, const std::function<Dist(int)>& P,
-                                     const std::function<double(int, int)>& q, std::mt19937_64& rng, int& next);
+// Sampled: P(r) is the target's distribution after row r, asked for and returned as accept_sampled_rows' is; q(e, tok) the
+// draft's probability of tok as the chain's token at depth e + 1 (the chain's rows were drawn from it). Returns the
+// accepted path's rows; next: the token after.
+template <class Rows>
+std::vector<int> accept_tree_sampled_rows(const DraftTree& t, const Rows& P,
+                                          const std::function<double(int, int)>& q, std::mt19937_64& rng, int& next) {
+  std::uniform_real_distribution<double> uni(0.0, 1.0);
+  std::vector<int> path{0};
+  int u = 0;
+  for (;;) {
+    int x;
+    const auto& row = P(u);
+    if (u < t.E && t.parent[u + 1] == u && t.live(u + 1)) {  // a chain row below its end: its child u + 1
+      const int tok = t.token[u + 1];
+      double pd = 0;
+      for (const auto& [tk, pr] : row)
+        if (tk == tok) pd = pr;
+      const double qd = q(u, tok);
+      if (uni(rng) * qd < pd) {  // accepted with probability min(1, p / q)
+        path.push_back(u + 1);
+        u = u + 1;
+        continue;
+      }
+      Dist R;
+      double total = 0;
+      for (const auto& [tk, pr] : row) {
+        const double r = std::max(0.0, pr - q(u, tk));
+        if (r > 0) {
+          R.push_back({tk, r});
+          total += r;
+        }
+      }
+      if (total <= 0) {
+        x = draw(row, rng);
+      } else {
+        for (auto& [tk, r] : R) r /= total;
+        x = draw(R, rng);
+      }
+    } else {
+      x = draw(row, rng);
+    }
+    int child = -1;
+    for (int c : t.children[u])
+      if (t.token[c] == x && !(u < t.E && c == u + 1) && t.live(c)) {
+        child = c;
+        break;
+      }
+    if (child < 0) {
+      next = x;
+      return path;
+    }
+    path.push_back(child);
+    u = child;
+  }
+}
 inline std::vector<int> accept_tree_sampled(const DraftTree& t, const std::vector<Dist>& P,
                                             const std::function<double(int, int)>& q, std::mt19937_64& rng, int& next) {
-  return accept_tree_sampled(t, [&](int r) { return P[r]; }, q, rng, next);
+  return accept_tree_sampled_rows(t, [&](int r) -> const Dist& { return P[r]; }, q, rng, next);
 }
 
 }  // namespace ragon

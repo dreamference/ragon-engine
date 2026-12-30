@@ -1265,13 +1265,13 @@ void Engine::plan_gather(StepPlan& sp) {
 
 void Engine::plan_accept(StepPlan& sp, const float* vals, const int* ids) {
   // On the host, after the step (graph or not): no verified row may be NaN or inf (core/sampling.hpp).
+  if (penalizes(*sp.p)) return plan_accept_penalized(sp);  // it checks each whole row it reaches, and no other
   const int V = sp.V, K = sp.K, E = sp.E;
   if (sp.masked) {  // structured output: a masked row may hold fewer than K valid entries; drafts past the cut never count
     std::vector<int> valid(V);
     for (int i = 0; i < V; ++i)
       valid[i] = require_finite_topk_masked({vals + size_t(i) * K, size_t(K)}, {ids + size_t(i) * K, size_t(K)},
                                             model_->config().vocab);
-    if (penalizes(*sp.p)) return plan_accept_penalized(sp);
     const int K16 = draft_->config().selector_top_k;
     if (sp.tree) {  // the tree under its masks: the rules of the unmasked tree, dead nodes never entered
       if (sp.greedy) {
@@ -1315,7 +1315,6 @@ void Engine::plan_accept(StepPlan& sp, const float* vals, const int* ids) {
     return;
   }
   require_finite_topk({vals, size_t(V) * K}, {ids, size_t(V) * K}, model_->config().vocab);
-  if (penalizes(*sp.p)) return plan_accept_penalized(sp);
   if (sp.tree) {  // BACKLOG 26: the accepted path through the tree (core/tree.hpp)
     if (sp.greedy) {
       sp.path = accept_tree_greedy(sp.tr, ids, sp.next);
@@ -1368,7 +1367,9 @@ void Engine::plan_accept_penalized(StepPlan& sp) {
   rows.cut = sp.masked ? sp.cut : sp.E;
   rows.masks = !sp.masked ? nullptr : sp.mask ? sp.mask : mask_pin_;
   rows.words = mask_words_;
+  int reached = 0;
   rows.logits = [&](int r) -> std::span<const float> {
+    reached = r;
     check(gpu::memcpy_sync(row.data(), logits_dev_ + size_t(sp.row0 + r) * vocab, vocab * sizeof(float), gpu::kD2H),
           "penalised row");
     return row;
@@ -1381,7 +1382,18 @@ void Engine::plan_accept_penalized(StepPlan& sp) {
       if (cand[k] == token) qt += sp.q[e][k];
     return qt;
   };
-  std::tie(sp.path, sp.next) = accept_penalized(rows, q_of, sp.s->rng);
+  try {
+    std::tie(sp.path, sp.next) = accept_penalized(rows, q_of, sp.s->rng);
+  } catch (const ConstraintError&) {
+    // The row reached allows no token. After a draft, the step ends with that draft as its next token, so it is sent, and
+    // the next step meets the row as its first. There the request ends, its anchor kept as a plain step keeps it.
+    sp.path.clear();
+    for (int r = reached ? rows.parent(reached) : 0; r >= 0; r = rows.parent(r)) sp.path.push_back(r);
+    std::reverse(sp.path.begin(), sp.path.end());
+    sp.accepted = static_cast<int>(sp.path.size()) - 1;
+    if (!reached) throw;
+    sp.next = sp.rows[reached];
+  }
   sp.accepted = static_cast<int>(sp.path.size()) - 1;
 }
 
@@ -1510,7 +1522,12 @@ std::vector<int> Engine::speculate(int anchor, const SamplingParams& p, std::vec
     verify_launch(V, K, sp.tree, sp.masked);
   }
   check(gpu::stream_sync(stream_), "verify");
-  plan_accept(sp, pin_->topk_vals, pin_->topk_ids);  // 3. accept
+  std::exception_ptr refused;  // the anchor's row allows no token: the anchor is committed, then the request ends
+  try {
+    plan_accept(sp, pin_->topk_vals, pin_->topk_ids);  // 3. accept
+  } catch (const ConstraintError&) {
+    refused = std::current_exception();
+  }
   if (sp.tree) plan_gather(sp);
   if (std::FILE* f = dump_file(); f && !sp.use_lookup && !sp.tree) {
     const int K16 = draft_->config().selector_top_k;
@@ -1569,6 +1586,7 @@ std::vector<int> Engine::speculate(int anchor, const SamplingParams& p, std::vec
   ss.span(16, "commit: GPU span (events)", 2, 3);
   s_->spec.commit_seconds += seconds_since(t2);
   ss.total(13, "commit: total (t2..)", t2, std::chrono::steady_clock::now());
+  if (refused) std::rethrow_exception(refused);
   plan_count(sp);
 
   std::vector<int> out(sp.rows.begin() + 1, sp.rows.begin() + n);
@@ -1894,14 +1912,18 @@ void Engine::speculate_batch(std::span<SeqStep> seqs) {
         if (p.seed != 0 && p.temperature > 0.f) sp.s->rng.seed(p.seed + sp.s->history.size() + 1);
         sp.accepted = 0;
         if (!own[i].empty()) {
-          sp.next = sample_logits(own[i], p, output_with(*sp.s, sp.anchor), sp.s->rng);
+          sp.next = sample_logits(own[i], p, penalizes(p) ? output_with(*sp.s, sp.anchor) : std::vector<int>{}, sp.s->rng);
           continue;
         }
         require_finite_topk({vals, size_t(sp.K)}, {ids, size_t(sp.K)}, static_cast<int>(vocab));
         sp.next = sp.K == 1 && sp.greedy ? ids[0] : sample_topk({vals, size_t(sp.K)}, {ids, size_t(sp.K)}, p, sp.s->rng);
         continue;
       }
-      plan_accept(sp, pin_->topk_vals + at, pin_->topk_ids + at);
+      try {
+        plan_accept(sp, pin_->topk_vals + at, pin_->topk_ids + at);
+      } catch (const ConstraintError&) {  // as in speculate(): its anchor is committed below
+        seqs[i].error = std::current_exception();
+      }
       if (sp.tree) plan_gather(sp);
     } catch (const NonFiniteLogits&) {
       seqs[i].error = std::current_exception();
@@ -2001,6 +2023,7 @@ void Engine::speculate_batch(std::span<SeqStep> seqs) {
       reset_session();
       continue;
     }
+    if (seqs[i].error) continue;
     if (sp.ride) {
       seqs[i].out = {sp.next};
     } else {

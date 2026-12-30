@@ -30,9 +30,10 @@ struct PenaltyRows {
   int words = 0;
   std::function<std::span<const float>(int)> logits;  // row r's raw logits, valid until the next call
 
+  int parent(int r) const { return tree ? tree->parent[r] : r - 1; }
   TopLogits top(int r) const {
     std::vector<int> seen = output;
-    for (int u = r; u > 0; u = tree ? tree->parent[u] : u - 1) seen.push_back(token[u]);
+    for (int u = r; u > 0; u = parent(u)) seen.push_back(token[u]);
     return top_logits(logits(r), p, seen, masks ? masks + size_t(r) * words : nullptr);
   }
   Dist dist(int r) const {
@@ -50,7 +51,7 @@ inline std::pair<std::vector<int>, int> accept_penalized(const PenaltyRows& rows
   int next = 0;
   if (rows.tree) {
     std::vector<int> path =
-        greedy ? accept_tree_greedy(*rows.tree, argmax, next) : accept_tree_sampled(*rows.tree, dist, q, rng, next);
+        greedy ? accept_tree_greedy_rows(*rows.tree, argmax, next) : accept_tree_sampled_rows(*rows.tree, dist, q, rng, next);
     return {std::move(path), next};
   }
   int accepted = 0;
@@ -58,7 +59,7 @@ inline std::pair<std::vector<int>, int> accept_penalized(const PenaltyRows& rows
     while (next = argmax(accepted), accepted < rows.cut && rows.token[accepted + 1] == next) ++accepted;
   } else {
     const std::vector<int> drafts(rows.token.begin() + 1, rows.token.begin() + 1 + rows.cut);
-    std::tie(accepted, next) = accept_sampled(dist, drafts, q, rng);
+    std::tie(accepted, next) = accept_sampled_rows(dist, drafts, q, rng);
   }
   std::vector<int> path(accepted + 1);
   std::iota(path.begin(), path.end(), 0);
