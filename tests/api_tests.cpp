@@ -60,7 +60,7 @@ static int count_of(const std::string& s, const std::string& sub) {
 }
 
 // Feeds `text` one byte at a time, as a stream would, and collects everything.
-static OutputParser::Delta feed(OutputParser& p, const std::string& text) {
+static OutputParser::Delta feed(OutputParser& p, const std::string& text, std::string why = "stop") {
   OutputParser::Delta all;
   auto add = [&](const OutputParser::Delta& d) {
     all.reasoning += d.reasoning;
@@ -68,7 +68,7 @@ static OutputParser::Delta feed(OutputParser& p, const std::string& text) {
     all.tool_calls.insert(all.tool_calls.end(), d.tool_calls.begin(), d.tool_calls.end());
   };
   for (char c : text) add(p.push(std::string(1, c)));
-  add(p.finish());
+  add(p.finish(why));
   return all;
 }
 
@@ -254,7 +254,8 @@ static ItemsRun run_items(const json& tools, bool reasoning, const std::string& 
   OutputParser p(reasoning, tools);
   ResponseItems items(std::move(custom), emit);
   for (char c : text) items.deliver(p.push(std::string(1, c)));
-  items.deliver(p.finish());
+  std::string why = "stop";
+  items.deliver(p.finish(why));
   items.close();
   r.output = items.output();
   if (!index_of.empty()) r.consistent = false;  // an item added and never done
@@ -520,7 +521,7 @@ static void test_tool_stream() {
     int last = 0, pieces = 0;
     bool ok = true;
   };
-  auto run = [&](const std::string& text, auto cut) {
+  auto run = [&](const std::string& text, auto cut, std::string why = "stop") {
     OutputParser p(false, tools, true);
     Joined j;
     auto add = [&](const OutputParser::Delta& d) {
@@ -541,7 +542,7 @@ static void test_tool_stream() {
       add(p.push(text.substr(at, n)));
       at += n;
     }
-    add(p.finish());
+    add(p.finish(why));
     return j;
   };
   auto call = [](const std::string& body) { return "<tool_call>\n<function=write>\n" + body + "</function>\n</tool_call>"; };
@@ -588,7 +589,7 @@ static void test_tool_stream() {
   for (const std::string& t : texts) EXPECT(same(t));
   // Values put together at random from the pieces that matter to the parser.
   const std::vector<std::string> bits = {"\n", "\n", "a", "\"", "\\", "é", "<", "</", "</parameter", "</parameter>",
-                                         "\n<parameter=", "<parameter=text>", "</function>", "</function", "</tool_call", "> "};
+                                         "\n<parameter=", "<parameter=text>", "</function>", "</function", "</tool_call", "</tool_call>", "> "};
   int differ = 0;
   for (int trial = 0; trial < 4000; ++trial) {
     std::string value;
@@ -597,7 +598,6 @@ static void test_tool_stream() {
     OutputParser p(false, tools);
     const auto calls = feed(p, text).tool_calls;
     if (calls.empty() || count_of(text, "<parameter=") > 1) continue;  // a parameter twice: compared below
-    if (value.find("</tool_call>") != std::string::npos) continue;  // quoted whole in pieces, not without them: below
     differ += !same(text);
   }
   EXPECT(differ == 0);
@@ -613,36 +613,40 @@ static void test_tool_stream() {
   EXPECT(p.push(" world\n").call_pieces.at(0).arguments == " world");
   EXPECT(p.push("again").call_pieces.at(0).arguments == "\\nagain");
   // An answer cut inside the call leaves it unfinished: its JSON is not closed and it does not count as a call.
-  const auto cut = p.finish();
+  std::string why = "length";
+  const auto cut = p.finish(why);
   EXPECT(cut.content.empty() && std::none_of(cut.call_pieces.begin(), cut.call_pieces.end(), [](const auto& c) { return c.last; }));
   // Until its end a call's pieces are no JSON, so no client can take a cut call for a whole one: cut at every byte, right
   // after its name and inside values that quote the tags too. `end`: where the call has ended.
   const std::vector<std::string> quoting = {
       param("text", "document mentions </function> and more words"), param("path", "a </function>") + param("text", "b"),
       param("text", "echo '</tool_call>' > f"), param("text", "x </function> y </tool_call> z </function>"),
-      param("edits", "[\"</function>\", {\"k\": \"</tool_call>\"}, 1]"), param("count", "3"), ""};
+      param("edits", "[\"</function>\", {\"k\": \"</tool_call>\"}, 1]"), param("count", "3"), "",
+      param("text", "echo '</function></tool_call>' > f"), param("text", "ends with </function>\n</tool_call>"),
+      param("text", "a </function>\n</tool_call>\n<tool_call>\n<function=b>\n</function>\n</tool_call> c </tool_call>"),
+      param("text", "a </function></tool_call> <tool_call><function=b> c"), "<parameter=text>x</function></tool_call></parameter>"};
   for (const std::string& body : quoting) {
     const std::string text = call(body);
     const size_t end = text.size() - std::string("\n</tool_call>").size();
     for (size_t n = 0; n <= text.size(); ++n)
       for (const unsigned step : {1u, 100000u}) {
-        const Joined at = run(text.substr(0, n), [&] { return step; });
+        const Joined at = run(text.substr(0, n), [&] { return step; }, "length");
         const bool whole_call = n >= end;
         EXPECT(at.last == whole_call);
         if (!at.calls.empty()) EXPECT(json::accept(at.calls[0].arguments) == whole_call);
       }
   }
-  // Whole calls keep the same rule at every cut: a call only once it has ended, and nothing of an unfinished one is
-  // text. (`<tool_call>` is one token, so no answer ends inside it.)
+  // Whole calls keep the same rule at every cut: a call only once it has ended, with its whole argument, and nothing of
+  // an unfinished one is text. (`<tool_call>` is one token, so no answer ends inside it.)
   const std::string marker = "<tool_call>";
   for (const std::string& body : quoting) {
-    if (body.find("</tool_call>") != std::string::npos) continue;  // quoted whole in pieces only
     const std::string text = call(body), before = "Prose first. ";
     const size_t end = text.size() - std::string("\n</tool_call>").size();
     for (size_t n = marker.size(); n <= text.size(); ++n) {
       OutputParser cut_at(false, tools);
-      const auto d = feed(cut_at, before + text.substr(0, n));
+      const auto d = feed(cut_at, before + text.substr(0, n), "length");
       EXPECT(d.tool_calls.size() == (n >= end ? 1u : 0u));
+      if (!d.tool_calls.empty()) EXPECT(d.tool_calls[0].arguments == run(text, [] { return 3u; }).calls.at(0).arguments);
       EXPECT(d.content == before);
     }
   }
@@ -653,10 +657,40 @@ static void test_tool_stream() {
   };
   EXPECT(arguments(quoting[2]) == json({{"text", "echo '</tool_call>' > f"}}));
   EXPECT(arguments(quoting[3]) == json({{"text", "x </function> y </tool_call> z </function>"}}));
+  EXPECT(arguments(quoting[7]) == json({{"text", "echo '</function></tool_call>' > f"}}));
+  EXPECT(arguments(quoting[8]) == json({{"text", "ends with </function>\n</tool_call>"}}));
+  EXPECT(arguments(quoting[9]) ==
+         json({{"text", "a </function>\n</tool_call>\n<tool_call>\n<function=b>\n</function>\n</tool_call> c </tool_call>"}}));
+  // A last value the model left open ends with the call when the answer stops there by itself or goes on with further
+  // calls, and keeps every tag it quotes. Cut there, or followed by anything else, it may be the middle of the value.
+  const std::string open_value = "<tool_call>\n<function=write>\n<parameter=text>\nsays </function> once\n</function>\n</tool_call>",
+                    next = "\n" + call(param("path", "b")), bare = "\n<tool_call>\n<function=write>\n</function>\n</tool_call>";
+  struct Read { std::string text, why; std::vector<std::string> arguments; };
+  const std::string says = "{\"text\":\"says </function> once\"}", b = "{\"path\":\"b\"}";
+  for (const Read& read : {Read{open_value, "stop", {says}}, Read{open_value + " \n", "stop", {says}},
+                           Read{open_value, "length", {}}, Read{open_value, "repetition", {}},
+                           Read{open_value + next, "stop", {says, b}}, Read{open_value + next, "length", {says, b}},
+                           Read{open_value + bare, "stop", {says, "{}"}}, Read{open_value + bare, "length", {}},
+                           Read{open_value + bare + next, "length", {says, "{}", b}},
+                           Read{open_value + " and more", "stop", {}},
+                           Read{open_value + next.substr(0, next.find("</parameter>")), "length", {}}}) {
+    OutputParser p(false, tools);
+    std::vector<std::string> got, pieces;
+    for (const auto& c : feed(p, read.text, read.why).tool_calls) got.push_back(c.arguments);
+    EXPECT(got == read.arguments);
+    for (const unsigned step : {1u, 5u, 100000u}) {
+      const Joined j = run(read.text, [&] { return step; }, read.why);
+      pieces.clear();
+      for (int i = 0; i < j.last; ++i) pieces.push_back(j.calls[i].arguments);
+      EXPECT(pieces == read.arguments);
+    }
+  }
   for (const std::string open : {"<function=write>\n<parameter=path>\nno end tags</tool_call>",
                                  "<parameter=write>\n<parameter=text>\nsays </function> here"}) {
     const Joined none = run("<tool_call>\n" + open, [] { return 2u; });
     EXPECT(none.last == 0 && (none.calls.empty() || !json::accept(none.calls[0].arguments)));
+    OutputParser p(false, tools);
+    EXPECT(feed(p, "<tool_call>\n" + open).tool_calls.empty());
   }
   // The field: chat only, a boolean.
   json body = {{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})}};
@@ -1409,7 +1443,8 @@ int main() {
     OutputParser parser(false, on.tools);
     items.deliver(parser.push("<tool_call>\n<function=spawn_agent>\n<parameter=message>\nhi\n</parameter>\n"
                               "</function>\n</tool_call>\n<tool_call>\n<function=shell>\n</function>\n</tool_call>"));
-    items.deliver(parser.finish());
+    std::string why = "stop";
+    items.deliver(parser.finish(why));
     items.close();
     EXPECT(out.size() == 2 && out[0]["type"] == "function_call" && out[0]["name"] == "spawn_agent");
     EXPECT(out[0].value("namespace", "") == "multi_agent_v1" && !out[1].contains("namespace"));
@@ -1573,7 +1608,8 @@ int main() {
         if (stray.ended()) break;
       }
       out["ended"] = stray.held() > 0;  // at the end of the turn too
-      add(parser.finish());
+      std::string why = "stop";
+      add(parser.finish(why));
       return out;
     };
     // The ways a text can fall into tokens: a character each, one cut anywhere, and the calls' markers as tokens.

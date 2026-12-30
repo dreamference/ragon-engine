@@ -442,7 +442,7 @@ class ResponsesRoute {
     void submit(Job job) {
       if (!finish.empty()) {
         job.sink.text("Before the call. ");
-        job.sink.text("<tool_call><function=write><parameter=text>partial");
+        job.sink.text("<tool_call><function=write><parameter=text>quotes </tool_call> and </function></tool_call> here");
         if (finish == "stop") job.sink.text("</parameter></function></tool_call>");
         job.sink.done(finish, 2, 8, 0, 0, "");
         return;
@@ -501,7 +501,7 @@ int test_responses_finish(const std::string& finish) {
   ::close(sockets[1]);
   if (n < 0 || !wire.starts_with("HTTP/1.0 200 ")) std::abort();
 
-  std::string terminal_event, text;
+  std::string terminal_event, text, arguments;
   json terminal;
   int completed_calls = 0, terminal_events = 0;
   for (size_t pos = 0; (pos = wire.find("\nevent: ", pos)) != std::string::npos;) {
@@ -516,6 +516,7 @@ int test_responses_finish(const std::string& finish) {
     if (kind == "response.output_item.done" && data.at("item").at("type") == "function_call") {
       const auto& item = data.at("item");
       if (item.at("status") == "completed") ++completed_calls;
+      arguments = item.at("arguments");
     }
     if (kind == "response.completed" || kind == "response.incomplete") {
       ++terminal_events;
@@ -537,7 +538,9 @@ int test_responses_finish(const std::string& finish) {
     check(terminal_event == "response.completed" && terminal.at("status") == "completed" &&
               !terminal.contains("incomplete_details"),
           "ordinary stop emits response.completed");
-    check(completed_calls == 1 && text == "Before the call. ", "ordinary stop delivers the complete tool call");
+    check(completed_calls == 1 && text == "Before the call. " &&
+              arguments == R"({"text":"quotes </tool_call> and </function></tool_call> here"})",
+          "ordinary stop delivers the complete tool call, got: " + arguments);
   }
   return failures ? 1 : 0;
 }

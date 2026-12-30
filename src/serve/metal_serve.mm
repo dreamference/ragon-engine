@@ -1309,11 +1309,12 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
       };
       job->sink.error = fail;
       const bool repetition_completed = S.repetition_completed;
-      job->sink.done = [=](const std::string& finish, int prompt_tokens, int completion_tokens, int cached,
+      job->sink.done = [=](const std::string& finish_in, int prompt_tokens, int completion_tokens, int cached,
                            int reasoning_tokens, const std::string&) {
         std::lock_guard<std::mutex> l(st->mu);
         if (box->span) box->span->output_tokens(completion_tokens);
-        st->items->deliver(st->parser->finish());
+        std::string finish = finish_in;
+        st->items->deliver(st->parser->finish(finish));
         st->items->close();
         json resp = response_obj("in_progress");
         const std::string last_event = end_response(resp, finish, repetition_completed);
@@ -1450,9 +1451,10 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
                       int reasoning_tokens, const std::string& matched_stop) {
         std::lock_guard<std::mutex> l(shared->mu);
         if (shared->fan.closed) return;
-        if (chat) deliver(st->parser.finish());
+        std::string finish = finish_in;
+        if (chat) deliver(st->parser.finish(finish));
         const bool called = !st->calls.empty() || st->called;
-        const std::string finish = called && finish_in == "stop" ? "tool_calls" : finish_in;
+        if (called && finish == "stop") finish = "tool_calls";
         const bool name_stop = req.return_matched_stop && !matched_stop.empty();
         ChoiceFan& fan = shared->fan;
         const bool last = fan.finish(index, completion_tokens, reasoning_tokens, cached);

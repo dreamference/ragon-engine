@@ -227,9 +227,8 @@ struct ToolCall {
 // closed, and the parameter follows again as the string the whole call has.
 // The first piece opens the JSON object and only the last one closes it, so a call the output leaves unfinished never
 // reads as JSON: closing it would let the client run half a command. Unfinished is a call that ends inside a parameter's
-// value, whatever tags the value quotes: with `stream_calls`, `</tool_call>` ends a call there only right after a
-// `</function>` (a value the model left open), and the output's end never does, with or without `stream_calls`. An
-// unfinished call is dropped: it is neither run nor text of the answer.
+// value, whatever tags the value quotes, with or without `stream_calls` (call_end). An unfinished call is dropped: it is
+// neither run nor text of the answer.
 class OutputParser {
  public:
   OutputParser(bool reasoning, const json& tools, bool stream_calls = false)
@@ -249,7 +248,8 @@ class OutputParser {
     std::vector<CallPiece> call_pieces;
   };
   Delta push(const std::string& text);
-  Delta finish();
+  // The end of the answer and why it came, the finish_reason: only its own "stop" can end a value left open.
+  Delta finish(std::string& why);
 
  private:
   // Whether the content seen so far ends inside a markdown code fence: a line that starts (after spaces or
@@ -292,15 +292,21 @@ class OutputParser {
   void stream_call(Delta& d, std::string_view block, bool complete);
   std::optional<ToolCall> parse_call(const std::string& block) const;
   bool offered(const std::string& function) const;
-  // How far a call's block (the text after `<tool_call>`) has come, its parameters read as parse_call reads them.
-  struct BlockEnd {
-    bool in_value;  // it stops inside a parameter's tag or value
-    size_t at;      // else: the end of its last parameter
+  // Where a call's text ends: one decision for whole calls and for pieces.
+  struct CallEnd {
+    enum Kind {
+      Open,            // not yet: it stops inside a value, or what follows the tags at `at` does not tell yet
+      Quoted,          // of one `</tool_call>`: a value quotes it (never of a call)
+      FunctionClosed,  // its `</function>` came, its `</tool_call>` did not
+      Closed           // at `at`, the place of its `</tool_call>`
+    } kind;
+    size_t at;  // the text from here on is not the call's, or may not be
   };
-  static BlockEnd block_end(std::string_view block);
+  static CallEnd call_end(std::string_view text, bool stopped);
+  static CallEnd::Kind open_value_end(std::string_view rest, bool stopped);
   bool callable(const ToolCall& call) const;
   void emit_content(Delta& d, const std::string& text);
-  Delta drain(bool final);
+  Delta drain(bool final, bool stopped);
 
   bool in_reasoning_;
   bool stream_calls_;

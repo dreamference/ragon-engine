@@ -2532,9 +2532,10 @@ class Handler : public proxygen::RequestHandler {
       sink.done = [=](const std::string& finish_in, int prompt_tokens, int completion_tokens, int cached,
                           int reasoning_tokens, const std::string& matched_stop) {
         if (fan->closed) return;
-        if (chat) deliver(st->parser.finish());
+        std::string finish = finish_in;
+        if (chat) deliver(st->parser.finish(finish));
         const bool called = !st->calls.empty() || st->called;
-        const std::string finish = called && finish_in == "stop" ? "tool_calls" : finish_in;
+        if (called && finish == "stop") finish = "tool_calls";
         // The response's usage counts the prompt once, as its first choice saw it, and every choice's output.
         fan->completion += completion_tokens;
         fan->reasoning += reasoning_tokens;
@@ -2730,10 +2731,11 @@ class Handler : public proxygen::RequestHandler {
       deliver(st->parser.push(piece));
     };
     job.sink.error = fail;
-    job.sink.done = [=](const std::string& finish, int prompt_tokens, int completion_tokens, int cached,
+    job.sink.done = [=](const std::string& finish_in, int prompt_tokens, int completion_tokens, int cached,
                         int reasoning_tokens, const std::string&) {
       if (RequestSpan* span = span_of(*ex)) span->output_tokens(completion_tokens);
-      deliver(st->parser.finish());
+      std::string finish = finish_in;
+      deliver(st->parser.finish(finish));
       st->items.close();
       json resp = response_obj("in_progress");
       const std::string last_event = end_response(resp, finish, repetition_completed);

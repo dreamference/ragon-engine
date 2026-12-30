@@ -44,6 +44,13 @@ size_t partial_tag(std::string_view s, std::string_view tag) {
   return 0;
 }
 
+// Where the last value of a call's block ends when the model left it open: at the last `</function>`, for an earlier one
+// is quoted.
+size_t open_value_close(std::string_view block, size_t from) {
+  const size_t end = block.rfind(kFunctionClose);
+  return end == std::string_view::npos || end < from ? block.size() : end;
+}
+
 std::string strip(const std::string& s) {
   size_t a = s.find_first_not_of(" \t\r\n");
   if (a == std::string::npos) return {};
@@ -594,10 +601,10 @@ void StrayThinkEnd::read(const std::string& text) {
 
 OutputParser::Delta OutputParser::push(const std::string& text) {
   buf_ += text;
-  return drain(false);
+  return drain(false, false);
 }
 
-OutputParser::Delta OutputParser::finish() { return drain(true); }
+OutputParser::Delta OutputParser::finish(std::string& why) { return drain(true, why == "stop"); }
 
 void OutputParser::FenceTracker::feed(const std::string& text) {
   for (char c : text) {
@@ -671,7 +678,7 @@ bool OutputParser::offered(const std::string& function) const {
   return false;
 }
 
-OutputParser::Delta OutputParser::drain(bool final) {
+OutputParser::Delta OutputParser::drain(bool final, bool stopped) {
   Delta d;
   while (!buf_.empty()) {
     if (in_reasoning_) {
@@ -723,31 +730,23 @@ OutputParser::Delta OutputParser::drain(bool final) {
         continue;
       }
       if (!call_follows) break;  // too little text yet to tell; at the end, a call cut in its first tag
-      size_t close = buf_.find(kCallClose);
-      while (stream_calls_ && close != std::string::npos) {  // not one a value quotes
-        const std::string_view block = std::string_view(buf_).substr(kCallOpen.size(), close - kCallOpen.size());
-        const std::string_view text = block.substr(0, block.find_last_not_of(" \t\r\n") + 1);
-        if (!block_end(block).in_value || text.ends_with(kFunctionClose)) break;
-        close = buf_.find(kCallClose, close + 1);
-      }
-      if (close == std::string::npos) {
-        if (stream_calls_ && !final) stream_call(d, std::string_view(buf_).substr(kCallOpen.size()), false);
+      const CallEnd end = call_end(buf_, stopped);
+      if (end.kind != CallEnd::Closed) {
+        if (stream_calls_ && !final) stream_call(d, std::string_view(buf_).substr(kCallOpen.size(), end.at - kCallOpen.size()), false);
         if (final) {
           // The answer ended inside the call. One whose `</function>` came before the end is a call the model
           // stopped short of closing (SWE-bench, sympy-13757: `</function>` and then the end of the turn), as
-          // SGLang reads it; a `</function>` a value quotes does not count, for the rest of the command may be
-          // missing. Anything shorter is dropped: half a call is neither run nor an answer. A name that is no call's
-          // (callable) stays text.
+          // SGLang reads it. Anything shorter is dropped: half a call is neither run nor an answer. A name that is no
+          // call's (callable) stays text.
           const std::string block = buf_.substr(kCallOpen.size());
-          const BlockEnd end = block_end(block);
-          const bool ended = !end.in_value && block.find(kFunctionClose, end.at) != std::string::npos;
           const auto call = parse_call(block);
           if (call && !callable(*call)) emit_content(d, buf_);
-          else if (call && ended) finish_call(d, block, *call);
+          else if (call && end.kind == CallEnd::FunctionClosed) finish_call(d, block, *call);
           buf_.clear();
         }
         break;
       }
+      const size_t close = end.at;
       const std::string block = buf_.substr(kCallOpen.size(), close - kCallOpen.size());
       buf_.erase(0, close + kCallClose.size());
       auto call = parse_call(block);
@@ -777,20 +776,85 @@ void OutputParser::finish_call(Delta& d, const std::string& block, const ToolCal
   ++calls_;
 }
 
-OutputParser::BlockEnd OutputParser::block_end(std::string_view block) {
+namespace {
+
+// Where the parameters' values of a call stand in its text, read as parse_call reads them. Asked for rising places, one
+// pass over the text answers them all: a value may quote any number of tags, and each piece of the answer asks again.
+class Values {
+ public:
+  explicit Values(std::string_view text) : text_(text), name_end_(text.find('>', kCallOpen.size())), past_(name_end_) { next(); }
+  // Whether `place` stands inside a parameter's tag or value, or before the end of the function's own tag.
+  bool hold(size_t place) {
+    if (name_end_ >= place) return true;
+    while (end_ < place) {
+      past_ = parameter_closed_ ? end_ + kParameterClose.size() : end_;
+      next();
+    }
+    return open_ < place;
+  }
+  size_t past() const { return past_; }  // the end of the last parameter before the place asked for
+
+ private:
+  void next() {
+    static const std::string next_open = "\n" + kParameterOpen;
+    open_ = text_.find(kParameterOpen, past_);
+    const size_t tag = text_.find('>', open_), close = text_.find(kParameterClose, tag);
+    end_ = std::min(close, text_.find(next_open, tag));
+    parameter_closed_ = end_ == close;
+  }
+  std::string_view text_;
+  size_t name_end_, past_, open_ = 0, end_ = 0;
+  bool parameter_closed_ = false;
+};
+
+}  // namespace
+
+// Where the call that `text` starts with ends. Outside a value `</tool_call>` ends it. Inside one it is quoted, unless
+// the model left its last value open: then `</function>` stands right before it, as it also does where a value quotes
+// the end of a call. What follows tells the two apart, and until it does the call waits.
+OutputParser::CallEnd OutputParser::call_end(std::string_view text, bool stopped) {
   constexpr size_t npos = std::string_view::npos;
-  const std::string next_open = "\n" + kParameterOpen;
-  size_t at = block.find('>');  // past the function's own tag
-  if (at == npos) return {true, 0};
+  Values values(text);
+  for (size_t close = text.find(kCallClose); close != npos; close = text.find(kCallClose, close + 1)) {
+    if (!values.hold(close)) return {CallEnd::Closed, close};
+    const std::string_view before = text.substr(0, close);
+    if (!before.substr(0, before.find_last_not_of(" \t\r\n") + 1).ends_with(kFunctionClose)) continue;
+    const CallEnd::Kind kind = open_value_end(text.substr(close + kCallClose.size()), stopped);
+    if (kind != CallEnd::Quoted) return {kind, close};
+  }
+  if (!values.hold(text.size()) && text.find(kFunctionClose, values.past()) != npos) return {CallEnd::FunctionClosed, text.size()};
+  return {CallEnd::Open, text.size()};
+}
+
+// Whether a value left open ended at the `</function></tool_call>` that `rest` follows. It did when nothing but further
+// calls follows, up to the answer's own stop (`stopped`) or to one whose parameter closes: a `</parameter>` after
+// anything else closes this value, which quoted the tags. An answer cut before that leaves it open.
+OutputParser::CallEnd::Kind OutputParser::open_value_end(std::string_view rest, bool stopped) {
+  constexpr size_t npos = std::string_view::npos;
+  size_t at = 0;
+  // Reads `tag` after blanks: Closed when it is there, Open while it may still come.
+  auto take = [&](const std::string& tag) {
+    at = std::min(rest.find_first_not_of(" \t\r\n", at), rest.size());
+    const std::string_view left = rest.substr(at);
+    if (left.starts_with(tag)) {
+      at += tag.size();
+      return CallEnd::Closed;
+    }
+    return std::string_view(tag).starts_with(left) ? CallEnd::Open : CallEnd::Quoted;
+  };
   while (true) {
-    const size_t p = block.find(kParameterOpen, at);
-    if (p == npos) return {false, at};
-    const size_t tag = block.find('>', p);
-    if (tag == npos) return {true, 0};
-    const size_t close = block.find(kParameterClose, tag);
-    const size_t end = std::min(close, block.find(next_open, tag));
-    if (end == npos) return {true, 0};
-    at = end == close ? close + kParameterClose.size() : end;
+    CallEnd::Kind next = take(kCallOpen);
+    if (stopped && at == rest.size() && next == CallEnd::Open) return CallEnd::Closed;
+    if (next == CallEnd::Closed) next = take(kFunctionOpen);
+    if (next != CallEnd::Closed) return next;
+    at = rest.find_first_of("<>\n", at);
+    if (at == npos) return CallEnd::Open;
+    if (rest[at++] != '>') return CallEnd::Quoted;
+    next = take(kParameterOpen);
+    if (next == CallEnd::Closed) return rest.find(kParameterClose, at) == npos ? CallEnd::Open : CallEnd::Closed;
+    if (next == CallEnd::Quoted) next = take(kFunctionClose);
+    if (next == CallEnd::Closed) next = take(kCallClose);
+    if (next != CallEnd::Closed) return next;
   }
 }
 
@@ -843,7 +907,7 @@ void OutputParser::stream_call(Delta& d, std::string_view block, bool complete) 
     const size_t close = block.find(kParameterClose, call_.at);
     size_t end = std::min(close, block.find(next_open, call_.at));
     const size_t function_end = end == npos ? block.find(kFunctionClose, call_.at) : npos;
-    if (end == npos && complete) end = std::min(function_end, block.size());
+    if (end == npos && complete) end = open_value_close(block, call_.at);
     if (end == npos) {
       std::string_view ready = block.substr(call_.at, std::min(function_end, block.size()) - call_.at);
       if (function_end == npos)
@@ -915,12 +979,11 @@ std::optional<ToolCall> OutputParser::parse_call(const std::string& block) const
     // A value ends at its </parameter>. One the model left open ends where the next parameter starts on
     // a line of its own, as the template writes them (vllm#57699), so it cannot swallow its neighbour;
     // markup inside a value that is not at a line start stays part of the value. A last value left open
-    // ends at </function>.
+    // ends at the call's own </function>, the last one.
     const size_t close = block.find(pclose, pend);
     const size_t next = block.find("\n" + popen, pend);
     size_t vend = std::min(close, next);
-    if (vend == std::string::npos) vend = block.find("</function>", pend);
-    if (vend == std::string::npos) vend = block.size();
+    if (vend == std::string::npos) vend = open_value_close(block, pend);
     std::string value = block.substr(pend + 1, vend - pend - 1);
     if (!value.empty() && value.front() == '\n') value.erase(0, 1);
     if (!value.empty() && value.back() == '\n') value.pop_back();
