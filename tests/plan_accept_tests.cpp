@@ -245,12 +245,14 @@ bool ends_as_plain() {
       }
       for (const bool lookup : {false, true}) {
         if (lookup && !c.parent.empty()) continue;  // a looked-up text is a chain
-        Ended got = drafted(c, p, lookup);
-        // A bad value ends the session with the request, so what the step had kept is gone too.
-        if (want.error == "logits" && got.error == want.error) got.kept = want.kept;
-        std::printf("%s, %s%s: %s, plain %s: %s\n", c.name, greedy ? "greedy" : "sampled", lookup ? ", looked up" : "",
-                    show(got).c_str(), show(want).c_str(), got == want ? "ok" : "FAIL");
-        ok &= got == want;
+        const Ended got = drafted(c, p, lookup);
+        Ended expected = want;
+        // These nonfinite fixtures fail in the first speculative step, before any prefix can be emitted.
+        if (expected.error == "logits") expected.kept.clear();
+        std::printf("%s, %s%s: %s, expected %s, plain %s: %s\n", c.name, greedy ? "greedy" : "sampled",
+                    lookup ? ", looked up" : "", show(got).c_str(), show(expected).c_str(), show(want).c_str(),
+                    got == expected ? "ok" : "FAIL");
+        ok &= got == expected;
       }
     }
   return ok;
