@@ -42,6 +42,7 @@ host flash_next
 host flash_next_layers
 host floor
 host fork_bench
+host replay_ends
 gpu glm53_admission
 host glm53_audit_dsa
 host glm53_chat_template
@@ -182,6 +183,7 @@ host request_span
 host request_span_temp_dir
 host responses_completed_call
 host responses_length_cut
+host responses_unfinished_call
 host safetensors
 host tensor_hash_cli
 host sampling
