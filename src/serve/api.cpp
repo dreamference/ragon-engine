@@ -717,12 +717,12 @@ OutputParser::Delta OutputParser::drain(bool final) {
       };
       const bool call_follows = opens(kFunctionOpen) || opens(kParameterOpen);
       const bool may_follow = !call_follows && (may_open(kFunctionOpen) || may_open(kParameterOpen));
-      if (fence_.open() || (!call_follows && !(may_follow && !final))) {
+      if (fence_.open() || (!call_follows && !may_follow)) {
         emit_content(d, kCallOpen);
         buf_.erase(0, kCallOpen.size());
         continue;
       }
-      if (!call_follows) break;  // too little text yet to tell
+      if (!call_follows) break;  // too little text yet to tell; at the end, a call cut in its first tag
       size_t close = buf_.find(kCallClose);
       while (stream_calls_ && close != std::string::npos) {  // not one a value quotes
         const std::string_view block = std::string_view(buf_).substr(kCallOpen.size(), close - kCallOpen.size());
@@ -735,14 +735,15 @@ OutputParser::Delta OutputParser::drain(bool final) {
         if (final) {
           // The answer ended inside the call. One whose `</function>` came before the end is a call the model
           // stopped short of closing (SWE-bench, sympy-13757: `</function>` and then the end of the turn), as
-          // SGLang reads it; anything shorter is handed back as text. In pieces, a `</function>` a value quotes does
-          // not count: the rest of the command may be missing.
+          // SGLang reads it; a `</function>` a value quotes does not count, for the rest of the command may be
+          // missing. Anything shorter is dropped: half a call is neither run nor an answer. A name that is no call's
+          // (callable) stays text.
           const std::string block = buf_.substr(kCallOpen.size());
-          const BlockEnd end = stream_calls_ ? block_end(block) : BlockEnd{false, 0};
+          const BlockEnd end = block_end(block);
           const bool ended = !end.in_value && block.find(kFunctionClose, end.at) != std::string::npos;
-          auto call = ended ? parse_call(block) : std::nullopt;
-          if (call && callable(*call)) finish_call(d, block, *call);
-          else if (!call_.open) emit_content(d, buf_);
+          const auto call = parse_call(block);
+          if (call && !callable(*call)) emit_content(d, buf_);
+          else if (call && ended) finish_call(d, block, *call);
           buf_.clear();
         }
         break;
@@ -1320,6 +1321,14 @@ void ResponseItems::close_message() {
 void ResponseItems::close() {
   close_reasoning();
   close_message();
+}
+
+std::string end_response(json& response, const std::string& finish, bool repetition_completed) {
+  const bool repeated = finish == "repetition", cut = finish == "length" || (repeated && !repetition_completed);
+  response["status"] = cut ? "incomplete" : "completed";
+  if (cut) response["incomplete_details"] = {{"reason", repeated ? "repetition" : "max_output_tokens"}};
+  if (repeated) response["stop_reason"] = "repetition";
+  return cut ? "response.incomplete" : "response.completed";
 }
 
 void ResponseItems::deliver(const OutputParser::Delta& d) {

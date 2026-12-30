@@ -632,6 +632,20 @@ static void test_tool_stream() {
         if (!at.calls.empty()) EXPECT(json::accept(at.calls[0].arguments) == whole_call);
       }
   }
+  // Whole calls keep the same rule at every cut: a call only once it has ended, and nothing of an unfinished one is
+  // text. (`<tool_call>` is one token, so no answer ends inside it.)
+  const std::string marker = "<tool_call>";
+  for (const std::string& body : quoting) {
+    if (body.find("</tool_call>") != std::string::npos) continue;  // quoted whole in pieces only
+    const std::string text = call(body), before = "Prose first. ";
+    const size_t end = text.size() - std::string("\n</tool_call>").size();
+    for (size_t n = marker.size(); n <= text.size(); ++n) {
+      OutputParser cut_at(false, tools);
+      const auto d = feed(cut_at, before + text.substr(0, n));
+      EXPECT(d.tool_calls.size() == (n >= end ? 1u : 0u));
+      EXPECT(d.content == before);
+    }
+  }
   // A quoted tag stays part of the value; so does everything after one in a value without its end tag.
   const auto arguments = [&](const std::string& body) {
     const Joined all = run(call(body), [] { return 3u; });
@@ -1968,7 +1982,8 @@ EOF
       }
     }
     // What stays text: the template's placeholder (vllm#58147, above), a misnamed block whose `<parameter=` name is
-    // not offered, a name with spaces, and a call cut off before its `</function>`.
+    // not offered, and a name with spaces, also when the answer ends inside the block. A call cut off before its
+    // `</function>` is neither: half a call is no answer.
     {
       OutputParser p(false, offered);
       const std::string t = "<tool_call>\n<parameter=shell>\n<parameter=cmd>\nls\n</parameter>\n</function>\n</tool_call>";
@@ -1983,10 +1998,33 @@ EOF
     }
     {
       OutputParser p(false, offered);
-      const std::string t = "<tool_call>\n<function=exec>\n<parameter=input>\ntext(1);";
+      const std::string t = "Write <tool_call><function=function_name> first.";
       auto d = feed(p, t);
       EXPECT(d.tool_calls.empty() && d.content == t);
     }
+    {
+      OutputParser p(false, offered);
+      const std::string t = "<tool_call>\n<function=exec>\n<parameter=input>\ntext(1);";
+      auto d = feed(p, t);
+      EXPECT(d.tool_calls.empty() && d.content.empty());
+    }
+  }
+  // How a Responses object ends: the last event's name follows the status.
+  {
+    const auto ended = [](const std::string& finish, bool repetition_completed) {
+      json r = {{"status", "in_progress"}};
+      const std::string event = ragon::serve::end_response(r, finish, repetition_completed);
+      EXPECT(event == "response." + r["status"].get<std::string>());
+      return r;
+    };
+    for (const bool report : {false, true}) {
+      EXPECT(ended("stop", report) == json({{"status", "completed"}}));
+      EXPECT(ended("length", report) ==
+             json({{"status", "incomplete"}, {"incomplete_details", {{"reason", "max_output_tokens"}}}}));
+    }
+    EXPECT(ended("repetition", false) == json({{"status", "incomplete"}, {"incomplete_details", {{"reason", "repetition"}}},
+                                               {"stop_reason", "repetition"}}));
+    EXPECT(ended("repetition", true) == json({{"status", "completed"}, {"stop_reason", "repetition"}}));
   }
   // Admission control on host memory (serve/admission.hpp; BATCHING §5.6, phase 0).
   {

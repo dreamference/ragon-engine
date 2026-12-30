@@ -250,6 +250,27 @@ def test_a_cut_call_is_left_unfinished(caller, tokens, written):
         json.loads("".join(call["function"]["arguments"] for call in calls))
 
 
+@pytest.mark.parametrize("tokens", [1, 2, 3, 5])
+def test_an_answer_cut_inside_a_call_says_so_and_shows_nothing_of_it(caller, tokens):
+    body = {"model": caller.model, "input": "Reply.", "tools": [{"type": "function", **FUNCTION}],
+            "reasoning": {"effort": "none"}, "max_output_tokens": tokens, "temperature": 0}
+    status, events = caller.stream("/v1/responses", {**body, "stream": True})
+    names = [e["event"] for e in events]
+    assert status == 200 and names[-1] == "response.incomplete" and "response.completed" not in names, names
+    for cut in (events[-1]["data"]["response"], caller.post("/v1/responses", body)):
+        assert (cut["status"], cut["incomplete_details"]) == ("incomplete", {"reason": "max_output_tokens"})
+        assert cut["output"] == [] and cut["usage"]["output_tokens"] == tokens
+    assert not [name for name in names if name.endswith(".delta")]
+    choice, = caller.post(CHAT, ask(caller, tools=TOOLS, max_tokens=tokens, **NO_THINKING))["choices"]
+    assert choice["finish_reason"] == "length"
+    assert not choice["message"]["content"] and not choice["message"].get("tool_calls")
+
+    events = caller.stream("/v1/responses", {**body, "stream": True, "max_output_tokens": 32})[1]
+    assert events[-1]["event"] == "response.completed"
+    call, = events[-1]["data"]["response"]["output"]
+    assert call["type"] == "function_call" and json.loads(call["arguments"]) == {"key": 'first "second"\nthird'}
+
+
 @pytest.mark.parametrize("pieces, written", [
     (CALL[:2], "{"), ([*CALL[:3], "cat </function>", " and more"], '{"key":"cat </function> and more'),
     ([*CALL[:3], "echo '", "</tool_call>", "' > f"], '{"key":"echo \'</tool_call>\' > f'),
@@ -260,6 +281,10 @@ def test_only_a_finished_call_is_a_call(tmp_path, pieces, written):
     with running_server(tmp_path, *FLAGS, env={"RAGON_STRUCTURED": "0"}) as client:
         body = ask(client, tools=TOOLS, stream=True, tool_stream=True, **NO_THINKING)
         _, _, calls, finishes, _, _ = stream_chat_parts(client.stream(CHAT, body)[1])
+        whole, = client.post(CHAT, ask(client, tools=TOOLS, **NO_THINKING))["choices"]
+    if "</tool_call>" not in pieces:  # without `tool_stream` a quoted one ends the call
+        assert not whole["message"]["content"]
+        assert bool(whole["message"].get("tool_calls")) == (written == "{}")
     arguments = "".join(call["function"]["arguments"] for call in calls)
     assert calls[0]["function"]["name"] == "lookup"
     if written == "{}":

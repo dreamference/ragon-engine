@@ -103,7 +103,6 @@ function(add_request_span_test)
                    src/serve/api.cpp src/tokenizer/chat_template.cpp)
     target_include_directories(ragon-request-span-tests PRIVATE ${route})
     add_test(NAME responses_length_cut COMMAND ragon-request-span-tests length)
-    set_tests_properties(responses_length_cut PROPERTIES WILL_FAIL TRUE) # bug #6378
     add_test(NAME responses_completed_call COMMAND ragon-request-span-tests stop)
     # The test holds the sender's lock.
     target_link_options(ragon-request-span-tests PRIVATE -Wl,--wrap=pthread_mutex_trylock,--wrap=pthread_mutex_lock,--wrap=pthread_mutex_unlock)

@@ -1315,17 +1315,14 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
         if (box->span) box->span->output_tokens(completion_tokens);
         st->items->deliver(st->parser->finish());
         st->items->close();
-        const bool repeated = finish == "repetition", rep_incomplete = repeated && !repetition_completed;
-        json resp = response_obj(finish == "length" || rep_incomplete ? "incomplete" : "completed");
-        if (finish == "length") resp["incomplete_details"] = {{"reason", "max_output_tokens"}};
-        if (rep_incomplete) resp["incomplete_details"] = {{"reason", "repetition"}};
-        if (repeated) resp["stop_reason"] = "repetition";
+        json resp = response_obj("in_progress");
+        const std::string last_event = end_response(resp, finish, repetition_completed);
         resp["usage"] = {{"input_tokens", prompt_tokens},
                          {"input_tokens_details", {{"cached_tokens", cached}}},
                          {"output_tokens", completion_tokens},
                          {"output_tokens_details", {{"reasoning_tokens", reasoning_tokens}}},
                          {"total_tokens", prompt_tokens + completion_tokens}};
-        if (req.stream) st->emit(rep_incomplete ? "response.incomplete" : "response.completed", {{"response", resp}});
+        if (req.stream) st->emit(last_event, {{"response", resp}});
         else box->put(json_response(200, resp));
         box->close();
       };

@@ -132,7 +132,7 @@ def send(url, body):
                         t_first = time.perf_counter()
                 elif t == "response.created":
                     rid = (j.get("response") or {}).get("id")
-                elif t == "response.completed":
+                elif t in ("response.completed", "response.incomplete"):  # the output is capped at the recorded one
                     usage = (j.get("response") or {}).get("usage")
     t1 = time.perf_counter()
     return {"t_total": t1 - t0, "ttft": (t_first - t0) if t_first else None, "deltas": n_deltas,

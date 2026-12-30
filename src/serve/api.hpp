@@ -228,7 +228,8 @@ struct ToolCall {
 // The first piece opens the JSON object and only the last one closes it, so a call the output leaves unfinished never
 // reads as JSON: closing it would let the client run half a command. Unfinished is a call that ends inside a parameter's
 // value, whatever tags the value quotes: with `stream_calls`, `</tool_call>` ends a call there only right after a
-// `</function>` (a value the model left open), and the output's end never does.
+// `</function>` (a value the model left open), and the output's end never does, with or without `stream_calls`. An
+// unfinished call is dropped: it is neither run nor text of the answer.
 class OutputParser {
  public:
   OutputParser(bool reasoning, const json& tools, bool stream_calls = false)
@@ -351,6 +352,12 @@ class StrayThinkEnd {
 };
 
 std::string new_id(const std::string& prefix);
+
+// Ends a Responses object: its status, its reason when it was cut, and the name of the stream's last event, which
+// follows the status, so a cut answer never reads as a finished one. A length cut (`finish` "length") is incomplete; a
+// repetition stop (API §9) too, unless `repetition_completed` (--repetition-report completed), and says stop_reason
+// "repetition" either way. Both servers end a response here.
+std::string end_response(json& response, const std::string& finish, bool repetition_completed);
 
 // The Responses API's output items, built from the parser's deltas as they stream (generate_responses), and the
 // events that announce them: per item output_item.added, its deltas, output_item.done. A reasoning or message

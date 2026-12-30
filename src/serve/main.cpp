@@ -2735,23 +2735,15 @@ class Handler : public proxygen::RequestHandler {
       if (RequestSpan* span = span_of(*ex)) span->output_tokens(completion_tokens);
       deliver(st->parser.finish());
       st->items.close();
-      // A repetition stop (API §9) is response.incomplete with reason "repetition" (the ragon launcher's loop guard
-      // reads it; Codex alone retries it), or with --repetition-report completed a completed response; either way
-      // the response says stop_reason "repetition", and every delta up to the loop's last token went out first.
-      const bool repeated = finish == "repetition", rep_incomplete = repeated && !repetition_completed;
-      json resp = response_obj(finish == "length" || rep_incomplete ? "incomplete" : "completed");
-      if (finish == "length") resp["incomplete_details"] = {{"reason", "max_output_tokens"}};
-      if (rep_incomplete) resp["incomplete_details"] = {{"reason", "repetition"}};
-      if (repeated) resp["stop_reason"] = "repetition";
+      json resp = response_obj("in_progress");
+      const std::string last_event = end_response(resp, finish, repetition_completed);
       resp["usage"] = {{"input_tokens", prompt_tokens},
                        {"input_tokens_details", {{"cached_tokens", cached}}},
                        {"output_tokens", completion_tokens},
                        {"output_tokens_details", {{"reasoning_tokens", reasoning_tokens}}},
                        {"total_tokens", prompt_tokens + completion_tokens}};
       if (req.stream) {
-        // A response cut at max_output_tokens still ends with response.completed: the agent treats
-        // response.incomplete as a failed turn and discards what was written.
-        event(rep_incomplete ? "response.incomplete" : "response.completed", {{"response", resp}});
+        event(last_event, {{"response", resp}});
         end_stream(ex);
       } else {
         post(ex, [resp, drafter = req.drafter_id](proxygen::ResponseHandler* d) { send_json(d, 200, resp, drafter); });

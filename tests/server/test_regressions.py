@@ -743,7 +743,8 @@ def test_keepalive_before_first_token(server):
     the first token, so a long prefill or a queue of requests ahead risked the timeout. Check: on a
     45K-token prompt at least one response.in_progress event arrives between response.created and the
     first response.output_item.added and none after it, each carrying the created response's id with
-    an empty output; the sequence numbers stay consecutive and response.completed is last.
+    an empty output; the sequence numbers stay consecutive and response.incomplete is last (the answer is
+    cut at its fourth token).
 
     Needs a prefill longer than the keep-alive interval: 45K tokens at about 2,100 tokens/s is about
     21 s against the default 15 s, so the test fails by design when the server runs with
@@ -754,7 +755,7 @@ def test_keepalive_before_first_token(server):
     evs = responses_events(server, {"input": long_distinct_prompt(KEEPALIVE_PROMPT_TOKENS),
                                     "reasoning": {"effort": "none"}, "temperature": 0, "max_output_tokens": 4})
     names = [e["event"] for e in evs]
-    assert names[0] == "response.created" and names[-1] == "response.completed", names
+    assert names[0] == "response.created" and names[-1] == "response.incomplete", names
     seqs = [e["data"]["sequence_number"] for e in evs]
     assert seqs == list(range(seqs[0], seqs[0] + len(seqs))), seqs
     first_item = names.index("response.output_item.added")
