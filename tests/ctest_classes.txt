@@ -180,6 +180,8 @@ host ragon-packed-half-tests
 host ragon-packed-half-tests-long
 host request_span
 host request_span_temp_dir
+host responses_completed_call
+host responses_length_cut
 host safetensors
 host tensor_hash_cli
 host sampling

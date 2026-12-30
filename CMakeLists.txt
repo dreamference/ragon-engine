@@ -83,13 +83,14 @@ include(cmake/advisor.cmake)
 # The request span (--telemetry) with a fake model over the built-in HTTP front, and ragon-serve's Responses route on it:
 # the route's text is copied out of src/serve/main.cpp, which compiles only with the engine (tests/route_text.py).
 function(add_request_span_test)
-  add_executable(ragon-request-span-tests tests/request_span_tests.cpp src/serve/request_span.cpp src/serve/mini_http.cpp
+  add_executable(ragon-request-span-tests tests/request_span_tests.cpp src/serve/request_span.cpp
                  src/link/port.cpp)
   target_include_directories(ragon-request-span-tests PRIVATE src)
   target_compile_definitions(ragon-request-span-tests PRIVATE RAGON_MINI_HTTP=1 RAGON_API_HOST_ONLY)
   target_link_libraries(ragon-request-span-tests PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
   if(WIN32)  # its endpoint is no Unix socket: the parts without a server only
     target_link_libraries(ragon-request-span-tests PRIVATE ws2_32)
+    target_sources(ragon-request-span-tests PRIVATE src/serve/mini_http.cpp)
   else()
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     set(src ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -101,6 +102,9 @@ function(add_request_span_test)
     target_sources(ragon-request-span-tests PRIVATE ${route}/route_parts.hpp ${route}/generate_responses.hpp
                    src/serve/api.cpp src/tokenizer/chat_template.cpp)
     target_include_directories(ragon-request-span-tests PRIVATE ${route})
+    add_test(NAME responses_length_cut COMMAND ragon-request-span-tests length)
+    set_tests_properties(responses_length_cut PROPERTIES WILL_FAIL TRUE) # bug #6378
+    add_test(NAME responses_completed_call COMMAND ragon-request-span-tests stop)
     # The test holds the sender's lock.
     target_link_options(ragon-request-span-tests PRIVATE -Wl,--wrap=pthread_mutex_trylock,--wrap=pthread_mutex_lock,--wrap=pthread_mutex_unlock)
     # Its folder cannot be written: one line with the path and the reason.

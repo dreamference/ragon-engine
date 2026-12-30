@@ -41,6 +41,9 @@
 #include <unistd.h>
 
 #include "temp_dir.hpp"
+
+// The finish-reason cases use the real HTTP writer on a local socket pair. Connection is private to this file.
+#include "../src/serve/mini_http.cpp"
 #endif
 
 using nlohmann::json;
@@ -416,7 +419,8 @@ using proxygen::ResponseBuilder;
 // its page pool full for every job it is given, and says so from another thread as the engine's does.
 class ResponsesRoute {
  public:
-  ResponsesRoute(std::shared_ptr<Exchange> ex, const std::string& body) : ex_(std::move(ex)), downstream_(ex_->downstream) {
+  ResponsesRoute(std::shared_ptr<Exchange> ex, const std::string& body, std::string finish = "")
+      : scheduler_{std::move(finish)}, ex_(std::move(ex)), downstream_(ex_->downstream) {
     body_.append(folly::IOBuf::copyBuffer(body));
   }
 #include "generate_responses.hpp"
@@ -434,7 +438,15 @@ class ResponsesRoute {
     std::vector<int> encode(const std::string&) const { return {1, 2}; }
   };
   struct Scheduler {
+    std::string finish;
     void submit(Job job) {
+      if (!finish.empty()) {
+        job.sink.text("Before the call. ");
+        job.sink.text("<tool_call><function=write><parameter=text>partial");
+        if (finish == "stop") job.sink.text("</parameter></function></tool_call>");
+        job.sink.done(finish, 2, 8, 0, 0, "");
+        return;
+      }
       std::thread([sink = std::move(job.sink)] { sink.error("the pool is full", "kv_pool_exhausted"); }).detach();
     }
   };
@@ -462,6 +474,73 @@ class ResponsesRoute {
 }  // namespace ragon::serve
 
 namespace {
+
+int test_responses_finish(const std::string& finish) {
+  int sockets[2];
+  if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0)
+    throw std::system_error(errno, std::generic_category(), "socketpair");
+  std::string wire;
+  {
+    folly::EventBase event_base;
+    proxygen::Connection connection(sockets[0]);
+    proxygen::ResponseHandler downstream(&connection, true);
+    auto ex = std::make_shared<Exchange>();
+    ex->downstream = &downstream;
+    ex->evb = &event_base;
+    const std::string body = R"({"model":"fixture","input":"test","stream":true,"max_output_tokens":8,
+      "reasoning":{"effort":"none"},"tools":[{"type":"function","name":"write","parameters":{"type":"object",
+      "properties":{"text":{"type":"string"}}}}]})";
+    ragon::serve::ResponsesRoute(ex, body, finish).generate_responses();
+    while (event_base.run_one(std::chrono::milliseconds(0))) {}
+    if (!downstream.eom_sent() || downstream.failed()) std::abort();
+    event_base.clear();
+  }
+  char chunk[4096];
+  ssize_t n;
+  while ((n = ::read(sockets[1], chunk, sizeof chunk)) > 0) wire.append(chunk, size_t(n));
+  ::close(sockets[1]);
+  if (n < 0 || !wire.starts_with("HTTP/1.0 200 ")) std::abort();
+
+  std::string terminal_event, text;
+  json terminal;
+  int completed_calls = 0, terminal_events = 0;
+  for (size_t pos = 0; (pos = wire.find("\nevent: ", pos)) != std::string::npos;) {
+    const size_t kind_start = pos + 8;
+    const size_t kind_end = wire.find('\n', kind_start);
+    const std::string kind = wire.substr(kind_start, kind_end - kind_start);
+    const size_t data_start = kind_end + 7;
+    const size_t data_end = wire.find('\n', data_start);
+    const json data = json::parse(wire.substr(data_start, data_end - data_start));
+    pos = data_end;
+    if (kind == "response.output_text.delta") text += data.at("delta").get<std::string>();
+    if (kind == "response.output_item.done" && data.at("item").at("type") == "function_call") {
+      const auto& item = data.at("item");
+      if (item.at("status") == "completed") ++completed_calls;
+    }
+    if (kind == "response.completed" || kind == "response.incomplete") {
+      ++terminal_events;
+      terminal_event = kind;
+      terminal = data.at("response");
+    }
+  }
+  if (terminal_events != 1 || !text.starts_with("Before the call. ")) std::abort();
+
+  if (finish == "length") {
+    check(terminal_event == "response.incomplete", "expected response.incomplete, got " + terminal_event);
+    check(terminal.at("status") == "incomplete" &&
+              terminal.at("incomplete_details").at("reason") == "max_output_tokens" &&
+              terminal.at("usage").at("output_tokens") == 8,
+          "last token carries the length limit and usage");
+    check(completed_calls == 0, "cut tool call is never completed");
+    check(text == "Before the call. ", "only prose survives the cut, got: " + text);
+  } else {
+    check(terminal_event == "response.completed" && terminal.at("status") == "completed" &&
+              !terminal.contains("incomplete_details"),
+          "ordinary stop emits response.completed");
+    check(completed_calls == 1 && text == "Before the call. ", "ordinary stop delivers the complete tool call");
+  }
+  return failures ? 1 : 0;
+}
 
 // What the handlers of one server are given.
 struct Setup {
@@ -999,6 +1078,10 @@ void test_sender(const std::string& path) {
 
 int main(int argc, char** argv) {
   if (argc != 2) return 2;
+#ifndef _WIN32
+  if (std::string_view(argv[1]) == "length" || std::string_view(argv[1]) == "stop")
+    return test_responses_finish(argv[1]);
+#endif
   std::ifstream in(argv[1]);
   const json vectors = json::parse(in);
   test_traceparent(vectors);
