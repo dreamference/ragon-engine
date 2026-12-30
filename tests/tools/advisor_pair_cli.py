@@ -101,31 +101,48 @@ class Door:
 
 
 class PairNumericOptions(unittest.TestCase):
-    def run_timeout_option(self, value):
+    """A number is read in full before the checkpoint: the empty one here is what a good value gets to."""
+
+    def run_option(self, option, value):
         with tempfile.TemporaryDirectory() as checkpoint:
+            options = {"--stage": "0", "--layers": "0-1", "--ckpt": checkpoint, option: value}
             return subprocess.run(
-                [BINARY, "--stage", "0", "--layers", "0-1", "--ckpt", checkpoint,
-                 "--max-seconds", value],
+                [BINARY, *(word for pair in options.items() for word in pair)],
                 capture_output=True,
                 text=True,
                 timeout=5,
+                env={**os.environ, **PAIR_ON},
             )
 
-    @unittest.expectedFailure  # bug #5559: --max-seconds goes unchecked before checkpoint setup
     def test_pair_rejects_malformed_max_seconds(self):
-        failures = []
-        for value in ("0.25suffix", "nan", "inf", "-0.25"):
-            result = self.run_timeout_option(value)
-            output = result.stdout + result.stderr
-            if result.returncode <= 0 or "--max-seconds" not in output or "safetensors" in output:
-                failures.append(f"{value!r} (exit {result.returncode}): {output.strip()}")
-        self.assertFalse(failures, "expected --max-seconds error before checkpoint lookup:\n" + "\n".join(failures))
+        for value in ("0.25suffix", "1 ", "x", "", "nan", "inf", "-0.25", "1e999", "1e-999"):
+            with self.subTest(value=value):
+                result = self.run_option("--max-seconds", value)
+                self.assertEqual(
+                    (result.returncode, result.stdout, result.stderr),
+                    (64, "", f"ragon-glm53-pair: --max-seconds takes a finite number of seconds from 0, not {value}\n"),
+                )
 
     def test_pair_accepts_fractional_max_seconds(self):
-        result = self.run_timeout_option("0.25")
-        output = result.stdout + result.stderr
-        self.assertIn("no *.safetensors", output)
-        self.assertNotIn("--max-seconds", output)
+        for value in ("0.25", ".5", "0", "1e3", "1e300"):
+            with self.subTest(value=value):
+                result = self.run_option("--max-seconds", value)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("no *.safetensors", result.stderr)
+
+    def test_pair_rejects_malformed_whole_numbers(self):
+        for option, value, code, says in (
+            *(("--stage", v, 64, "--stage takes a whole number") for v in ("0x", "", "-1", "4294967296")),
+            *(("--layers", v, 64, "--layers takes ") for v in ("0-1x", "0x-1", "0-", "0", "0-4294967297")),
+            *(("--max-chunk", v, 64, "--max-chunk takes a whole number") for v in ("512x", "", "0", "-1", "4294967808")),
+            *(("--max-context", v, 64, "--max-context takes a whole number") for v in ("2048x", "", "0", "4294969344")),
+            *(("--up-wait", v, 64, "--up-wait takes a whole number") for v in ("8x", "0.5", "", "-1", "4294967304")),
+            *(("--stage-cuts", v, 2, "invalid stage cuts") for v in ("2x", "", "1,", "4294967298")),
+        ):
+            with self.subTest(option=option, value=value):
+                result = self.run_option(option, value)
+                self.assertEqual((result.returncode, result.stdout), (code, ""), result.stderr)
+                self.assertIn(says, result.stderr)
 
 
 class StageCli(unittest.TestCase):
@@ -418,6 +435,16 @@ class StageCli(unittest.TestCase):
         proc = launch(0, "--max-new", "4294967295", "--draft", "0", "--preflight-only")
         out, stderr = proc.communicate(timeout=10)
         self.assertEqual((proc.returncode, out), (0, ""), stderr)
+
+    def test_time_limit(self):
+        """0 and a very large --max-seconds stop nothing; past the limit no answer starts, and the exit code is 4."""
+        dirs = self.stores(2, "index")
+        for value in ("0", "1e300"):
+            with self.subTest(value=value):
+                self.check_answers(self.start_chain(dirs, [2], extra={0: ["--max-seconds", value]}))
+        rc, stdout, stderr = self.start_chain(dirs, [2], extra={0: ["--max-seconds", "1e-9"]})
+        self.assertEqual((rc, stdout), (4, ""), stderr)
+        self.assertIn("--max-seconds reached: 3 answers left", stderr)
 
     def test_answer_file_is_read_before_the_load(self):
         """An --out this run cannot read may hold another run's answers: refused, as those answers are."""

@@ -56,6 +56,7 @@
 #include <chrono>
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <climits>
 #include <cstdarg>
 #include <cstdlib>
@@ -303,6 +304,19 @@ std::chrono::seconds startup_wait(const std::map<std::string, std::string>& a) {
   return std::chrono::seconds(a.count("--up-wait") ? ragon::advisor::whole_number("--up-wait", a.at("--up-wait"), INT_MAX) : 900);
 }
 
+// --max-seconds, 0 (no limit) without it. A plain conversion takes 5x as 5, and nan as no limit.
+double time_limit(const std::map<std::string, std::string>& a) {
+  if (!a.count("--max-seconds")) return 0;
+  const std::string& value = a.at("--max-seconds");
+  try {
+    size_t end = 0;
+    const double seconds = std::stod(value, &end);
+    if (end == value.size() && std::isfinite(seconds) && seconds >= 0) return seconds;
+  } catch (const std::logic_error&) {  // no number, or one a double does not hold
+  }
+  throw ragon::advisor::Usage("--max-seconds takes a finite number of seconds from 0, not " + value);
+}
+
 // Where a stage listens (all but stage 0) and where the next one does. Read before the load: a wrong port costs none.
 struct Address {
   std::string host;
@@ -348,7 +362,8 @@ int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
 }
 
 int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, const Plan& plan,
-          const PairSettings& settings, const Addresses& at, std::chrono::seconds up_wait, StageOutput& output) {
+          const PairSettings& settings, const Addresses& at, std::chrono::seconds up_wait, double max_seconds,
+          StageOutput& output) {
   const int conversations = settings.conversations;
   std::unique_ptr<link::Link> l;
   if (!st.has_head()) {
@@ -358,7 +373,6 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, cons
     l = std::make_unique<link::Link>(c);
   }
   const auto start = std::chrono::steady_clock::now();
-  const double max_seconds = a.count("--max-seconds") ? std::stod(a.at("--max-seconds")) : 0;
   const auto reuse = reuse_for(a, st, output);
   Driver d(st, l.get(), reuse.get(), say_to(output), uint32_t(conversations));
   GenerateConfig g;
@@ -505,6 +519,7 @@ int run(int argc, char** argv, StageOutput& output) {
       throw std::invalid_argument("the Spark pair has stages zero and one");
     }
     const auto up_wait = startup_wait(a);
+    const double max_seconds = time_limit(a);
     const int max_context = a.count("--max-context")
         ? int(ragon::advisor::whole_number("--max-context", a.at("--max-context"), INT_MAX, 1)) : 0;
     Addresses at = addresses(a, stage != 0, dials);
@@ -566,7 +581,7 @@ int run(int argc, char** argv, StageOutput& output) {
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
                  st.session_bytes() / 1e9));
     settings.chunk = st.max_rows();
-    return stage == 0 ? drive(a, st, plan, settings, at, up_wait, output)
+    return stage == 0 ? drive(a, st, plan, settings, at, up_wait, max_seconds, output)
                       : serve(a, st, stage, sessions, settings, at, up_wait, output);
   } catch (const BadArguments&) {
     output.note(usage_text());
