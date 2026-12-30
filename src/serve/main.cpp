@@ -869,9 +869,8 @@ class Scheduler {
     if (eng.kv_paged()) {
       Engine::KvSource src;
       src.donor = from;
-      const int reserve = run_reserve();
-      const KvNeed need = [&](const Engine::KvGone* gone, bool) { return eng.kv_fork_need(from, s, gone) + reserve; };
-      if (!kv_make_room(need, s, src)) return false;
+      if (!kv_admission_room([&](const Engine::KvGone* gone, bool) { return eng.kv_fork_need(from, s, gone); }, s, src))
+        return false;
     }
     int lslot = -1;
     bool upload = false;
@@ -1210,15 +1209,19 @@ class Scheduler {
   }
   // Whether r's next step speculates.
   bool spec_turn(const Running& r) const { return r.spec && !fanout_plain(); }
-  // Whether r's next step drafts: a speculative turn whose drafter guard is off takes a plain step, and such requests
-  // step together in one plain pass (step_batch) instead of one unit each. RAGON_DRAFTER_OFF_ALONE=1 keeps one unit each,
-  // for a comparison.
+  // Whether r's next step drafts, as Engine::speculate decides it: a speculative turn whose drafter guard is off takes a
+  // plain step.
+  bool step_drafts(const Running& r) const {
+    return kv_step_drafts(spec_turn(r), ctx_.engine->drafter_off(r.job.session, r.job.req.sampling));
+  }
+  // Whether r steps as a drafting request: the ones whose guard is off step together in one plain pass (step_batch)
+  // instead of one unit each. RAGON_DRAFTER_OFF_ALONE=1 keeps one unit each, for a comparison.
   bool spec_step(const Running& r) const {
     static const bool alone = [] {
       const char* e = std::getenv("RAGON_DRAFTER_OFF_ALONE");
       return e && std::atoi(e) != 0;
     }();
-    return spec_turn(r) && (alone || !ctx_.engine->drafter_off(r.job.session, r.job.req.sampling));
+    return alone ? spec_turn(r) : step_drafts(r);
   }
   // BATCHING §5.8 stage 10: a speculative turn whose drafter guard is off (a rider) joins a batch of drafting requests
   // as one row of its verify (Engine::speculate_batch) instead of a plain pass of its own. RAGON_RIDE_ALONG=0 keeps the
@@ -1255,13 +1258,13 @@ class Scheduler {
     // A batch is all speculative or all plain; a plain one takes one row per request.
     const bool spec = spec_step(r);
     const int fit = spec ? kernels::kMaxStreamRows / eng.draft_block() : std::min(kernels::kMaxStreamRows, kernels::kMaxSeqs);
-    int kv_need = eng.kv_paged() ? eng.kv_step_need(r.job.session, spec) : 0;
+    int kv_need = eng.kv_paged() ? kv_step_pages(r) : 0;
     const int kv_free = eng.kv_paged() ? eng.kv_pages_free() : 0;
     for (size_t i : partner_order()) {
       const auto& o = running_[i];
       if (o.get() != &r && static_cast<int>(b.size()) < fit && spec_step(*o) == spec && batchable_now(*o)) {
         if (eng.kv_paged()) {
-          const int n = eng.kv_step_need(o->job.session, spec);
+          const int n = kv_step_pages(*o);
           if (kv_need + n > kv_free) {
             if (trace_.on()) cand_[i].state = 2;
             continue;
@@ -1281,7 +1284,7 @@ class Scheduler {
     Running& r = *b[0];
     const auto rows_of = [&](const Running& o) { return spec_step(o) ? eng.draft_block() : 1; };
     int rows = rows_of(r);
-    int kv_need = eng.kv_paged() ? eng.kv_step_need(r.job.session, spec_step(r)) : 0;
+    int kv_need = eng.kv_paged() ? kv_step_pages(r) : 0;
     const int kv_free = eng.kv_paged() ? eng.kv_pages_free() : 0;
     const std::vector<size_t> order = partner_order();
     for (const bool drafting : {true, false})
@@ -1291,7 +1294,7 @@ class Scheduler {
             spec_step(*o) != drafting || !batchable_now(*o) || rows + rows_of(*o) > kernels::kMaxStreamRows)
           continue;
         if (eng.kv_paged()) {
-          const int n = eng.kv_step_need(o->job.session, drafting);
+          const int n = kv_step_pages(*o);
           if (kv_need + n > kv_free) {
             if (trace_.on()) cand_[i].state = 2;
             continue;
@@ -1441,16 +1444,24 @@ class Scheduler {
     }
     return pages;
   }
-  // Room for job j's admission in session s (kv_make_room, its need planned by Engine::kv_admit_need each time, plus
-  // the running requests' reserve).
+  // Room for an admission in session s (kv_make_room): own_need() its own pages, planned again each time, priced with the
+  // running requests' reserve (kv_admission_pages).
+  bool kv_admission_room(const KvNeed& own_need, int s, const Engine::KvSource& src, bool* evicted = nullptr) {
+    const int reserve = run_reserve();
+    return kv_make_room(
+        [&](const Engine::KvGone* gone, bool from_scratch) {
+          return kv_admission_pages(own_need(gone, from_scratch), reserve);
+        },
+        s, src, evicted);
+  }
+  // Room for job j's admission in session s, its own pages planned by Engine::kv_admit_need.
   bool kv_admit_room(int s, const Job& j, bool* evicted = nullptr) {
     Engine& eng = *ctx_.engine;
     Engine::KvSource src;
     eng.kv_admit_need(s, j.prompt, j.req.share_scope, &src, nullptr, false, j.req.drafter);
-    const int reserve = run_reserve();
-    return kv_make_room(
+    return kv_admission_room(
         [&](const Engine::KvGone* gone, bool from_scratch) {
-          return eng.kv_admit_need(s, j.prompt, j.req.share_scope, nullptr, gone, from_scratch, j.req.drafter) + reserve;
+          return eng.kv_admit_need(s, j.prompt, j.req.share_scope, nullptr, gone, from_scratch, j.req.drafter);
         },
         s, src, evicted);
   }
@@ -1460,14 +1471,18 @@ class Scheduler {
     Engine& eng = *ctx_.engine;
     Engine::KvSource src;
     src.donor = from;
-    return kv_make_room(
+    return kv_admission_room(
         [&](const Engine::KvGone* gone, bool) { return eng.kv_fork_admit_need(from, s, j.prompt, j.req.share_scope, gone); },
         s, src, evicted);
   }
-  // Whether r's next decode step has its KV pages (Engine::kv_step_need), making room as kv_make_room does.
+  // The pages r's next decode step maps (Engine::kv_step_need), priced as the step it takes; with `gone`, as if those
+  // holders had let go.
+  int kv_step_pages(const Running& r, const Engine::KvGone* gone = nullptr) const {
+    return ctx_.engine->kv_step_need(r.job.session, step_drafts(r), gone);
+  }
+  // Whether r's next decode step has its KV pages, making room as kv_make_room does.
   bool kv_room(Running& r) {
-    Engine& eng = *ctx_.engine;
-    return kv_make_room([&](const Engine::KvGone* gone, bool) { return eng.kv_step_need(r.job.session, spec_turn(r), gone); },
+    return kv_make_room([&](const Engine::KvGone* gone, bool) { return kv_step_pages(r, gone); },
                         r.job.session, Engine::KvSource{});
   }
   // A decode turn waited for pages. When every running request waits: pages being freed are waited for, else the
@@ -1478,7 +1493,7 @@ class Scheduler {
     std::vector<KvRunner> rs;
     for (const auto& o : running_) {
       if (o->prefilling || !o->kv_wait) return;  // someone still makes progress
-      rs.push_back({o->admitted, true, eng.kv_step_need(o->job.session, spec_turn(*o))});
+      rs.push_back({o->admitted, true, kv_step_pages(*o)});
     }
     const KvPoolView v = kv_view(-1);
     if (v.pending > 0) {  // nothing else can run: wait for the released pages' readers
@@ -1736,7 +1751,7 @@ class Scheduler {
     unit_kind_ = "decode";
     {
       std::lock_guard<std::mutex> m(ctx_.metrics.mu);
-      ctx_.metrics.batch_rows = spec_turn(r) && !eng.drafter_off(r.job.session, r.job.req.sampling)
+      ctx_.metrics.batch_rows = step_drafts(r)
                                     ? std::min(eng.draft_block(), eng.max_context() - static_cast<int>(eng.history().size()))
                                     : 1;
     }

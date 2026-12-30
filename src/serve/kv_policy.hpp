@@ -66,6 +66,14 @@ inline int kv_reserve_tokens(int limit, int produced, int block) {
   return std::min(std::max(0, limit - produced), kRunReserveTokens) + block;
 }
 
+// Whether a request's next step drafts, which decides its price: every row the verify may write (16 at --draft-block
+// 12), else one. A speculative turn whose drafter guard is off (Engine::drafter_off) takes a plain step, and priced as a
+// verify it would wait, evict an idle session or be stopped for a page it never writes at 15 of a page's 64 positions.
+inline bool kv_step_drafts(bool spec_turn, bool drafter_off) { return spec_turn && !drafter_off; }
+// The price of an admission, a fork's included (rule 1): the pages it maps itself, planned again after each eviction,
+// and the running requests' reserve, which it leaves free.
+inline int kv_admission_pages(int own_need, int running_reserve) { return own_need + running_reserve; }
+
 // One kind of holder to evict, least recently used first (prefix KV store leaves, idle sessions): evicts the next one
 // and returns true, or false when none is left.
 using KvEvictNext = std::function<bool()>;
