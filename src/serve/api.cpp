@@ -44,6 +44,11 @@ size_t partial_tag(std::string_view s, std::string_view tag) {
   return 0;
 }
 
+// Whether `text` ends with `tag`, blanks aside.
+bool ends_with_tag(std::string_view text, std::string_view tag) {
+  return text.substr(0, text.find_last_not_of(" \t\r\n") + 1).ends_with(tag);
+}
+
 // Where the last value of a call's block ends when the model left it open: at the last `</function>`, for an earlier one
 // is quoted.
 size_t open_value_close(std::string_view block, size_t from) {
@@ -825,8 +830,7 @@ OutputParser::CallEnd OutputParser::call_end(std::string_view text, bool stopped
   Values values(text);
   for (size_t close = text.find(kCallClose); close != npos; close = text.find(kCallClose, close + 1)) {
     if (!values.hold(close)) return {CallEnd::Closed, close};
-    const std::string_view before = text.substr(0, close);
-    if (!before.substr(0, before.find_last_not_of(" \t\r\n") + 1).ends_with(kFunctionClose)) continue;
+    if (!ends_with_tag(text.substr(0, close), kFunctionClose)) continue;
     const CallEnd::Kind kind = open_value_end(text.substr(close + kCallClose.size()), stopped);
     if (kind != CallEnd::Quoted) return {kind, close};
   }
@@ -835,7 +839,7 @@ OutputParser::CallEnd OutputParser::call_end(std::string_view text, bool stopped
 }
 
 // Whether a value left open ended at the `</function></tool_call>` that `rest` follows. It did when nothing but further
-// calls follows, up to the answer's own stop (`stopped`) or to one whose parameter closes: a `</parameter>` after
+// calls follows, up to the answer's own stop (`stopped`) right after one or to one whose parameter closes: a `</parameter>` after
 // anything else closes this value, which quoted the tags. An answer cut before that leaves it open.
 OutputParser::CallEnd::Kind OutputParser::open_value_end(std::string_view rest, bool stopped) {
   constexpr size_t npos = std::string_view::npos;
@@ -859,7 +863,12 @@ OutputParser::CallEnd::Kind OutputParser::open_value_end(std::string_view rest, 
     if (at == npos) return CallEnd::Open;
     if (rest[at++] != '>') return CallEnd::Quoted;
     next = take(kParameterOpen);
-    if (next == CallEnd::Closed) return rest.find(kParameterClose, at) == npos ? CallEnd::Open : CallEnd::Closed;
+    if (next == CallEnd::Closed) {
+      if (rest.find(kParameterClose, at) != npos) return CallEnd::Closed;
+      // No value closes any more: the calls were all left open, if the answer stopped right after the end of one.
+      const bool at_end = stopped && ends_with_tag(rest, kCallClose) && ends_with_tag(rest.substr(0, rest.rfind(kCallClose)), kFunctionClose);
+      return at_end ? CallEnd::Closed : CallEnd::Open;
+    }
     if (next == CallEnd::Quoted) next = take(kFunctionClose);
     if (next == CallEnd::Closed) next = take(kCallClose);
     if (next != CallEnd::Closed) return next;

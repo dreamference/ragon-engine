@@ -672,6 +672,9 @@ static void test_tool_stream() {
                            Read{open_value + next, "stop", {says, b}}, Read{open_value + next, "length", {says, b}},
                            Read{open_value + bare, "stop", {says, "{}"}}, Read{open_value + bare, "length", {}},
                            Read{open_value + bare + next, "length", {says, "{}", b}},
+                           Read{open_value + "\n" + open_value, "stop", {says, says}},
+                           Read{open_value + "\n" + open_value, "length", {}},
+                           Read{open_value + "\n" + open_value + " and more", "stop", {}},
                            Read{open_value + " and more", "stop", {}},
                            Read{open_value + next.substr(0, next.find("</parameter>")), "length", {}}}) {
     OutputParser p(false, tools);
