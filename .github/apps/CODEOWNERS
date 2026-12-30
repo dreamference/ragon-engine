@@ -330,3 +330,5 @@
 /runs/4698.sh @dreamference/engine
 /src/core/penalty_rows.hpp @dreamference/engine
 /cmake/spec_text.cmake @dreamference/engine
+/tests/plan_accept_tests.cpp @dreamference/engine
+/tests/run_5336_test.py @dreamference/engine

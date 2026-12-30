@@ -504,6 +504,19 @@ add_test(NAME spec_penalty_one COMMAND ragon-spec-tests penalty-one)
 add_test(NAME spec_penalty_two COMMAND ragon-spec-tests penalty-two)
 add_test(NAME spec_penalty_tree COMMAND ragon-spec-tests penalty-tree)
 add_test(NAME spec_neutral_sampling COMMAND ragon-spec-tests neutral)
+# What a drafting step decides for one request, on the engine's own text, and the memory it takes.
+add_executable(ragon-plan-accept-tests tests/plan_accept_tests.cpp
+               src/core/accept.cpp src/core/lookup.cpp src/core/tree.cpp src/core/sampling.cpp)
+target_include_directories(ragon-plan-accept-tests PRIVATE src)
+add_spec_text(ragon-plan-accept-tests spec_plan.hpp spec_ride.hpp)
+target_compile_definitions(ragon-plan-accept-tests PRIVATE RAGON_BACKEND_METAL)
+add_test(NAME plan_accept COMMAND ragon-plan-accept-tests)
+add_test(NAME plan_rider COMMAND ragon-plan-accept-tests rider)
+add_test(NAME plan_costs COMMAND ragon-plan-accept-tests costs)
+if(NOT WIN32)
+  add_test(NAME run_5336 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_5336_test.py
+           ${CMAKE_CTEST_COMMAND})
+endif()
 
 # The GPU half, to the endif() at the end; not indented, so the platform branches' edits to it still apply.
 if(CMAKE_CUDA_COMPILER)

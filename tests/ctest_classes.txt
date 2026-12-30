@@ -170,6 +170,9 @@ gpu paged
 gpu paged_head_major
 host pairing
 host pick_room
+host plan_accept
+host plan_costs
+host plan_rider
 gpu prefill
 gpu prefill_hip hip
 host prefill_stop
@@ -184,6 +187,7 @@ host request_span_temp_dir
 host responses_completed_call
 host responses_length_cut
 host responses_unfinished_call
+host run_5336
 host safetensors
 host tensor_hash_cli
 host sampling

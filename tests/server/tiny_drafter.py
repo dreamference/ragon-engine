@@ -154,6 +154,64 @@ def test_every_penalty_drafts(target):
             assert client.request("/spec_stats")[1]["drafted"] > before, penalty
 
 
+@pytest.fixture(scope="module")
+def unwritable(tmp_path_factory):
+    """The target with a tokenizer that has no token for "Z", so a grammar that asks for one allows no token there."""
+    path = tmp_path_factory.mktemp("unwritable")
+    write_target(path, 1024)
+    write_drafter(path / "drafter")
+    tokenizer = json.loads((path / "tokenizer.json").read_text())
+    del tokenizer["model"]["vocab"]["Z"]
+    (path / "tokenizer.json").write_text(json.dumps(tokenizer))
+    return path
+
+
+def dead_end(client, value: str, beside: bool) -> dict:
+    """What a penalised request leaves behind whose grammar ends in a value that cannot be written, and what a request
+    decoded beside it writes."""
+    long = {"model": client.model, "prompt": cases()["runs-0"][0], "max_tokens": 400, "temperature": 0,
+            "repetition_detection": False, "ignore_eos": True}
+    text = cases()["runs-1"][0]
+    schema = {"type": "object", "additionalProperties": False, "required": ["a"], "properties": {"a": {"const": value}}}
+    ask = {"model": client.model, "prompt": text, "max_tokens": 200, "temperature": 0, "repetition_detection": False,
+           "presence_penalty": 20,
+           "response_format": {"type": "json_schema", "json_schema": {"name": "one", "schema": schema}}}
+    alone = None if beside else client.post("/v1/completions", long)
+    status, answer = client.request("/v1/completions", ask)
+    with ThreadPoolExecutor(1) as pool:
+        neighbour = pool.submit(client.post, "/v1/completions", long) if beside else None
+        _, events = client.stream("/v1/completions", {**ask, "stream": True})
+        during = neighbour is None or not neighbour.done()
+        events = [event["data"] for event in events if event["data"] != "[DONE]"]
+        written = "".join(choice.get("text") or "" for event in events for choice in event.get("choices", []))
+        errors = [event["error"]["message"] for event in events if "error" in event]
+        other = (neighbour.result() if beside else alone)["choices"][0]["text"]
+    # The conversation goes on in the same session, from the end of its last prompt; a session that was reset has nothing.
+    after = client.post("/v1/completions", {"model": client.model, "prompt": text + written + "x\n", "max_tokens": 20,
+                                            "temperature": 0, "repetition_detection": False})
+    nonfinite, = re.findall(r"ragon:nonfinite_logits_total\{[^}]*\} (\S+)", client.get("/metrics"))
+    assert during, "the request beside it had ended"
+    return {"written": written, "errors": errors, "whole": (status, answer["error"]["message"]),
+            "after": after["choices"][0]["text"], "cached": after["usage"]["prompt_tokens_details"]["cached_tokens"],
+            "beside": other, "nonfinite": float(nonfinite)}
+
+
+@pytest.mark.parametrize("value", ["Z", "ABCZ"])  # the drafter proposes the A, B and C, so the dead end follows a draft
+@pytest.mark.parametrize("at_once", [1, 2])
+@pytest.mark.parametrize("flags", [[], ["--tree", 0], ["--lookup", 2]], ids=["tree", "chain", "lookup"])
+def test_a_grammar_that_allows_no_token_ends_as_without_a_drafter(unwritable, flags, at_once, value):
+    with serve(unwritable, *FLAGS) as client:
+        plain = dead_end(client, value, False)
+    assert plain["written"].endswith('"' + value[:-1]) and plain["nonfinite"] == 0, plain
+    assert len(plain["errors"]) == 1 and "allows no token" in plain["errors"][0], plain
+    assert plain["cached"] >= LENGTH, plain
+    with serve(unwritable, "--sessions", 2, "--batch", at_once, *FLAGS[4:], "--draft", unwritable / "drafter", *DRAFT,
+               *flags) as client:
+        assert dead_end(client, value, at_once > 1) == plain
+        stats = client.request("/spec_stats")[1]
+    assert stats["drafted"] > stats["accepted"] > 0 and (stats["batched_steps"] > 0) == (at_once > 1), stats
+
+
 def test_plain_rows_are_counted_by_reason(target):
     text = cases()["runs-0"][0]
     flags = ["--sessions", 2, "--batch", 2, *FLAGS[4:], "--fanout-plain-above", 1, "--draft", target / "drafter", *DRAFT]

@@ -90,8 +90,10 @@ bool check_penalty_sampling(bool neutral) {
 
     const bool eligible = Engine{true}.can_speculate(sampling);
     const std::vector<int> anchor{c.history.back()};
-    const Dist row = ragon::PenaltyRows{.p = sampling, .output = c.history, .token = anchor,
-                                        .logits = [&](int) { return std::span(logits); }}.dist(0);
+    // Without a penalty the production route hands target_dist the whole list, so top_k is target_dist's to apply.
+    const Dist row = neutral ? ragon::target_dist(logits.data(), ids.data(), int(ids.size()), sampling)
+                             : ragon::PenaltyRows{.p = sampling, .output = c.history, .token = anchor,
+                                                  .logits = [&](int) { return std::span(logits); }}.dist(0);
     double error = 0.;
     for (int id : ids) error = std::max(error, std::abs(prob(row, id) - expected[id]));
 

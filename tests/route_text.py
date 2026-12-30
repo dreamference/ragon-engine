@@ -17,6 +17,10 @@ from pathlib import Path
 PARTS = [("serve/main.cpp", "struct JobSink {")]
 FILES = {
     "spec_sampling.hpp": [("core/speculate.cpp", "bool Engine::can_speculate(")],
+    "spec_plan.hpp": [("core/speculate.cpp", start) for start in ("struct Engine::StepPlan {", "void Engine::plan_accept(",
+                                                                  "void Engine::plan_accept_penalized(",
+                                                                  "std::vector<int> Engine::output_with(")],
+    "spec_ride.hpp": [("core/speculate.cpp", "      if (sp.ride) {")],
     "handler_parts.hpp": PARTS,
     "route_parts.hpp": [("serve/image_input.hpp", "struct ImageError :"), *PARTS],
     "generate_responses.hpp": [("serve/main.cpp", "  std::string take_body() {"),
@@ -53,7 +57,7 @@ def main():
         return
     src, out = Path(sys.argv[1]), Path(sys.argv[2])
     out.mkdir(parents=True, exist_ok=True)
-    names = sys.argv[3:] or [name for name in FILES if name != "spec_sampling.hpp"]
+    names = sys.argv[3:] or [name for name in FILES if not name.startswith("spec_")]
     for name in names:
         blocks = FILES[name]
         (out / name).write_text("\n".join(block(src / file, start) for file, start in blocks), encoding="utf-8")
