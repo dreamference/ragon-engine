@@ -11,6 +11,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <random>
 #include <string_view>
@@ -122,6 +123,185 @@ bool check_penalty_sampling(bool neutral) {
     std::printf("%s: drafter eligible=%d, max row error=%.6f, TV plain=%.6f speculative=%.6f, "
                 "outside plain=%d speculative=%d: %s\n",
                 c.name, eligible, error, plain_tv, spec_tv, plain_outside, spec_outside, passed ? "ok" : "FAIL");
+    ok &= passed;
+  }
+  return ok;
+}
+
+// A target of four tokens whose logits depend on the last token only, so a penalty is all that ties a token to the ones
+// before it.
+constexpr int kPenV = 4;
+constexpr std::array<std::array<float, kPenV>, kPenV> kPenTarget{{{2.f, 1.5f, 1.f, 0.f}, {.2f, 1.8f, 1.4f, .9f},
+                                                                 {1.2f, .1f, 1.9f, 1.1f}, {.7f, 1.6f, -.5f, 1.3f}}};
+
+// The law of the token after `output`, from the definition: a penalty counts once for each token already written.
+std::array<double, kPenV> penalty_law(const SamplingParams& p, const std::vector<int>& output, uint32_t allowed = 15) {
+  std::array<double, kPenV> l{}, law{};
+  std::vector<int> ids;
+  for (int t = 0; t < kPenV; ++t) {
+    l[t] = kPenTarget[output.back()][t];
+    if (std::count(output.begin(), output.end(), t))
+      l[t] = (l[t] > 0 ? l[t] / p.repetition_penalty : l[t] * p.repetition_penalty) - p.presence_penalty;
+    if (allowed >> t & 1) ids.push_back(t);
+  }
+  std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return l[a] > l[b]; });
+  ids.resize(std::min<size_t>(ids.size(), p.temperature <= 0.f ? 1 : p.top_k));
+  double sum = 0;
+  for (int t : ids) sum += law[t] = p.temperature <= 0.f ? 1. : std::exp((l[t] - l[ids[0]]) / p.temperature);
+  for (double& x : law) x /= sum;
+  return law;
+}
+
+// One request's part of a verify: rows (the anchor, then the drafts) from row `row0` of the pass's logits.
+struct PenaltyVerify {
+  const SamplingParams& p;
+  const std::vector<int>& output;  // the request's output, its last token the anchor
+  const std::vector<int>& rows;
+  const std::vector<float>& logits;
+  int row0;
+
+  // The verifier's rule for a request without a penalty: it is given no output.
+  Dist dist(int r) const {
+    const float* row = logits.data() + size_t(row0 + r) * kPenV;
+    std::array<int, kPenV> ids{0, 1, 2, 3};
+    std::stable_sort(ids.begin(), ids.end(), [&](int a, int b) { return row[a] > row[b]; });
+    std::array<float, kPenV> vals{};
+    for (int i = 0; i < kPenV; ++i) vals[i] = row[ids[i]];
+    return target_dist(vals.data(), ids.data(), p.temperature <= 0.f ? 1 : kPenV, p);
+  }
+  std::pair<int, int> accept(const std::function<double(int, int)>& q, std::mt19937_64& rng) const {
+    const int E = int(rows.size()) - 1;
+    std::vector<Dist> P;
+    for (int r = 0; r <= E; ++r) P.push_back(dist(r));
+    if (p.temperature > 0.f) return ragon::accept_sampled(P, std::vector<int>(rows.begin() + 1, rows.end()), q, rng);
+    int accepted = 0;
+    while (accepted < E && rows[accepted + 1] == P[accepted][0].first) ++accepted;
+    return {accepted, P[accepted][0].first};
+  }
+};
+
+struct PenaltyCase {
+  const char* name;
+  float presence, repetition;
+};
+constexpr PenaltyCase kPenCases[] = {{"presence", 1.5f, 1.f}, {"presence reward", -1.5f, 1.f}, {"repetition", 0.f, 2.5f},
+                                     {"repetition reward", 0.f, .6f}, {"both", .3f, 1.25f}};
+
+// Every row's probabilities, with the drafts before the row in its history: a new token, one the output has, one that
+// repeats inside the draft.
+bool check_penalty_rows() {
+  bool ok = true;
+  for (const PenaltyCase& c : kPenCases) {
+    const SamplingParams p{.temperature = 1.f, .top_k = 3, .top_p = 1.f, .presence_penalty = c.presence,
+                           .repetition_penalty = c.repetition};
+    double error = 0;
+    for (const std::vector<int>& output : {std::vector<int>{0}, {3, 1}, {2, 2, 0}})
+      for (int d = 0; d < 64; ++d) {
+        const std::vector<int> rows{output.back(), d % 4, d / 4 % 4, d / 16};
+        std::vector<float> logits;
+        for (int t : rows) logits.insert(logits.end(), kPenTarget[t].begin(), kPenTarget[t].end());
+        const PenaltyVerify v{p, output, rows, logits, 0};
+        std::vector<int> seen = output;
+        for (int r = 0; r < int(rows.size()); ++r) {
+          if (r) seen.push_back(rows[r]);
+          const std::array<double, kPenV> law = penalty_law(p, seen);
+          const Dist got = v.dist(r);
+          for (int t = 0; t < kPenV; ++t) error = std::max(error, std::abs(prob(got, t) - law[t]));
+        }
+      }
+    const bool passed = error <= 1e-6;
+    std::printf("penalty rows, %s: max error %.2e %s\n", c.name, error, passed ? "ok" : "FAIL");
+    ok &= passed;
+  }
+  return ok;
+}
+
+// `sessions` requests with their own output and penalty, verified in one pass each step until all have written `len`
+// tokens after the first. What a step refuses must leave no trace in the next step's penalties.
+struct PenaltyRun {
+  std::vector<std::vector<int>> out;
+  int refused = 0, repeated = 0;  // steps that refused a draft; accepted drafts that repeat an earlier one of their step
+};
+PenaltyRun penalty_decode(const std::vector<SamplingParams>& ps, int len, std::mt19937_64& rng) {
+  static const Dist drafter{{0, .4}, {1, .3}, {2, .2}, {3, .1}};
+  constexpr int E = 3;
+  const int n = int(ps.size());
+  PenaltyRun run;
+  for (int i = 0; i < n; ++i) run.out.push_back({i});
+  while (std::any_of(run.out.begin(), run.out.end(), [&](const auto& o) { return int(o.size()) <= len; })) {
+    std::vector<std::vector<int>> rows(n);
+    std::vector<float> logits;
+    for (int i = 0; i < n; ++i) {
+      rows[i].assign(1, run.out[i].back());
+      for (int e = 0; e < E; ++e) rows[i].push_back(ragon::draw(drafter, rng));
+      for (int t : rows[i]) logits.insert(logits.end(), kPenTarget[t].begin(), kPenTarget[t].end());
+    }
+    for (int i = 0; i < n; ++i) {
+      const PenaltyVerify v{ps[i], run.out[i], rows[i], logits, i * (E + 1)};
+      const auto [accepted, next] = v.accept([&](int, int t) { return prob(drafter, t); }, rng);
+      run.refused += accepted < E;
+      for (int e = 2; e <= accepted; ++e)
+        run.repeated += std::count(rows[i].begin() + 1, rows[i].begin() + e, rows[i][e]) > 0;
+      run.out[i].insert(run.out[i].end(), rows[i].begin() + 1, rows[i].begin() + 1 + accepted);
+      run.out[i].push_back(next);
+    }
+  }
+  for (auto& o : run.out) o.resize(len + 1);
+  return run;
+}
+
+// Greedy: the tokens of sample_logits, one after the other. Sampled: three tokens' joint law, for the drafted and the
+// plain path, within 0.02 total variation over 100,000 draws.
+bool check_penalty_decode(int sessions) {
+  constexpr int draws = 100000, len = 3;
+  bool ok = true;
+  for (size_t c = 0; c < std::size(kPenCases); ++c) {
+    std::vector<SamplingParams> ps;
+    for (int i = 0; i < sessions; ++i) {
+      const PenaltyCase& k = kPenCases[(c + i) % std::size(kPenCases)];
+      ps.push_back({.temperature = 1.f, .top_k = 3, .top_p = 1.f, .presence_penalty = k.presence,
+                    .repetition_penalty = k.repetition});
+    }
+    std::mt19937_64 rng(5336), plain_rng(5336);
+    const auto plain = [&](const SamplingParams& p, int first, int n) {
+      std::vector<int> o{first};
+      while (int(o.size()) <= n) o.push_back(ragon::sample_logits(kPenTarget[o.back()], p, o, plain_rng));
+      return o;
+    };
+    std::vector<std::map<std::vector<int>, long>> spec(sessions), base(sessions);
+    int refused = 0, repeated = 0;
+    for (int trial = 0; trial < draws; ++trial) {
+      const PenaltyRun run = penalty_decode(ps, len, rng);
+      refused += run.refused, repeated += run.repeated;
+      for (int i = 0; i < sessions; ++i) ++spec[i][run.out[i]], ++base[i][plain(ps[i], i, len)];
+    }
+    bool passed = refused > 0 && repeated > 0;
+    double worst = 0, worst_plain = 0;
+    for (int i = 0; i < sessions; ++i) {
+      double tv = 0, tv_plain = 0;
+      for (int cell = 0; cell < 64; ++cell) {
+        std::vector<int> o{i};
+        double law = 1;
+        for (int t : {cell % 4, cell / 4 % 4, cell / 16}) law *= penalty_law(ps[i], o)[t], o.push_back(t);
+        tv += std::abs(double(spec[i][o]) / draws - law) / 2, tv_plain += std::abs(double(base[i][o]) / draws - law) / 2;
+        passed &= law > 0 || spec[i][o] == 0;
+      }
+      worst = std::max(worst, tv), worst_plain = std::max(worst_plain, tv_plain);
+    }
+    if (worst_plain > .02) {
+      std::fprintf(stderr, "penalty decode: the plain sampler is off its law (TV %.4f)\n", worst_plain);
+      std::abort();
+    }
+    for (SamplingParams& p : ps) p.temperature = 0.f;
+    bool same = true;
+    for (int trial = 0; trial < 200; ++trial) {
+      const PenaltyRun run = penalty_decode(ps, 12, rng);
+      for (int i = 0; i < sessions; ++i) same &= run.out[i] == plain(ps[i], i, 12);
+    }
+    passed &= same && worst <= .02;
+    std::printf("penalty decode, %d at once, %s: TV plain %.4f drafted %.4f, greedy %s, %d refusals, %d repeats: %s\n",
+                sessions, kPenCases[c].name, worst_plain, worst, same ? "equal" : "different", refused, repeated,
+                passed ? "ok" : "FAIL");
     ok &= passed;
   }
   return ok;
@@ -1173,6 +1353,9 @@ bool check_thinking_budget() {
 
 int main(int argc, char** argv) {
   if (argc == 2 && std::string_view(argv[1]) == "penalty") return check_penalty_sampling(false) ? 0 : 1;
+  if (argc == 2 && std::string_view(argv[1]) == "penalty-rows") return check_penalty_rows() ? 0 : 1;
+  if (argc == 2 && std::string_view(argv[1]) == "penalty-one") return check_penalty_decode(1) ? 0 : 1;
+  if (argc == 2 && std::string_view(argv[1]) == "penalty-two") return check_penalty_decode(2) ? 0 : 1;
   if (argc == 2 && std::string_view(argv[1]) == "neutral") return check_penalty_sampling(true) ? 0 : 1;
   bool ok = check_lookup();
   ok &= check_accept(false, 1, 1);
