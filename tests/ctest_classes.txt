@@ -100,6 +100,7 @@ host layers_selftest
 host left
 host link
 host link_certificate
+host stage_link_service
 host load_memory_ckpts
 host load_memory_decode
 host load_memory_drafter
@@ -120,6 +121,7 @@ gpu lora_kernels
 host mac_stage
 host mac_stage_chain
 host mac_stage_chain_cli
+host mac_stage_link_startup
 host link_probe_cli
 gpu mac_stage_chain_metal metal
 host mac_stage_command

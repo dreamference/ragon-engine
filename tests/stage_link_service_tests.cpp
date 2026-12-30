@@ -76,24 +76,26 @@ void service(Config& c, const fs::path& path, std::function<bool()> ready) {
   if constexpr (requires { c.advisor_peers = c.pinned; }) c.advisor_peers = {next.pub};
 }
 
+net::Socket connect_socket(uint16_t port, int receive_buffer = 0) {
+  addrinfo hints{}, *list = nullptr;
+  hints.ai_socktype = SOCK_STREAM;
+  require(getaddrinfo("localhost", std::to_string(port).c_str(), &hints, &list) == 0, "resolve loopback");
+  std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(list, freeaddrinfo);
+  for (auto a = list; a; a = a->ai_next) {
+    auto fd = net::open(a->ai_family, a->ai_socktype, a->ai_protocol);
+    if (fd == net::invalid) continue;
+    if (receive_buffer) require(net::option(fd, SOL_SOCKET, SO_RCVBUF, receive_buffer), "set probe receive window");
+    net::timeouts(fd, 3s);
+    if (connect(fd, a->ai_addr, static_cast<net::Length>(a->ai_addrlen)) == 0) return fd;
+    net::close(fd);
+  }
+  throw std::runtime_error("the loopback stage is not listening");
+}
+
 class Peer {
  public:
   Peer(uint16_t port, const OwnKey& own = previous, const Ed25519Key& far = middle.pub, int receive_buffer = 0)
-      : tls_(own, {far}, false) {
-    addrinfo hints{}, *list = nullptr;
-    hints.ai_socktype = SOCK_STREAM;
-    require(getaddrinfo("localhost", std::to_string(port).c_str(), &hints, &list) == 0, "resolve loopback");
-    std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(list, freeaddrinfo);
-    for (auto a = list; a; a = a->ai_next) {
-      fd_ = net::open(a->ai_family, a->ai_socktype, a->ai_protocol);
-      if (fd_ == net::invalid) continue;
-      if (receive_buffer) require(net::option(fd_, SOL_SOCKET, SO_RCVBUF, receive_buffer), "set probe receive window");
-      net::timeouts(fd_, 3s);
-      if (connect(fd_, a->ai_addr, static_cast<net::Length>(a->ai_addrlen)) == 0) break;
-      net::close(fd_);
-      fd_ = net::invalid;
-    }
-    require(fd_ != net::invalid, "the loopback stage is not listening");
+      : tls_(own, {far}, false), fd_(connect_socket(port, receive_buffer)) {
     ssl_.reset(tls_.handshake(static_cast<int>(fd_), &why_));
   }
   ~Peer() {
@@ -346,7 +348,7 @@ void probe_sizes() {
 void askers() {
   Stage stage;
   std::vector<std::unique_ptr<Peer>> active;
-  for (int i = 0; i < 4; ++i) {
+  for (int i = 0; i < 16; ++i) {
     auto peer = std::make_unique<Peer>(stage.listener.port());
     require(peer->send("advisor-"), "another admitted client could not start its command");
     active.push_back(std::move(peer));
@@ -471,6 +473,162 @@ void probe_during_prefill() {
   require(measured, "probe waited for more than the one permitted prefill fragment");
 }
 
+void partial_tls() {
+  Stage stage;
+  const auto fd = connect_socket(stage.listener.port());
+  struct Close {
+    net::Socket fd;
+    ~Close() { net::close(fd); }
+  } socket{fd};
+  const char handshake = 0x16;
+  require(::send(fd, &handshake, 1, 0) == 1, "could not start a TLS record");
+  record(stage.listener.port());
+  net::timeouts(fd, 10s);
+  char byte;
+  require(recv(fd, &byte, 1, 0) == 0, "unfinished TLS handshake did not close");
+}
+
+void partial_hello() {
+  Stage stage;
+  stage.ready = true;
+  Peer peer(stage.listener.port());
+  const auto body = identity(stage.cfg).dump();
+  auto h = hello(1);
+  h.bytes = static_cast<uint32_t>(body.size());
+  uint8_t bytes[kHeaderBytes];
+  encode(h, bytes);
+  require(peer.send(std::string(reinterpret_cast<const char*>(bytes), sizeof(bytes)) + body.substr(0, 1)),
+          "could not start a HELLO");
+  record(stage.listener.port());
+  peer.timeout(10s);
+  require(peer.closed_without_data() && !stage.listener.epoch(), "unfinished HELLO did not close without adoption");
+}
+
+bool descriptor_closed(int fd) {
+#ifdef _WIN32
+  int type;
+  net::Length size = sizeof(type);
+  return getsockopt(fd, SOL_SOCKET, SO_TYPE, reinterpret_cast<char*>(&type), &size) == SOCKET_ERROR &&
+         WSAGetLastError() == WSAENOTSOCK;
+#else
+  return fcntl(fd, F_GETFD) == -1 && errno == EBADF;
+#endif
+}
+
+void stop_answer_fd() {
+  std::promise<int> socket;
+  auto started = socket.get_future();
+  std::atomic<Link*> listener{};
+  auto write = [&](SSL* ssl, const void* data, int size) {
+    if (Link* link = listener.exchange(nullptr)) {
+      socket.set_value(SSL_get_fd(ssl));
+      while (!link->stopped()) std::this_thread::yield();
+    }
+    return SSL_write(ssl, data, size);
+  };
+  Stage stage(2, write);
+  listener = &stage.listener;
+  Peer peer(stage.listener.port());
+  require(peer.send("advisor-probe " + std::to_string(2 * fragment) + "\n"), "could not start probe");
+  require(started.wait_for(10s) == std::future_status::ready, "no answer write");
+  const int fd = started.get();
+  require(fd >= 0 && !descriptor_closed(fd), "answer did not have a live server descriptor");
+  stage.listener.stop();
+  require(descriptor_closed(fd), "answer descriptor remains open after Link::stop returned");
+}
+
+// Backpressure on one frame, independent of the kernel's socket buffer or the speed of the reader.
+long retry_frame(BIO* bio, int op, const char*, size_t, int, long, int result, size_t*) {
+  if (op == BIO_CB_WRITE) {
+    BIO_set_retry_write(bio);
+    return -1;
+  }
+  return result;
+}
+
+void busy_answer_deadline() {
+  using Clock = std::chrono::steady_clock;
+  std::promise<bool> expired;
+  auto result = expired.get_future();
+  std::atomic<Link*> listener{};
+  SSL* answer = nullptr;
+  int answer_fd = -1;
+  Clock::time_point deadline{};
+  unsigned overdue_turns = 0;
+  bool extra_payload = false, reported = false;
+  Code opened = Code::kPeerLost;
+  auto write = [&](SSL* ssl, const void* data, int size) {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    if (!answer && size == int(fragment) && std::all_of(bytes, bytes + size, [](auto b) { return b == 0; })) {
+      const int n = SSL_write(ssl, data, size);
+      if (n > 0) {
+        answer = ssl;
+        answer_fd = SSL_get_fd(ssl);
+        Header frame;
+        frame.kind = Kind::Open;
+        uint32_t session;
+        Link* link = listener.load();
+        opened = link->open(link->epoch(), frame, {}, &session);
+      }
+      return n;
+    }
+    if (!answer) return SSL_write(ssl, data, size);
+    if (ssl == answer) {
+      extra_payload = true;
+      return SSL_write(ssl, data, size);
+    }
+    if (deadline == Clock::time_point{}) {
+      // The first fragment has returned to the scheduler, which has now set its five-second deadline.
+      deadline = Clock::now() + 5s;
+      BIO_set_callback_ex(SSL_get_wbio(ssl), retry_frame);
+    }
+    const int n = SSL_write(ssl, data, size);
+    if (n <= 0 && SSL_get_error(ssl, n) == SSL_ERROR_WANT_WRITE) {
+      // The answer may end on any thread. It is overdue for good after 3 s and three more turns of this thread.
+      const auto now = Clock::now();
+      if (!reported && now >= deadline) {
+        const bool closed = descriptor_closed(answer_fd);
+        if (closed || (++overdue_turns >= 3 && now >= deadline + 3s)) {
+          reported = true;
+          expired.set_value(closed && !extra_payload);
+        }
+      }
+      std::this_thread::sleep_for(10ms);
+    }
+    return n;
+  };
+  Stage stage(2, write);
+  listener = &stage.listener;
+  stage.ready = true;
+  Link dial(config(false, stage.listener.port(), 2));
+  require(dial.wait_up(3s) && stage.listener.wait_up(3s), "frame link did not start");
+  Peer peer(stage.listener.port());
+  require(peer.send("advisor-probe " + std::to_string(2 * fragment) + "\n") &&
+          peer.read(fragment) == std::string(fragment, '\0'), "first answer fragment did not arrive");
+  require(result.wait_for(12s) == std::future_status::ready, "frame writer did not retry past the answer deadline");
+  const bool ended = result.get();
+  require(opened == Code::kNone, "the stage could not queue its frame");
+  require(ended, "stalled answer remained open or sent payload ahead of the pending frame");
+}
+
+void reconnect_cancel_probe() {
+  Stage stage(2);
+  stage.ready = true;
+  auto cfg = config(false, stage.listener.port(), 2);
+  Link original(cfg);
+  require(original.wait_up(3s), "first dial");
+  auto measure = std::make_unique<Peer>(stage.listener.port(), previous, middle.pub, 32768);
+  require(measure->send("advisor-probe " + std::to_string(max_probe) + "\n") &&
+          measure->read(1) == std::string(1, '\0'), "first measurement");
+  original.stop();
+  Link replacement(cfg);
+  require(replacement.wait_up(3s), "previous stage could not reconnect during probe");
+  measure.reset();
+  record(stage.listener.port());
+  Peer again(stage.listener.port());
+  probe(again, 1);
+}
+
 void probe_cap() {
   Stage stage;
   // Keep the receiver's window small and leave the bulk of a legal 64 MiB request unread.
@@ -579,6 +737,8 @@ int main(int argc, char** argv) {
       {"no_record_option", no_record_option}, {"record_trust", record_trust}, {"middle_neighbors", middle_neighbors},
       {"record_long", [] { record_lines("long"); }}, {"record_cut", [] { record_lines("cut"); }},
       {"record_slow", [] { record_lines("slow"); }}, {"idle_asker", idle_asker}, {"askers", askers}, {"probe_loading", probe_loading},
+      {"partial_tls", partial_tls}, {"partial_hello", partial_hello}, {"stop_answer_fd", stop_answer_fd},
+      {"busy_answer_deadline", busy_answer_deadline}, {"reconnect_cancel_probe", reconnect_cancel_probe},
       {"probe_cap", probe_cap}, {"probe_sizes", probe_sizes}, {"loading_hello", loading_hello},
       {"probe_during_prefill", probe_during_prefill}, {"probe_fairness", probe_fairness}, {"legacy_frames", [] { legacy_frames(1); }},
       {"legacy_conversation", legacy_conversation}, {"wire_version", [] { legacy_frames(2); }}};
