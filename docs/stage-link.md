@@ -28,7 +28,10 @@ the design note; where they differ, this note is the protocol.
   not looked into, or by `not ready` LF when there is no such file, it is empty or it is larger. `advisor-probe N` LF, N
   decimal without sign or leading zero from 1 to 67,108,864, is answered by N zero bytes. After either answer come TLS
   `close_notify` and the end of the connection. Any other line, one that is not whole 5 s after the connection, and a
-  probe beside another one end the connection without a byte; so does a client that takes nothing of its answer for 5 s.
+  probe beside another one end the connection without a byte.
+  An answer of which the stage's socket takes no byte for 5 s is cut off, and the client asks again. That is the only
+  progress the stage sees: not whether the client has read or received a byte, and not why none went out. A client that
+  reads nothing causes it, once the socket's buffers are full, and so do link frames that leave the answer no turn.
   Up to 16 connections ask or are answered at once, and none waits for another's bytes. The next stage's key
   (`--next-link-peers`) may ask and may not open the link. A `HELLO` that comes before the stage can serve is closed without
   a reply, and the dialer tries again. The wire version stays 1.

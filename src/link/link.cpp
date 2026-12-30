@@ -252,6 +252,7 @@ void Link::stop() {
   if (lifecycle_.joinable()) lifecycle_.join();
   std::lock_guard lk(mu_);
   asked_.clear();
+  answers_.clear();  // their sockets close now, not with the Link
   if (listen_fd_ != net::invalid) net::close(listen_fd_);
   listen_fd_ = net::invalid;
 }
@@ -886,14 +887,20 @@ void Link::end_answer(std::list<Answer>::iterator a) {
   answers_.erase(a);
 }
 
+// Ends every answer whose last write is kAskTime ago, whether its client or the link's own frames held it up. The I/O
+// thread calls it once a turn: a link that always has something to write must not keep the socket of a stalled client.
+void Link::expire_answers() {
+  const auto now = Clock::now();
+  for (auto a = answers_.begin(); a != answers_.end();) {
+    const auto it = a++;
+    if (now >= it->until) end_answer(it);
+  }
+}
+
 // At most one write, of at most one fragment, for the answer that has waited longest. The I/O thread calls it only when
 // the link itself has nothing to write and looks at the link again before the next call: a frame queued meanwhile waits
 // for this one write.
 void Link::write_answer() {
-  for (auto a = answers_.begin(); a != answers_.end();) {
-    const auto it = a++;
-    if (Clock::now() >= it->until) end_answer(it);
-  }
   const auto a = std::find_if(answers_.begin(), answers_.end(), [](const Answer& x) { return x.writable; });
   if (a == answers_.end()) return;
   a->writable = false;
@@ -1247,6 +1254,7 @@ void Link::io_loop() {
         check_pending_locked();
         answers_.splice(answers_.end(), asked_);
       }
+      expire_answers();
       if (conn_.fd == net::invalid) {
         write_answer();
         wait_io(0, 200, true);
@@ -1350,7 +1358,8 @@ void Link::io_loop() {
         continue;
       }
       auto until = std::min(next_ping_, last_rx_ + cfg_.dead_after);
-      int timeout = capped ? 0 : int(std::chrono::duration_cast<Ms>(until - now).count()) + 1;
+      for (const Answer& a : answers_) until = std::min(until, a.until);
+      int timeout = capped || until <= now ? 0 : int(std::chrono::duration_cast<Ms>(until - now).count()) + 1;
       wait_io(short(POLLIN | (want_out ? POLLOUT : 0)), timeout, idle);
     } catch (const std::bad_alloc&) {
       drop_oom();

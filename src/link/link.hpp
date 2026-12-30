@@ -196,6 +196,7 @@ class Link {
   void take_hello(Asker& a);
   void answer(Asker& a);
   std::string record() const;
+  void expire_answers();
   void write_answer();
   void end_answer(std::list<Answer>::iterator a);
   void wait_io(short conn_events, int timeout, bool idle);
