@@ -29,6 +29,8 @@ STREAM = "RAGON_ADVISOR_STREAM_IDS"  # as dreamference/advisor/stage_generator.p
 PAIR, CHAIN = "RAGON_ADVISOR_WINDOWS_PAIR", "RAGON_ADVISOR_MAC_CHAIN"
 OFF, PAIR_ON, CHAIN_ON = {PAIR: "0"}, {PAIR: "1"}, {CHAIN: "1"}
 BATCHING = "RAGON_ADVISOR_BATCHING"
+# One process, a two-stage split and a Mac chain: a split reads the checkpoint's config.json first.
+SPLITS = ({}, {"--stage-cuts": "2"}, {"--stage-cuts": "2,3"})
 
 
 def obey_file_modes(root):
@@ -103,32 +105,34 @@ class Door:
 class PairNumericOptions(unittest.TestCase):
     """A number is read in full before the checkpoint: the empty one here is what a good value gets to."""
 
-    def run_option(self, option, value):
+    def run_option(self, option, value, **split):
         with tempfile.TemporaryDirectory() as checkpoint:
-            options = {"--stage": "0", "--layers": "0-1", "--ckpt": checkpoint, option: value}
+            options = {"--stage": "0", "--layers": "0-1", "--ckpt": checkpoint, **split, option: value}
             return subprocess.run(
                 [BINARY, *(word for pair in options.items() for word in pair)],
                 capture_output=True,
                 text=True,
                 timeout=5,
-                env={**os.environ, **PAIR_ON},
+                env={**os.environ, **PAIR_ON, **CHAIN_ON},
             )
 
     def test_pair_rejects_malformed_max_seconds(self):
-        for value in ("0.25suffix", "1 ", "x", "", "nan", "inf", "-0.25", "1e999", "1e-999"):
-            with self.subTest(value=value):
-                result = self.run_option("--max-seconds", value)
-                self.assertEqual(
-                    (result.returncode, result.stdout, result.stderr),
-                    (64, "", f"ragon-glm53-pair: --max-seconds takes a finite number of seconds from 0, not {value}\n"),
-                )
+        for split in SPLITS:
+            for value in ("0.25suffix", "1 ", "x", "", "nan", "inf", "-0.25", "1e999", "1e-999"):
+                with self.subTest(split=split, value=value):
+                    result = self.run_option("--max-seconds", value, **split)
+                    self.assertEqual(
+                        (result.returncode, result.stdout, result.stderr),
+                        (64, "", f"ragon-glm53-pair: --max-seconds takes a finite number of seconds from 0, not {value}\n"),
+                    )
 
     def test_pair_accepts_fractional_max_seconds(self):
-        for value in ("0.25", ".5", "0", "1e3", "1e300"):
-            with self.subTest(value=value):
-                result = self.run_option("--max-seconds", value)
-                self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertIn("no *.safetensors", result.stderr)
+        for split in SPLITS:
+            for value in ("0.25", ".5", "0", "1e3", "1e300"):
+                with self.subTest(split=split, value=value):
+                    result = self.run_option("--max-seconds", value, **split)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("/config.json" if split else "no *.safetensors", result.stderr)
 
     def test_pair_rejects_malformed_whole_numbers(self):
         for option, value, code, says in (

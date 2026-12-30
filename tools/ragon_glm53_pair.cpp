@@ -489,6 +489,7 @@ int run(int argc, char** argv, StageOutput& output) {
       return value && std::string(value) == "1";
     };
     const int draft = draft_tokens(a);
+    const double max_seconds = time_limit(a);  // before a split reads the checkpoint's config.json
     bool dials = stage == 0;
     if (a.count("--stage-cuts")) {
       const auto cuts = stage_cuts(a.at("--stage-cuts"));
@@ -519,7 +520,6 @@ int run(int argc, char** argv, StageOutput& output) {
       throw std::invalid_argument("the Spark pair has stages zero and one");
     }
     const auto up_wait = startup_wait(a);
-    const double max_seconds = time_limit(a);
     const int max_context = a.count("--max-context")
         ? int(ragon::advisor::whole_number("--max-context", a.at("--max-context"), INT_MAX, 1)) : 0;
     Addresses at = addresses(a, stage != 0, dials);
