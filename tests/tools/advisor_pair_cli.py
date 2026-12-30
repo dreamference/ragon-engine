@@ -100,6 +100,34 @@ class Door:
         a.close()
 
 
+class PairNumericOptions(unittest.TestCase):
+    def run_timeout_option(self, value):
+        with tempfile.TemporaryDirectory() as checkpoint:
+            return subprocess.run(
+                [BINARY, "--stage", "0", "--layers", "0-1", "--ckpt", checkpoint,
+                 "--max-seconds", value],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+
+    @unittest.expectedFailure  # bug #5559: --max-seconds goes unchecked before checkpoint setup
+    def test_pair_rejects_malformed_max_seconds(self):
+        failures = []
+        for value in ("0.25suffix", "nan", "inf", "-0.25"):
+            result = self.run_timeout_option(value)
+            output = result.stdout + result.stderr
+            if result.returncode <= 0 or "--max-seconds" not in output or "safetensors" in output:
+                failures.append(f"{value!r} (exit {result.returncode}): {output.strip()}")
+        self.assertFalse(failures, "expected --max-seconds error before checkpoint lookup:\n" + "\n".join(failures))
+
+    def test_pair_accepts_fractional_max_seconds(self):
+        result = self.run_timeout_option("0.25")
+        output = result.stdout + result.stderr
+        self.assertIn("no *.safetensors", output)
+        self.assertNotIn("--max-seconds", output)
+
+
 class StageCli(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()

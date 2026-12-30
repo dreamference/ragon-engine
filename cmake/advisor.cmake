@@ -206,6 +206,9 @@ if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
     add_test(NAME advisor_pair_cli COMMAND ${Python3_EXECUTABLE}
              ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/advisor_pair_cli.py $<TARGET_FILE:ragon-pair-cli-tests>
              ${PAIR_KEYGEN} $<TARGET_FILE:ragon-pair-cli-windows-tests>)
+    add_test(NAME advisor_pair_numeric_options COMMAND ${Python3_EXECUTABLE}
+             ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/advisor_pair_cli.py $<TARGET_FILE:ragon-pair-cli-tests>
+             ${PAIR_KEYGEN} $<TARGET_FILE:ragon-pair-cli-windows-tests> PairNumericOptions)
     # The limit is about half again the slowest platform's quiet run, so that a busy machine is not cut off:
     # a Mac Studio took 95 s, because a chain's stages start one after another, each once the next one listens, and the
     # tests with slow and lost readers wait about 35 s more by the clock.
