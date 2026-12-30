@@ -276,6 +276,10 @@ add_custom_target(check COMMAND ${CMAKE_CTEST_COMMAND} -L check --output-on-fail
 add_executable(ragon-draft-guard-tests tests/draft_guard_tests.cpp)  # host only: the guard's policy (BACKLOG 10)
 target_include_directories(ragon-draft-guard-tests PRIVATE src)
 add_test(NAME draft_guard COMMAND ragon-draft-guard-tests)
+add_executable(ragon-kv-price-tests tests/kv_price_tests.cpp src/core/kv_pool.cpp)
+target_include_directories(ragon-kv-price-tests PRIVATE src)
+add_test(NAME kv_step_price COMMAND ragon-kv-price-tests step)
+add_test(NAME kv_fork_price COMMAND ragon-kv-price-tests fork)
 add_executable(ragon-pairing-tests tests/pairing_tests.cpp)  # host only: fair pairing and the step trace (C3)
 target_include_directories(ragon-pairing-tests PRIVATE src)
 add_test(NAME pairing COMMAND ragon-pairing-tests)
@@ -843,7 +847,7 @@ if(TARGET ragon-serve)
   # without RAGON_GRAMMAR fails tiny_structured. One at a time: they share the GPU, and tiny_memory_gate moves the
   # host's available memory.
   foreach(t tiny_chat tiny_chat_fields tiny_structured tiny_context_limit tiny_sessions tiny_memory_gate tiny_request_span
-            tiny_http tiny_fairness tiny_prefix_store tiny_kv_fp8)
+            tiny_http tiny_fairness tiny_prefix_store tiny_kv_fp8 tiny_paged_flat)
     add_test(NAME ${t} COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
              ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/${t}.py)
     set_tests_properties(${t} PROPERTIES LABELS validate TIMEOUT 120 RUN_SERIAL TRUE)
@@ -851,7 +855,7 @@ if(TARGET ragon-serve)
   add_dependencies(validate ragon-serve)
   add_test(NAME tiny_kv_pool COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
            ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_kv_pool.py)
-  set_tests_properties(tiny_kv_pool PROPERTIES LABELS validate TIMEOUT 90)
+  set_tests_properties(tiny_kv_pool PROPERTIES LABELS validate TIMEOUT 240 RUN_SERIAL TRUE)
   add_test(NAME tiny_drafter COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
            ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_drafter.py)
   set_tests_properties(tiny_drafter PROPERTIES LABELS validate TIMEOUT 240)

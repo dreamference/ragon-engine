@@ -93,7 +93,9 @@ host grammar
 host image_wait
 host joint_cut
 gpu kernels
+host kv_fork_price
 host kv_pool
+host kv_step_price
 gpu kvq8
 host layers
 host layers_selftest
@@ -198,6 +200,7 @@ gpu tiny_http
 gpu tiny_kv_fp8
 gpu tiny_kv_pool
 gpu tiny_memory_gate
+gpu tiny_paged_flat
 gpu tiny_prefix_store
 gpu tiny_repetition
 gpu tiny_request_span
