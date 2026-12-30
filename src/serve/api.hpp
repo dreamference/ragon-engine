@@ -250,7 +250,7 @@ class OutputParser {
   };
   Delta push(const std::string& text);
   // The end of the answer and why it came, the finish_reason. An answer that stopped by itself inside a call is no
-  // finished one: its "stop" becomes kMalformedCall.
+  // finished one: its "stop" becomes kMalformedCall, also after whole calls; with whole calls only, "tool_calls".
   Delta finish(std::string& why);
 
  private:
@@ -313,7 +313,7 @@ class OutputParser {
   bool in_reasoning_;
   bool unfinished_ = false;  // the answer ended inside a call
   bool stream_calls_;
-  int calls_ = 0;  // the calls finished so far (stream_calls)
+  int calls_ = 0;  // the calls finished so far
   OpenCall call_;
   int skip_newlines_ = 0;
   json tools_;

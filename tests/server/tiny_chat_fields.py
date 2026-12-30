@@ -362,6 +362,21 @@ def test_an_answer_that_stops_inside_a_call_is_not_finished(tmp_path):
     assert chats[0] == chats[1] == ("Now. ", [], ["malformed_tool_call"])
 
 
+def test_an_unfinished_call_after_a_whole_one_decides_the_finish(tmp_path):
+    partial = ["<tool_call>", "<function=other>", "<parameter=key>", "half"]
+    responses, chats = ended(tmp_path, ["before ", *CALL, *partial])
+    whole = {"name": "lookup", "arguments": '{"key":"first \\"second\\"\\nthird"}'}
+    for event, answer in responses:
+        assert event in (None, "response.incomplete") and answer["incomplete_details"] == {"reason": "malformed_tool_call"}
+        text, call = answer["output"]
+        assert text["content"][0]["text"] == "before " and {k: call[k] for k in whole} == whole
+    for content, calls, finishes in chats:
+        assert content == "before " and calls[0] == whole and finishes == ["malformed_tool_call"]
+    assert [len(calls) for _, calls, _ in chats] == [1, 1, 2]
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(chats[2][1][1]["arguments"])
+
+
 def test_cached_tokens(server):
     body = ask(server, messages=[{"role": "user", "content": "Cache this. " * 20}], **NO_THINKING)
     first = server.post(CHAT, body)["usage"]

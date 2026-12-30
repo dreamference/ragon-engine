@@ -1347,7 +1347,6 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
       std::string content, reasoning;
       std::vector<ToolCall> calls;
       bool first = true;
-      bool called = false;  // a complete call went out in pieces (tool_stream)
       std::optional<ChoiceLogprobs> logprobs;
       State(bool r, const json& t, bool pieces) : parser(r, t, pieces) {}
     };
@@ -1423,7 +1422,6 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
             }
             call["function"]["arguments"] = p.arguments;
             calls.push_back(std::move(call));
-            st->called = st->called || p.last;
           }
           delta["tool_calls"] = calls;
         }
@@ -1453,8 +1451,6 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
         if (shared->fan.closed) return;
         std::string finish = finish_in;
         if (chat) deliver(st->parser.finish(finish));
-        const bool called = !st->calls.empty() || st->called;
-        if (called && finish == "stop") finish = "tool_calls";
         const bool name_stop = req.return_matched_stop && !matched_stop.empty();
         ChoiceFan& fan = shared->fan;
         const bool last = fan.finish(index, completion_tokens, reasoning_tokens, cached);

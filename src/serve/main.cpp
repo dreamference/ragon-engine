@@ -2383,7 +2383,6 @@ class Handler : public proxygen::RequestHandler {
       // `tokens`, `token_logprobs`, `top_logprobs` and `text_offset`. Streamed, what the next chunk takes.
       json logprobs;
       int text_chars = 0;  // characters of output text so far (completions text_offset)
-      bool called = false;  // a complete call went out in pieces (tool_stream)
       State(bool r, const json& t, bool pieces) : parser(r, t, pieces) {}
     };
     // What a request's choices (`n`, BATCHING P4d) share: one response (engine thread only).
@@ -2472,7 +2471,6 @@ class Handler : public proxygen::RequestHandler {
             }
             call["function"]["arguments"] = p.arguments;
             calls.push_back(std::move(call));
-            st->called = st->called || p.last;
           }
           delta["tool_calls"] = calls;
         }
@@ -2534,8 +2532,6 @@ class Handler : public proxygen::RequestHandler {
         if (fan->closed) return;
         std::string finish = finish_in;
         if (chat) deliver(st->parser.finish(finish));
-        const bool called = !st->calls.empty() || st->called;
-        if (called && finish == "stop") finish = "tool_calls";
         // The response's usage counts the prompt once, as its first choice saw it, and every choice's output.
         fan->completion += completion_tokens;
         fan->reasoning += reasoning_tokens;

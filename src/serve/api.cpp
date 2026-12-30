@@ -608,6 +608,7 @@ OutputParser::Delta OutputParser::finish(std::string& why) {
   const bool stopped = why == "stop";
   Delta d = drain(true, stopped);
   if (stopped && unfinished_) why = kMalformedCall;
+  else if (stopped && calls_ > 0) why = "tool_calls";
   return d;
 }
 
@@ -776,11 +777,8 @@ OutputParser::Delta OutputParser::drain(bool final, bool stopped) {
 
 // A whole call, sent as one or, streamed, as what its pieces have not said yet.
 void OutputParser::finish_call(Delta& d, const std::string& block, const ToolCall& call) {
-  if (!stream_calls_) {
-    d.tool_calls.push_back(call);
-    return;
-  }
-  if (call.loose) d.call_pieces.push_back({calls_, call.name, call.arguments, true});  // known as a call only now
+  if (!stream_calls_) d.tool_calls.push_back(call);
+  else if (call.loose) d.call_pieces.push_back({calls_, call.name, call.arguments, true});  // known as a call only now
   else stream_call(d, block, true);
   call_ = {};
   ++calls_;

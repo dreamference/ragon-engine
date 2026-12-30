@@ -714,9 +714,8 @@ static void test_tool_stream() {
         for (const auto* part : {&d, &rest})
           for (const auto& c : part->call_pieces) calls += c.last;
         EXPECT(calls == stop.calls);
-        EXPECT((why == ragon::serve::kMalformedCall) == (stop.malformed && end == "stop"));
+        EXPECT(why == (end != "stop" ? end : stop.malformed ? "malformed_tool_call" : stop.calls > 0 ? "tool_calls" : "stop"));
         if (end == "stop") EXPECT(d.content + rest.content == stop.content);
-        else EXPECT(why == end);
       }
   // The field: chat only, a boolean.
   json body = {{"messages", json::array({{{"role", "user"}, {"content", "hi"}}})}};
@@ -2084,6 +2083,7 @@ EOF
       EXPECT(ended("length", report) ==
              json({{"status", "incomplete"}, {"incomplete_details", {{"reason", "max_output_tokens"}}}}));
     }
+    EXPECT(ended("tool_calls", false) == json({{"status", "completed"}}));
     EXPECT(ended("malformed_tool_call", false) ==
            json({{"status", "incomplete"}, {"incomplete_details", {{"reason", "malformed_tool_call"}}}}));
     EXPECT(ended("repetition", false) == json({{"status", "incomplete"}, {"incomplete_details", {{"reason", "repetition"}}},
