@@ -158,7 +158,7 @@ int check(const std::map<std::string, std::string>& a) {
   if (a.count("--steps")) cfg.steps = int(whole("--steps", "a whole number", a.at("--steps"), INT_MAX));
   cfg.seconds = seconds(a, "--seconds", cfg.seconds);
   cfg.idle_seconds = seconds(a, "--idle", cfg.idle_seconds);
-  if (a.count("--reconnects")) cfg.reconnects = std::stoi(a.at("--reconnects"));
+  if (a.count("--reconnects")) cfg.reconnects = int(whole("--reconnects", "a whole number", a.at("--reconnects"), INT_MAX));
   const uint32_t row = c.me.row_bytes;
   cfg.chunk_rows = kChunkBytes / row;
   Link link(c);

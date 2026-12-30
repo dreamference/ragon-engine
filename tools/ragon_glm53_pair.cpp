@@ -56,6 +56,7 @@
 #include <chrono>
 #include <algorithm>
 #include <charconv>
+#include <climits>
 #include <cstdarg>
 #include <cstdlib>
 #include <cstdio>
@@ -148,9 +149,9 @@ std::string read_file(const std::string& path) {
 // The layer range "A-B", inclusive.
 void layer_range(const std::string& s, int* a, int* b) {
   const size_t dash = s.find('-');
-  if (dash == std::string::npos) throw std::invalid_argument("--layers A-B");
-  *a = std::stoi(s.substr(0, dash));
-  *b = std::stoi(s.substr(dash + 1));
+  if (dash == std::string::npos) throw ragon::advisor::Usage("--layers takes A-B");
+  *a = int(ragon::advisor::whole_number("--layers", s.substr(0, dash), INT_MAX - 1));
+  *b = int(ragon::advisor::whole_number("--layers", s.substr(dash + 1), INT_MAX - 1));
 }
 
 // The decoder layers in the checkpoint's config.json (text_config's when it has one).
@@ -299,7 +300,7 @@ Plan plan_for(const std::map<std::string, std::string>& a, const PairSettings& s
 }
 
 std::chrono::seconds startup_wait(const std::map<std::string, std::string>& a) {
-  return std::chrono::seconds(a.count("--up-wait") ? std::stoi(a.at("--up-wait")) : 900);
+  return std::chrono::seconds(a.count("--up-wait") ? ragon::advisor::whole_number("--up-wait", a.at("--up-wait"), INT_MAX) : 900);
 }
 
 // Where a stage listens (all but stage 0) and where the next one does. Read before the load: a wrong port costs none.
@@ -321,7 +322,7 @@ Addresses addresses(const std::map<std::string, std::string>& a, bool listens, b
 }
 
 int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int stage, int sessions,
-          const PairSettings& settings, const Addresses& at, StageOutput& output) {
+          const PairSettings& settings, const Addresses& at, std::chrono::seconds up_wait, StageOutput& output) {
   link::LinkConfig c = link_config(a, st, stage, settings);
   std::unique_ptr<link::Link> next;
   if (!st.has_head()) {
@@ -330,7 +331,7 @@ int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
     d.host = at.peer.host, d.port = at.peer.port;
     next = std::make_unique<link::Link>(d);
     // Binding upstream advertises the entire remaining chain as ready for OPEN.
-    if (!next->wait_up(startup_wait(a))) {
+    if (!next->wait_up(up_wait)) {
       output.note(text("stage %d: downstream stage %d unavailable: %s", stage, stage + 1,
                    next->stats().last_failure.c_str()));
       return 3;
@@ -347,7 +348,7 @@ int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
 }
 
 int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, const Plan& plan,
-          const PairSettings& settings, const Addresses& at, StageOutput& output) {
+          const PairSettings& settings, const Addresses& at, std::chrono::seconds up_wait, StageOutput& output) {
   const int conversations = settings.conversations;
   std::unique_ptr<link::Link> l;
   if (!st.has_head()) {
@@ -356,7 +357,6 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, cons
     c.host = at.peer.host, c.port = at.peer.port;
     l = std::make_unique<link::Link>(c);
   }
-  const auto up_wait = startup_wait(a);
   const auto start = std::chrono::steady_clock::now();
   const double max_seconds = a.count("--max-seconds") ? std::stod(a.at("--max-seconds")) : 0;
   const auto reuse = reuse_for(a, st, output);
@@ -468,7 +468,7 @@ int run(int argc, char** argv, StageOutput& output) {
     if (!a.count("--ckpt") || !a.count("--stage") || !a.count("--layers")) usage();
     int first = 0, last = 0;
     layer_range(a.at("--layers"), &first, &last);
-    const int stage = std::stoi(a.at("--stage"));
+    const int stage = int(ragon::advisor::whole_number("--stage", a.at("--stage"), INT_MAX));
     if ((stage == 0) != (first == 0)) throw std::invalid_argument("stage 0 starts at layer 0, stage 1 after it");
     const auto enabled = [](const char* name) {
       const char* value = std::getenv(name);
@@ -504,8 +504,11 @@ int run(int argc, char** argv, StageOutput& output) {
     } else if (stage != 0 && stage != 1) {
       throw std::invalid_argument("the Spark pair has stages zero and one");
     }
+    const auto up_wait = startup_wait(a);
+    const int max_context = a.count("--max-context")
+        ? int(ragon::advisor::whole_number("--max-context", a.at("--max-context"), INT_MAX, 1)) : 0;
     Addresses at = addresses(a, stage != 0, dials);
-    const int max_chunk = a.count("--max-chunk") ? std::stoi(a.at("--max-chunk")) : 512;
+    const int max_chunk = a.count("--max-chunk") ? int(ragon::advisor::whole_number("--max-chunk", a.at("--max-chunk"), INT_MAX, 1)) : 512;
     if (a.count("--preflight-only") && !a.count("--stage-cuts"))
       throw std::invalid_argument("--preflight-only needs shared stage cuts");
     if (a.count("--stage-manifest") && (!a.count("--stage-cuts") || a.at("--stage-manifest").empty()))
@@ -535,7 +538,7 @@ int run(int argc, char** argv, StageOutput& output) {
                                      .max_chunk = max_chunk, .weights = settings.weights, .shards = checkpoint.shards,
                                      .draft = draft,
                                      .reuse_bytes = settings.reuse_bytes, .split = a.count("--stage-cuts") != 0};
-    if (a.count("--max-context")) start.max_context = std::stoi(a.at("--max-context"));
+    if (max_context) start.max_context = max_context;
     start.conversations = conversations;
     const int sessions = start.sessions();
     const auto memory = ragon::advisor::stage_memory_policy();
@@ -563,8 +566,8 @@ int run(int argc, char** argv, StageOutput& output) {
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
                  st.session_bytes() / 1e9));
     settings.chunk = st.max_rows();
-    return stage == 0 ? drive(a, st, plan, settings, at, output)
-                      : serve(a, st, stage, sessions, settings, at, output);
+    return stage == 0 ? drive(a, st, plan, settings, at, up_wait, output)
+                      : serve(a, st, stage, sessions, settings, at, up_wait, output);
   } catch (const BadArguments&) {
     output.note(usage_text());
     return 64;
