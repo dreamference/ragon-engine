@@ -196,6 +196,8 @@ host session_store
 host session_store_temp_dir
 host shared_memory_probe
 host spec
+host spec_neutral_sampling
+host spec_penalty_sampling
 host stage_descriptors
 host start_memory
 gpu stream

@@ -489,6 +489,22 @@ if(PCRE2_FOUND AND ICU_FOUND)
   endif()
 endif()
 
+# The accept rule and the production verifier's sampler run on synthetic logits without a device.
+set(spec_text ${CMAKE_CURRENT_BINARY_DIR}/spec_text)
+add_custom_command(OUTPUT ${spec_text}/spec_sampling.hpp
+                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/route_text.py
+                           ${CMAKE_CURRENT_SOURCE_DIR}/src ${spec_text} spec_sampling.hpp
+                   DEPENDS tests/route_text.py src/core/speculate.cpp VERBATIM)
+add_executable(ragon-spec-tests tests/spec_tests.cpp ${spec_text}/spec_sampling.hpp
+               src/core/accept.cpp src/core/lookup.cpp src/core/tree.cpp src/core/sampling.cpp)
+target_include_directories(ragon-spec-tests PRIVATE src ${spec_text})
+# TreeDesc declarations need backend types, but this test links no device code.
+target_compile_definitions(ragon-spec-tests PRIVATE RAGON_BACKEND_METAL)
+add_test(NAME spec COMMAND ragon-spec-tests)
+add_test(NAME spec_penalty_sampling COMMAND ragon-spec-tests penalty)
+set_tests_properties(spec_penalty_sampling PROPERTIES WILL_FAIL TRUE) # bug #5336
+add_test(NAME spec_neutral_sampling COMMAND ragon-spec-tests neutral)
+
 # The GPU half, to the endif() at the end; not indented, so the platform branches' edits to it still apply.
 if(CMAKE_CUDA_COMPILER)
 find_package(CUDAToolkit REQUIRED)
@@ -824,9 +840,6 @@ add_test(NAME stream COMMAND ragon-stream-tests)
 add_executable(ragon-prefill-tests tests/prefill_tests.cu)
 target_link_libraries(ragon-prefill-tests PRIVATE ragon_core)
 add_test(NAME prefill COMMAND ragon-prefill-tests)
-add_executable(ragon-spec-tests tests/spec_tests.cpp)
-target_link_libraries(ragon-spec-tests PRIVATE ragon_core)
-add_test(NAME spec COMMAND ragon-spec-tests)
 add_executable(ragon-safetensors-tests tests/safetensors_tests.cpp)  # host only: the loader (also the HIP build's)
 target_link_libraries(ragon-safetensors-tests PRIVATE ragon_core)
 add_test(NAME safetensors COMMAND ragon-safetensors-tests)

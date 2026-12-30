@@ -16,6 +16,8 @@ from pathlib import Path
 
 PARTS = [("serve/main.cpp", "struct JobSink {")]
 FILES = {
+    "spec_sampling.hpp": [("core/speculate.cpp", "Dist target_dist("),
+                          ("core/speculate.cpp", "bool Engine::can_speculate(")],
     "handler_parts.hpp": PARTS,
     "route_parts.hpp": [("serve/image_input.hpp", "struct ImageError :"), *PARTS],
     "generate_responses.hpp": [("serve/main.cpp", "  std::string take_body() {"),
@@ -52,7 +54,9 @@ def main():
         return
     src, out = Path(sys.argv[1]), Path(sys.argv[2])
     out.mkdir(parents=True, exist_ok=True)
-    for name, blocks in FILES.items():
+    names = sys.argv[3:] or [name for name in FILES if name != "spec_sampling.hpp"]
+    for name in names:
+        blocks = FILES[name]
         (out / name).write_text("\n".join(block(src / file, start) for file, start in blocks), encoding="utf-8")
 
 

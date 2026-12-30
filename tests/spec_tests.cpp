@@ -8,10 +8,12 @@
 //     the walk can accept is one its row's mask allows, the chain is cut at the first row that allows none and after
 //     the grammar's end, the constraint is rolled back, and each row's mask is the state after the drafts before it.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <map>
 #include <random>
+#include <string_view>
 #include <vector>
 
 #include "core/accept.hpp"
@@ -45,6 +47,84 @@ double prob(const ragon::Dist& d, int t) {
   for (const auto& [x, p] : d)
     if (x == t) return p;
   return 0;
+}
+
+// The extracted verifier functions use no device state except the presence of a drafter.
+using ragon::Dist;
+using ragon::SamplingParams;
+struct Engine {
+  bool draft_;
+  bool can_speculate(const SamplingParams& p) const;
+};
+#include "spec_sampling.hpp"
+
+bool check_penalty_sampling(bool neutral) {
+  constexpr std::array<float, 4> logits{2.f, 1.5f, 1.f, 0.f};
+  constexpr std::array<int, 4> ids{0, 1, 2, 3};
+  constexpr int draws = 100000;
+  constexpr double max_tv = 0.02, max_error = 1e-6;
+  struct Case {
+    const char* name;
+    float presence;
+    float repetition;
+    std::vector<int> history;
+    int first, second;
+    double gap;
+  };
+  // The unpenalised shortlist is {0, 1}. Lowering 0 admits 2, and rewarding 2 moves it to the front.
+  const std::vector<Case> cases = neutral
+      ? std::vector<Case>{{"neutral", 0.f, 1.f, {0, 0}, 0, 1, 0.5}}
+      : std::vector<Case>{{"presence", 1.5f, 1.f, {0, 0}, 1, 2, 0.5},
+                          {"presence reward", -1.5f, 1.f, {2}, 2, 0, 0.5},
+                          {"repetition", 0.f, 2.5f, {0, 0}, 1, 2, 0.5},
+                          {"combined", 0.3f, 1.25f, {0, 0}, 1, 0, 0.2}};
+  bool ok = true;
+  for (const auto& c : cases) {
+    const SamplingParams sampling{.temperature = 1.f, .top_k = 2, .top_p = 1.f,
+                                  .presence_penalty = c.presence, .repetition_penalty = c.repetition};
+    std::array<double, 4> expected{};
+    expected[c.first] = 1. / (1. + std::exp(-c.gap));
+    expected[c.second] = 1. - expected[c.first];
+
+    const bool eligible = Engine{true}.can_speculate(sampling);
+    const Dist row = target_dist(logits.data(), ids.data(), ids.size(), sampling);
+    double error = 0.;
+    for (int id : ids) error = std::max(error, std::abs(prob(row, id) - expected[id]));
+
+    std::mt19937_64 plain_rng(5336), spec_rng(5336);
+    std::array<int, 4> plain_counts{}, spec_counts{};
+    int plain_outside = 0, spec_outside = 0;
+    const std::vector<Dist> rows{row, row};
+    const std::vector<int> proposal{0};
+    const auto proposal_mass = [](int, int id) { return id == 0 ? 1. : 0.; };
+    const auto count = [&](int id, auto& counts, int& outside) {
+      if (id < 0 || id >= int(expected.size()) || expected[id] == 0.) ++outside;
+      else ++counts[id];
+    };
+    for (int trial = 0; trial < draws; ++trial) {
+      count(ragon::sample_logits(logits, sampling, c.history, plain_rng), plain_counts, plain_outside);
+      const auto [accepted, next] = ragon::accept_sampled(rows, proposal, proposal_mass, spec_rng);
+      count(accepted ? proposal.front() : next, spec_counts, spec_outside);
+    }
+    const auto tv = [&](const auto& counts, int outside) {
+      double distance = double(outside) / draws;
+      for (int id : ids) distance += std::abs(double(counts[id]) / draws - expected[id]);
+      return distance / 2.;
+    };
+    const double plain_tv = tv(plain_counts, plain_outside), spec_tv = tv(spec_counts, spec_outside);
+    // A sampler fixture failure should fail even while the speculative test is marked expected to fail.
+    if (plain_tv > max_tv || plain_outside != 0 || Engine{false}.can_speculate(sampling)) {
+      std::fprintf(stderr, "%s: plain sampler or no-drafter guard failed (TV %.6f, outside %d)\n",
+                   c.name, plain_tv, plain_outside);
+      std::abort();
+    }
+    const bool passed = eligible && error <= max_error && spec_tv <= max_tv && spec_outside == 0;
+    std::printf("%s: drafter eligible=%d, max row error=%.6f, TV plain=%.6f speculative=%.6f, "
+                "outside plain=%d speculative=%d: %s\n",
+                c.name, eligible, error, plain_tv, spec_tv, plain_outside, spec_outside, passed ? "ok" : "FAIL");
+    ok &= passed;
+  }
+  return ok;
 }
 
 // Decodes kLen tokens speculatively with drafts of length `E`; `lookup`: drafts are fixed tokens (q = 1).
@@ -1091,7 +1171,9 @@ bool check_thinking_budget() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "penalty") return check_penalty_sampling(false) ? 0 : 1;
+  if (argc == 2 && std::string_view(argv[1]) == "neutral") return check_penalty_sampling(true) ? 0 : 1;
   bool ok = check_lookup();
   ok &= check_accept(false, 1, 1);
   ok &= check_accept(false, 3, 2);
