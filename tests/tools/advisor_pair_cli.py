@@ -149,6 +149,68 @@ class PairNumericOptions(unittest.TestCase):
                 self.assertIn(says, result.stderr)
 
 
+class RunScript(unittest.TestCase):
+    """runs/5559.sh in a small checkout, with stand-ins for git and ctest and the real CMake."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        for name in ("checkout", "other"):
+            (self.root / name / "runs").mkdir(parents=True)
+            (self.root / name / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.22)\nproject(stand_in NONE)\nadd_custom_target(ragon-pair-cli-tests)\n"
+            )
+        shutil.copy(Path(__file__).resolve().parents[2] / "runs/5559.sh", self.root / "checkout/runs")
+        (self.root / "bin").mkdir()
+        for name, body in (("git", "echo 0123abc"), ("ctest", 'printf "%s\\n" "$SAID"; exit "$CODE"')):
+            path = self.root / "bin" / name
+            path.write_text(f"#!/bin/sh\n{body}\n")
+            path.chmod(0o755)
+
+    def prove(self, said="18: Ran 3 tests in 0.100s\n18: \n18: OK", code=0, build="build"):
+        """Whether the script calls it a PASS, and all it wrote."""
+        path = f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}"
+        run = subprocess.run(
+            ["bash", self.root / "checkout/runs/5559.sh", self.root / build],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=60,
+            env={**os.environ, "PATH": path, "SAID": said, "CODE": str(code), "CMAKE_ARGS": ""},
+        )
+        last = run.stdout.splitlines()[-1]
+        self.assertRegex(last, r"^RUN-RESULT issue=5559 result=(PASS|FAIL) platform=\w+ head=0123abc needs=none$")
+        self.assertEqual(run.returncode, int("result=FAIL" in last), run.stdout)
+        return run.returncode == 0, run.stdout
+
+    def test_passes_twice_in_its_own_build(self):
+        for _ in range(2):
+            passed, output = self.prove()
+            self.assertTrue(passed, output)
+
+    def test_exit_code_of_ctest_counts(self):
+        passed, output = self.prove(code=8)
+        self.assertFalse(passed, output)
+        self.assertIn("18: Ran 3 tests in 0.100s\n18: \n18: OK\n", output)
+        self.assertIn("ctest ended with exit code 8", output)
+
+    def test_exactly_three_tests_pass(self):
+        for ran, end in (("2 tests", "OK"), ("4 tests", "OK"), ("30 tests", "OK"), ("13 tests", "OK"),
+                         ("3 tests", "OK (skipped=1)"), ("3 tests", "OK (expected failures=1)")):
+            with self.subTest(ran=ran, end=end):
+                passed, output = self.prove(f"18: Ran {ran} in 0.100s\n18: \n18: {end}")
+                self.assertFalse(passed, output)
+                self.assertIn("the three tests did not all pass", output)
+
+    def test_build_of_another_checkout_is_refused(self):
+        subprocess.run(
+            ["cmake", "-S", self.root / "other", "-B", self.root / "foreign"],
+            check=True, capture_output=True, timeout=60,
+        )
+        passed, output = self.prove(build="foreign")
+        self.assertFalse(passed, output)
+        self.assertIn("cannot configure", output)
+
+
 class StageCli(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()
