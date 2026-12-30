@@ -47,7 +47,9 @@ int answer(const std::string& dir, const std::string& prompts, uint32_t n, const
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::vector<std::string> args(argv + 1, argv + argc);
+  std::vector<std::string> args(argv + 1, argv + argc);
+  const bool pause_load = !args.empty() && args.front() == "--pause-at-load";
+  if (pause_load) args.erase(args.begin());
   const std::string what = args.empty() ? "" : args[0];
   Counts counts;
   try {
@@ -72,6 +74,12 @@ int main(int argc, char** argv) {
     if (args[i] == "--ckpt") dir = args[i + 1];
   return mac::chain_command(args, memory(std::getenv("RAGON_ADVISOR_MAC_CHAIN")),
                             [&](const auto& messages) {
+                              if (pause_load) {
+                                std::cerr << "fixture entered loader" << std::endl;
+                                std::string release;
+                                std::getline(std::cin, release);
+                                throw std::runtime_error("fixture ended before opening weights");
+                              }
                               if (const char* failure = std::getenv("FIXTURE_RUN_FAILURE")) {
                                 counts.fail_in = 3;
                                 if (std::string(failure) == "device") counts.device_failure = messages;

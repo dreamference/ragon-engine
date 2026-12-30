@@ -11,7 +11,7 @@ target_link_libraries(ragon_stage_model PUBLIC ragon_prefix_kv Threads::Threads)
 # keeps out of this build are still in CTest, as Skipped, so that nobody reads a green run as complete; a build that never
 # runs CTest names them when its configuration ends. tests/advisor_tests_named.py keeps the list whole.
 set(_advisor_tests advisor_admission advisor_packed_load advisor_packed_ops advisor_packed_scripts advisor_pair
-    advisor_pair_night advisor_pair_switch link_certificate link_probe_cli ragon-packed-chain-tests
+    advisor_pair_night advisor_pair_switch link_certificate link_probe_cli stage_link_service ragon-packed-chain-tests
     ragon-packed-half-tests ragon-packed-half-tests-long shared_memory_probe windows_memory)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   list(APPEND _advisor_tests advisor_pair_recovery)
@@ -23,7 +23,7 @@ endif()
 if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
   list(APPEND _advisor_tests advisor_packed_chat advisor_pair_cli link link_temp_dir stage_descriptors)
   if(NOT RAGON_BACKEND STREQUAL "hip")
-    list(APPEND _advisor_tests mac_stage_chain mac_stage_chain_cli)
+    list(APPEND _advisor_tests mac_stage_chain mac_stage_chain_cli mac_stage_link_startup)
   endif()
 endif()
 if(RAGON_BACKEND STREQUAL "metal")
@@ -67,6 +67,10 @@ endif()
 add_executable(ragon-link-certificate-tests tests/link_certificate_tests.cpp)  # on Windows too
 target_link_libraries(ragon-link-certificate-tests PRIVATE ragon_link)
 add_test(NAME link_certificate COMMAND ragon-link-certificate-tests)
+add_executable(ragon-stage-link-service-tests tests/stage_link_service_tests.cpp)
+target_link_libraries(ragon-stage-link-service-tests PRIVATE ragon_link)
+add_test(NAME stage_link_service COMMAND ragon-stage-link-service-tests)
+set_tests_properties(stage_link_service PROPERTIES TIMEOUT 90)
 add_library(ragon_pair STATIC src/advisor/admission.cpp src/advisor/pair.cpp src/advisor/pair_run.cpp
                               src/advisor/reuse.cpp)
 target_link_libraries(ragon_pair PUBLIC ragon_link ragon_stage_model)

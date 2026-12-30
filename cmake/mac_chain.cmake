@@ -22,6 +22,10 @@ if(Python3_FOUND AND PAIR_KEYGEN AND TARGET ${_pair_text})  # the tokenizer, as 
   target_link_libraries(ragon-mac-stage-chain-cli PRIVATE ragon_mac_chain ${_pair_text})
   set(_chain ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/mac_stage_chain_cli.py
       $<TARGET_FILE:ragon-mac-stage-chain-cli> ${PAIR_KEYGEN} ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_next)
+  add_test(NAME mac_stage_link_startup COMMAND ${Python3_EXECUTABLE}
+           ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/stage_link_startup.py $<TARGET_FILE:ragon-mac-stage-chain-cli>
+           $<TARGET_FILE:ragon-stage-link-service-tests> ${PAIR_KEYGEN})
+  set_tests_properties(mac_stage_link_startup PROPERTIES TIMEOUT 45)
   add_test(NAME mac_stage_chain_cli COMMAND ${_chain})
   set_tests_properties(mac_stage_chain_cli PROPERTIES TIMEOUT 1200)
   if(TARGET ragon-mac-stage-own-memory)
