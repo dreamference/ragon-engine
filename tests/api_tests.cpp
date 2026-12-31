@@ -667,7 +667,16 @@ static void test_tool_stream() {
                     next = "\n" + call(param("path", "b")), bare = "\n<tool_call>\n<function=write>\n</function>\n</tool_call>";
   struct Read { std::string text, why; std::vector<std::string> arguments; };
   const std::string says = "{\"text\":\"says </function> once\"}", b = "{\"path\":\"b\"}";
-  for (const Read& read : {Read{open_value, "stop", {says}}, Read{open_value + " \n", "stop", {says}},
+  const std::string lookup = "<tool_call><function=lookup><parameter=key>", close = "</function></tool_call>";
+  const std::string quoted = "alpha" + close + "<tool_call><function=lookup><parameter=unfinished",
+                    example = "documentation: " + close + " <tool_call><function=example><parameter= (unfinished example",
+                    line_break = "alpha" + close + "<tool_call><function=lookup><parameter=unfinished\nname>";
+  const auto key = [](const std::string& value) { return json({{"key", value}}).dump(); };
+  for (const Read& read : {Read{lookup + quoted + "</parameter>", "length", {}},
+                           Read{lookup + quoted + "</parameter>" + close, "stop", {key(quoted)}},
+                           Read{lookup + example + "</parameter>" + close, "stop", {key(example)}},
+                           Read{lookup + line_break + "</parameter>" + close, "stop", {key(line_break)}},
+                           Read{open_value, "stop", {says}}, Read{open_value + " \n", "stop", {says}},
                            Read{open_value, "length", {}}, Read{open_value, "repetition", {}},
                            Read{open_value + next, "stop", {says, b}}, Read{open_value + next, "length", {says, b}},
                            Read{open_value + bare, "stop", {says, "{}"}}, Read{open_value + bare, "length", {}},
@@ -677,6 +686,30 @@ static void test_tool_stream() {
                            Read{open_value + "\n" + open_value + " and more", "stop", {}},
                            Read{open_value + " and more", "stop", {}},
                            Read{open_value + next.substr(0, next.find("</parameter>")), "length", {}}}) {
+    for (size_t split = 0; split <= read.text.size(); ++split) {
+      for (bool pieces : {false, true}) {
+        OutputParser p(false, tools, pieces);
+        std::string why = read.why, argument, name;
+        std::vector<std::string> got;
+        const std::string expected_name = read.text.starts_with(lookup) ? "lookup" : "write";
+        for (const auto& delta : {p.push(read.text.substr(0, split)), p.push(read.text.substr(split)), p.finish(why)}) {
+          for (const auto& c : delta.tool_calls) {
+            EXPECT(c.name == expected_name);
+            got.push_back(c.arguments);
+          }
+          for (const auto& piece : delta.call_pieces) {
+            if (!piece.name.empty()) name = piece.name;
+            argument += piece.arguments;
+            if (piece.last) {
+              EXPECT(name == expected_name);
+              got.push_back(argument);
+              argument.clear();
+            }
+          }
+        }
+        EXPECT(got == read.arguments);
+      }
+    }
     OutputParser p(false, tools);
     std::vector<std::string> got, pieces;
     for (const auto& c : feed(p, read.text, read.why).tool_calls) got.push_back(c.arguments);
