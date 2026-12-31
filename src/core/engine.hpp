@@ -914,9 +914,10 @@ class Engine {
   void plan_tree(StepPlan& sp, int B, int nodes, const float* scores, bool want_logits, kernels::TreeDesc& desc);
   void plan_fixed(StepPlan& sp);
   void plan_mask_rows(StepPlan& sp, int row0, int rows);  // a batch's constrained sequence: its mask rows  // structured output: a lookup chain's masks and cut (after its padding)
-  void plan_accept(StepPlan& sp, const float* vals, const int* ids);  // rows' top K -> accepted, next
-  // The same from the whole rows (core/penalty_rows.hpp). ConstraintError when the anchor's row allows no token; the
-  // caller then commits the anchor. A later row that allows none ends the step before it.
+  // rows' top K -> accepted, next. ConstraintError when the anchor's row allows no token; the caller then commits the
+  // anchor. A later row that allows none ends the step before it.
+  void plan_accept(StepPlan& sp, const float* vals, const int* ids);
+  // The same from the whole rows (core/penalty_rows.hpp).
   void plan_accept_penalized(StepPlan& sp);
   std::vector<int> output_with(const Session& s, int anchor) const;  // the request's output so far, then the anchor
   void plan_gather(StepPlan& sp);                                     // a tree's accepted path to the first rows

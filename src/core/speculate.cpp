@@ -1268,10 +1268,22 @@ void Engine::plan_accept(StepPlan& sp, const float* vals, const int* ids) {
   if (penalizes(*sp.p)) return plan_accept_penalized(sp);  // it checks each whole row it reaches, and no other
   const int V = sp.V, K = sp.K, E = sp.E;
   if (sp.masked) {  // structured output: a masked row may hold fewer than K valid entries; drafts past the cut never count
+    // A row that allows no token lists only the filler, as a row does whose allowed values are all NaN: its mask tells
+    // them apart. It then counts as one that allows the filler alone, which no draft equals, so a step that reaches the
+    // row takes the filler there, and a row not reached changes nothing.
+    constexpr int kFiller = 0x7fffffff;
+    const int vocab = model_->config().vocab;
+    const int32_t* masks = sp.mask ? sp.mask : mask_pin_;
+    const auto allows_none = [vocab](const int32_t* mask) {
+      for (int t = 0; t < vocab; ++t)
+        if (mask_allows(mask, t)) return false;
+      return true;
+    };
     std::vector<int> valid(V);
     for (int i = 0; i < V; ++i)
-      valid[i] = require_finite_topk_masked({vals + size_t(i) * K, size_t(K)}, {ids + size_t(i) * K, size_t(K)},
-                                            model_->config().vocab);
+      valid[i] = ids[size_t(i) * K] == kFiller && allows_none(masks + size_t(i) * mask_words_)
+                     ? 1
+                     : require_finite_topk_masked({vals + size_t(i) * K, size_t(K)}, {ids + size_t(i) * K, size_t(K)}, vocab);
     const int K16 = draft_->config().selector_top_k;
     if (sp.tree) {  // the tree under its masks: the rules of the unmasked tree, dead nodes never entered
       if (sp.greedy) {
@@ -1289,29 +1301,40 @@ void Engine::plan_accept(StepPlan& sp, const float* vals, const int* ids) {
         sp.path = accept_tree_sampled(sp.tr, P, q_of, sp.s->rng, sp.next);
       }
       sp.accepted = static_cast<int>(sp.path.size()) - 1;
-      return;
-    }
-    if (sp.greedy) {
+    } else if (sp.greedy) {
       int accepted = 0;
       while (accepted < sp.cut && sp.rows[accepted + 1] == ids[accepted]) ++accepted;
       sp.accepted = accepted;
       sp.next = ids[accepted];
-      return;
+    } else {
+      auto q_of = [&](int e, int token) {
+        if (sp.use_lookup) return token == sp.rows[e + 1] ? 1.0 : 0.0;  // a deterministic proposal
+        double qt = 0;
+        const int* cand = sp.cand.data() + size_t(e) * K16;
+        for (int k = 0; k < K16; ++k)
+          if (cand[k] == token) qt += sp.q[e][k];
+        return qt;
+      };
+      std::vector<Dist> P(sp.cut + 1);
+      for (int i = 0; i <= sp.cut; ++i) P[i] = target_dist(vals + size_t(i) * K, ids + size_t(i) * K, valid[i], *sp.p);
+      const auto [acc, tok] =
+          accept_sampled(P, std::vector<int>(sp.rows.begin() + 1, sp.rows.begin() + 1 + sp.cut), q_of, sp.s->rng);
+      sp.accepted = acc;
+      sp.next = tok;
     }
-    auto q_of = [&](int e, int token) {
-      if (sp.use_lookup) return token == sp.rows[e + 1] ? 1.0 : 0.0;  // a deterministic proposal
-      double qt = 0;
-      const int* cand = sp.cand.data() + size_t(e) * K16;
-      for (int k = 0; k < K16; ++k)
-        if (cand[k] == token) qt += sp.q[e][k];
-      return qt;
-    };
-    std::vector<Dist> P(sp.cut + 1);
-    for (int i = 0; i <= sp.cut; ++i) P[i] = target_dist(vals + size_t(i) * K, ids + size_t(i) * K, valid[i], *sp.p);
-    const auto [acc, tok] =
-        accept_sampled(P, std::vector<int>(sp.rows.begin() + 1, sp.rows.begin() + 1 + sp.cut), q_of, sp.s->rng);
-    sp.accepted = acc;
-    sp.next = tok;
+    if (sp.next != kFiller) return;
+    // The row reached allows no token. As with a penalty: after a draft the step ends with that draft as its next token,
+    // and the next step meets the row as its first. There the plain sampler's own check of the whole row throws.
+    const int reached = sp.tree ? sp.path.back() : sp.accepted;
+    if (reached == 0) {
+      std::vector<float> row(vocab);
+      check(gpu::memcpy_sync(row.data(), logits_dev_ + size_t(sp.row0) * vocab, vocab * sizeof(float), gpu::kD2H),
+            "refused row");
+      top_logits(row, *sp.p, {}, masks);
+    }
+    if (sp.tree) sp.path.pop_back();
+    --sp.accepted;
+    sp.next = sp.rows[reached];
     return;
   }
   require_finite_topk({vals, size_t(V) * K}, {ids, size_t(V) * K}, model_->config().vocab);
