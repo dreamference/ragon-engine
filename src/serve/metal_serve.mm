@@ -1152,8 +1152,7 @@ Request parse_body(const Server& S, const std::string& text, const std::string& 
   // No vision tower on Metal: image parts are refused (400) before the text-only parser would drop them.
   Request q = route == "responses" ? parse_responses_request(body, false, true, "Metal", S.late_reminders)
                                    : parse_request(body, route.empty() ? body.contains("messages") : route == "chat", false, "Metal");
-  if (!adapter_of(q.model, S.model_name).empty())  // "<base>+<adapter>": the Metal model loads none
-    throw std::invalid_argument("adapters are not supported on the Metal backend");
+  q.model = base_model_of(q.model, S.model_name);
   prompt = q.prompt_ids.empty() ? S.tok->encode(q.prompt_text) : q.prompt_ids;
   for (int t : prompt)
     if (t < 0 || t >= S.tok->vocab_size())
@@ -1254,7 +1253,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
     return;
   }
   const Request req = job->req;
-  const std::string model = req.model.empty() ? S.model_name : req.model;
+  const std::string model = req.model;  // the served one (parse_body)
   const long created = std::time(nullptr);
   const int max_ctx = S.engine->max_context();
   auto box = std::make_shared<Outbox>();

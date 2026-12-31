@@ -2146,6 +2146,23 @@ EOF
     EXPECT(throws(base + "+.hidden", false));
     EXPECT(throws("other+style", true));
     EXPECT(throws(base + "x+style", true));
+    // Without adapters every plain name is answered as the served one, a name in other letters too.
+    using ragon::serve::base_model_of;
+    for (const std::string& name : {std::string(), base, std::string("made-up-model"), std::string("Qwen3.8-27B")})
+      EXPECT(base_model_of(name, base) == base);
+    auto refusal = [&](const std::string& model) -> std::string {
+      try {
+        return "answered as " + base_model_of(model, base);
+      } catch (const ModelNotFound&) {
+        return "not found";
+      } catch (const std::invalid_argument& e) {
+        return e.what();
+      }
+    };
+    EXPECT(refusal("other+style") == "not found");
+    EXPECT(refusal("Qwen3.8-27B+style") == "not found");
+    EXPECT(refusal(base + "+style") == "adapters are not supported on the Metal backend");
+    EXPECT(refusal(base + "+a/b").find("the adapter's name must be") != std::string::npos);
     const json chat = {{"model", base + "+style"}, {"messages", json::array({{{"role", "user"}, {"content", "hi"}}})}};
     EXPECT(parse_request(chat, true).model == base + "+style");
     const json responses = {{"model", base + "+style"}, {"input", "hi"}};

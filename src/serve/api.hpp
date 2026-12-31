@@ -149,6 +149,11 @@ struct ModelNotFound : std::runtime_error {
 // whether the adapter is loaded is the caller's to check (a ModelNotFound too).
 std::string adapter_of(const std::string& model, const std::string& base);
 
+// The model a server that loads no adapters (Metal) answers as: the served base, whatever plain name the request sent,
+// since clients send names of their own and an answer names what ran. Throws as adapter_of does, and
+// std::invalid_argument for an adapter of the base.
+std::string base_model_of(const std::string& model, const std::string& base);
+
 // The request's repetition rule: its own fields over the server's default, validated (std::invalid_argument).
 RepetitionDetection resolve_repetition(const Request& r, const RepetitionDetection& server);
 

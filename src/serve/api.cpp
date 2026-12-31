@@ -179,6 +179,11 @@ std::string adapter_of(const std::string& model, const std::string& base) {
   return name;
 }
 
+std::string base_model_of(const std::string& model, const std::string& base) {
+  if (!adapter_of(model, base).empty()) throw std::invalid_argument("adapters are not supported on the Metal backend");
+  return base;
+}
+
 std::string new_id(const std::string& prefix) {
   static thread_local std::mt19937_64 rng{std::random_device{}()};
   static const char* hex = "0123456789abcdef";
