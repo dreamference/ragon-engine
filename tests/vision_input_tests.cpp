@@ -193,14 +193,28 @@ void png_write_mem(png_structp png, png_bytep data, png_size_t len) {
   static_cast<std::string*>(png_get_io_ptr(png))->append(reinterpret_cast<const char*>(data), len);
 }
 void png_flush_mem(png_structp) {}
-std::string encode_png(const std::vector<uint8_t>& px, int w, int h, int color_type, int channels) {
+struct PngEncoding {
+  int depth = 8;
+  int interlace = PNG_INTERLACE_NONE;
+  std::vector<png_color> palette;
+  std::vector<png_byte> palette_alpha;
+  png_color_16* transparent = nullptr;
+};
+
+std::string encode_png(const std::vector<uint8_t>& px, int w, int h, int color_type, int channels, PngEncoding enc = {}) {
   std::string out;
   png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
   png_infop info = png_create_info_struct(png);
   png_set_write_fn(png, &out, png_write_mem, png_flush_mem);
-  png_set_IHDR(png, info, w, h, 8, color_type, PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+  png_set_IHDR(png, info, w, h, enc.depth, color_type, enc.interlace, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+  if (!enc.palette.empty()) png_set_PLTE(png, info, enc.palette.data(), static_cast<int>(enc.palette.size()));
+  if (!enc.palette_alpha.empty() || enc.transparent)
+    png_set_tRNS(png, info, enc.palette_alpha.data(), static_cast<int>(enc.palette_alpha.size()), enc.transparent);
   png_write_info(png, info);
-  for (int y = 0; y < h; ++y) png_write_row(png, const_cast<png_bytep>(px.data() + size_t(y) * w * channels));
+  const size_t stride = (size_t(w) * channels * enc.depth + 7) / 8;
+  std::vector<png_bytep> rows(h);
+  for (int y = 0; y < h; ++y) rows[y] = const_cast<png_bytep>(px.data() + y * stride);
+  png_write_image(png, rows.data());
   png_write_end(png, nullptr);
   png_destroy_write_struct(&png, &info);
   return out;
@@ -305,37 +319,172 @@ void test_urls_and_formats() {
   expect(code == "unsupported_image_format", "GIF refused");
 }
 
-void test_decoders() {
-  const int w = 7, h = 5;
-  std::vector<uint8_t> rgba(size_t(w) * h * 4), rgb(size_t(w) * h * 3);
-  for (int i = 0; i < w * h; ++i)
-    for (int c = 0; c < 4; ++c) {
-      rgba[i * 4 + c] = uint8_t((i * 37 + c * 91) & 0xff);
-      if (c < 3) rgb[i * 3 + c] = rgba[i * 4 + c];
+constexpr int kAlphaW = 7, kAlphaH = 5;
+using Rgb = std::array<uint8_t, 3>;
+using Rgba = std::array<uint8_t, 4>;
+constexpr std::array<Rgba, 3> kAlphaPixels = {{{13, 61, 94, 0}, {20, 80, 140, 128}, {27, 149, 211, 255}}};
+constexpr std::array<png_color, 3> kPalette = {{{13, 61, 94}, {20, 80, 140}, {27, 149, 211}}};
+
+size_t alpha_sample(size_t pixel) {
+  // Adjacent rows start at different samples, so a misplaced Adam7 row changes the expected pixels.
+  return pixel % kAlphaPixels.size();
+}
+
+std::vector<uint8_t> alpha_raster(int channels, int depth = 8) {
+  std::vector<uint8_t> px;
+  for (size_t i = 0; i < kAlphaW * kAlphaH; ++i) {
+    const auto& sample = kAlphaPixels[alpha_sample(i)];
+    for (int c = 0; c < channels; ++c) {
+      const uint8_t value = channels == 2 && c == 1 ? sample[3] : sample[c];
+      px.push_back(value);
+      if (depth == 16) px.push_back(value);  // v * 257 has the same normalized value at either depth.
     }
-  // PNG RGBA: alpha dropped, not composited.
-  DecodedImage a = decode_image(encode_png(rgba, w, h, PNG_COLOR_TYPE_RGB_ALPHA, 4));
-  expect(a.width == w && a.height == h && a.rgb == rgb, "PNG RGBA decodes to its RGB, alpha dropped");
-  // PNG grey: replicated.
-  std::vector<uint8_t> grey(size_t(w) * h);
-  for (int i = 0; i < w * h; ++i) grey[i] = uint8_t(i * 7);
-  DecodedImage g = decode_image(encode_png(grey, w, h, PNG_COLOR_TYPE_GRAY, 1));
-  bool ok = g.rgb.size() == size_t(w) * h * 3;
-  for (int i = 0; ok && i < w * h; ++i) ok = g.rgb[i * 3] == grey[i] && g.rgb[i * 3 + 1] == grey[i] && g.rgb[i * 3 + 2] == grey[i];
-  expect(ok, "PNG grey decodes to grey RGB");
-  // WebP lossless with alpha.
+  }
+  return px;
+}
+
+std::string rgb_text(const Rgb& rgb) {
+  return std::to_string(rgb[0]) + "," + std::to_string(rgb[1]) + "," + std::to_string(rgb[2]);
+}
+
+void check_pixels(const std::string& name, const std::string& bytes, const std::vector<Rgb>& want,
+                  const std::array<int, 3>& tolerance = {}) {
+  const DecodedImage decoded = decode_image(bytes);
+  const bool shape = decoded.width == kAlphaW && decoded.height == kAlphaH && decoded.rgb.size() == kAlphaW * kAlphaH * 3;
+  expect(shape, name + " dimensions and RGB size");
+  if (!shape) return;
+  const int before = failures;
+  for (size_t sample = 0; sample < kAlphaPixels.size(); ++sample) {
+    for (size_t i = sample; i < kAlphaW * kAlphaH; i += kAlphaPixels.size()) {
+      const Rgb got = {decoded.rgb[i * 3], decoded.rgb[i * 3 + 1], decoded.rgb[i * 3 + 2]};
+      const Rgb& expected = want[i % want.size()];
+      int worst = 0;
+      for (size_t c = 0; c < got.size(); ++c) worst = std::max(worst, std::abs(int(got[c]) - int(expected[c])));
+      if (worst <= tolerance[sample]) continue;
+      expect(false, name + " RGB sample " + std::to_string(sample) + " at pixel " + std::to_string(i) +
+                        " got " + rgb_text(got) + ", want " + rgb_text(expected) +
+                        " (tolerance " + std::to_string(tolerance[sample]) + ")");
+      break;
+    }
+  }
+  if (failures == before) std::printf("PASS: %s pixels match\n", name.c_str());
+}
+
+std::string encode_alpha_webp(bool lossless) {
+  const std::vector<uint8_t> rgba = alpha_raster(4);
+  WebPConfig cfg;
+  WebPPicture pic;
+  if (!WebPConfigInit(&cfg) || !WebPPictureInit(&pic)) return {};
+  cfg.lossless = lossless;
+  cfg.exact = 1;  // Preserve the deliberately nonwhite RGB under alpha zero in VP8L.
+  pic.use_argb = lossless;
+  pic.width = kAlphaW;
+  pic.height = kAlphaH;
+  WebPMemoryWriter writer;
+  WebPMemoryWriterInit(&writer);
+  pic.writer = WebPMemoryWrite;
+  pic.custom_ptr = &writer;
+  std::string bytes;
+  if (WebPPictureImportRGBA(&pic, rgba.data(), kAlphaW * 4) && WebPEncode(&cfg, &pic))
+    bytes.assign(reinterpret_cast<const char*>(writer.mem), writer.size);
+  WebPPictureFree(&pic);
+  WebPMemoryWriterClear(&writer);
+  return bytes;
+}
+
+uint8_t on_white(uint8_t value, uint8_t alpha) {
+  // Straight alpha on white, in sample space, rounded to the nearest 8-bit level.
+  return uint8_t((value * alpha + 255 * (255 - alpha) + 127) / 255);
+}
+
+void test_alpha_decoders() {
+  const std::vector<Rgb> white = {{255, 255, 255}, {137, 167, 197}, {27, 149, 211}};
+  const std::vector<Rgb> white_gray = {{255, 255, 255}, {137, 137, 137}, {27, 27, 27}};
+  // At alpha 128, round (128 * sample + 127 * 255) / 255 to the nearest integer, allowing one level.
+  const std::array<int, 3> rounded = {0, 1, 0};
+  const auto rgba = alpha_raster(4);
+  check_pixels("PNG RGBA", encode_png(rgba, kAlphaW, kAlphaH, PNG_COLOR_TYPE_RGB_ALPHA, 4), white, rounded);
+  check_pixels("PNG gray+alpha", encode_png(alpha_raster(2), kAlphaW, kAlphaH, PNG_COLOR_TYPE_GRAY_ALPHA, 2), white_gray, rounded);
+  check_pixels("PNG 16-bit RGBA", encode_png(alpha_raster(4, 16), kAlphaW, kAlphaH, PNG_COLOR_TYPE_RGB_ALPHA, 4, {.depth = 16}),
+               white, rounded);
+  check_pixels("PNG Adam7 RGBA", encode_png(rgba, kAlphaW, kAlphaH, PNG_COLOR_TYPE_RGB_ALPHA, 4, {.interlace = PNG_INTERLACE_ADAM7}),
+               white, rounded);
+
+  std::vector<uint8_t> indices;
+  for (size_t i = 0; i < kAlphaW * kAlphaH; ++i) indices.push_back(uint8_t(alpha_sample(i)));
+  check_pixels("PNG palette tRNS", encode_png(indices, kAlphaW, kAlphaH, PNG_COLOR_TYPE_PALETTE, 1,
+                                             {.palette = {kPalette.begin(), kPalette.end()}, .palette_alpha = {0, 128}}),
+               white, rounded);
+  png_color_16 key{.red = 13, .green = 61, .blue = 94, .gray = 13};
+  check_pixels("PNG RGB tRNS", encode_png(alpha_raster(3), kAlphaW, kAlphaH, PNG_COLOR_TYPE_RGB, 3, {.transparent = &key}),
+               {{255, 255, 255}, {20, 80, 140}, {27, 149, 211}});
+  check_pixels("PNG gray tRNS", encode_png(alpha_raster(1), kAlphaW, kAlphaH, PNG_COLOR_TYPE_GRAY, 1, {.transparent = &key}),
+               {{255, 255, 255}, {20, 20, 20}, {27, 27, 27}});
+
+  for (bool lossless : {true, false}) {
+    const std::string name = lossless ? "WebP lossless alpha" : "WebP lossy alpha";
+    const std::string bytes = encode_alpha_webp(lossless);
+    std::array<uint8_t, kAlphaW * kAlphaH * 4> raw{};
+    const auto* data = reinterpret_cast<const uint8_t*>(bytes.data());
+    WebPBitstreamFeatures features{};
+    const bool encoded = WebPGetFeatures(data, bytes.size(), &features) == VP8_STATUS_OK &&
+                         features.has_alpha && features.format == (lossless ? 2 : 1) &&
+                         WebPDecodeRGBAInto(data, bytes.size(), raw.data(), raw.size(), kAlphaW * 4);
+    expect(encoded, name + " fixture has the expected format and decodes as RGBA");
+    if (!encoded) continue;
+    bool correct = true;
+    for (size_t i = 0; i < kAlphaW * kAlphaH; ++i) {
+      const Rgba& sample = kAlphaPixels[alpha_sample(i)];
+      correct = correct && raw[i * 4 + 3] == sample[3];
+      if (lossless)
+        for (size_t c = 0; c < 3; ++c) correct = correct && raw[i * 4 + c] == sample[c];
+    }
+    expect(correct, name + " fixture keeps alpha and lossless hidden RGB");
+    if (!correct) continue;
+    if (lossless) {
+      check_pixels(name, bytes, white, rounded);
+      continue;
+    }
+    // VP8 has spatially varying RGB loss. Compare every position with its straight RGB after compression.
+    std::vector<Rgb> want(kAlphaW * kAlphaH);
+    for (size_t i = 0; i < want.size(); ++i)
+      for (size_t c = 0; c < want[i].size(); ++c) want[i][c] = on_white(raw[i * 4 + c], raw[i * 4 + 3]);
+    check_pixels(name, bytes, want, rounded);
+  }
+}
+
+void test_opaque_decoders() {
+  const auto rgb = alpha_raster(3);
+  const std::vector<Rgb> colours = {{13, 61, 94}, {20, 80, 140}, {27, 149, 211}};
+  check_pixels("opaque PNG RGB", encode_png(rgb, kAlphaW, kAlphaH, PNG_COLOR_TYPE_RGB, 3), colours);
+  check_pixels("opaque PNG gray", encode_png(alpha_raster(1), kAlphaW, kAlphaH, PNG_COLOR_TYPE_GRAY, 1),
+               {{13, 13, 13}, {20, 20, 20}, {27, 27, 27}});
+  check_pixels("opaque PNG 16-bit RGB", encode_png(alpha_raster(3, 16), kAlphaW, kAlphaH, PNG_COLOR_TYPE_RGB, 3, {.depth = 16}),
+               colours);
+  check_pixels("opaque PNG Adam7 RGB", encode_png(rgb, kAlphaW, kAlphaH, PNG_COLOR_TYPE_RGB, 3, {.interlace = PNG_INTERLACE_ADAM7}),
+               colours);
+  std::vector<uint8_t> indices;
+  for (size_t i = 0; i < kAlphaW * kAlphaH; ++i) indices.push_back(uint8_t(alpha_sample(i)));
+  check_pixels("opaque PNG palette", encode_png(indices, kAlphaW, kAlphaH, PNG_COLOR_TYPE_PALETTE, 1,
+                                               {.palette = {kPalette.begin(), kPalette.end()}}), colours);
+
   uint8_t* out = nullptr;
-  const size_t n = WebPEncodeLosslessRGBA(rgba.data(), w, h, w * 4, &out);
-  DecodedImage wp = decode_image(std::string(reinterpret_cast<char*>(out), n));
+  const size_t n = WebPEncodeLosslessRGB(rgb.data(), kAlphaW, kAlphaH, kAlphaW * 3, &out);
+  expect(n != 0, "opaque WebP fixture encodes");
+  if (n != 0) check_pixels("opaque WebP lossless", std::string(reinterpret_cast<char*>(out), n), colours);
   WebPFree(out);
-  expect(wp.width == w && wp.height == h && wp.rgb == rgb, "WebP lossless decodes exactly, alpha dropped");
-  // JPEG (CPU decoder; the GPU one needs a device): the size and a plausible picture.
+
+  // The existing CPU JPEG control keeps its bound for the lossy grayscale gradient.
   std::vector<uint8_t> big(size_t(64) * 48 * 3);
   for (size_t i = 0; i < big.size(); ++i) big[i] = uint8_t((i / 3) % 64 * 4);
-  DecodedImage j = decode_jpeg_cpu(encode_jpeg(big, 64, 48));
+  const DecodedImage j = decode_image(encode_jpeg(big, 64, 48));
+  const bool shape = j.width == 64 && j.height == 48 && j.rgb.size() == big.size();
+  expect(shape, "JPEG dimensions and RGB size");
+  if (!shape) return;
   int worst = 0;
   for (size_t i = 0; i < big.size(); ++i) worst = std::max(worst, std::abs(int(j.rgb[i]) - int(big[i])));
-  expect(j.width == 64 && j.height == 48 && worst < 40, "JPEG decodes (worst " + std::to_string(worst) + ")");
+  expect(worst < 40, "JPEG decodes (worst " + std::to_string(worst) + ")");
+  if (worst < 40) std::printf("PASS: opaque JPEG (worst %d)\n", worst);
 }
 
 // ---- A picture's size as its header claims it. The files below are small and valid but for the size fields. ----
@@ -1339,8 +1488,23 @@ void test_rope_rows() {
 
 int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
 #ifdef RAGON_TEST_PICTURES
-  expect(mac_returns_freed_blocks(argv), "macOS takes back what this program frees");  // may start the program again
+  // May start the program again with the same arguments, so it comes before they are read.
+  expect(mac_returns_freed_blocks(argv), "macOS takes back what this program frees");
+  if (argc == 2 && (std::strcmp(argv[1], "--decoder-controls") == 0 || std::strcmp(argv[1], "--decoders") == 0)) {
+    set_jpeg_decoder(JpegDecoder::Cpu);
+    test_opaque_decoders();
+    if (std::strcmp(argv[1], "--decoders") == 0) test_alpha_decoders();
+    return failures ? 1 : 0;
+  }
 #endif
+  if (argc != 1) {
+    std::fprintf(stderr, "vision_input: unknown test selection\n");
+    return 1;
+  }
+#ifdef RAGON_VISION_DECODERS_ONLY
+  std::fprintf(stderr, "vision_input: select --decoders or --decoder-controls\n");
+  return 1;
+#else
   for (const char* backend : {"HIP", "Metal"}) test_backend_without_vision(backend);
 #ifdef RAGON_TEST_PICTURES
   test_nvjpeg_takes();
@@ -1349,7 +1513,8 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
   set_jpeg_decoder(JpegDecoder::Cpu);
   test_smart_resize();
   test_urls_and_formats();
-  test_decoders();
+  test_opaque_decoders();
+  test_alpha_decoders();
   test_decoding_fits_its_room();
   test_webp_code_tables();
   test_resize();
@@ -1366,4 +1531,5 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
 #endif
   std::printf(failures ? "VISION INPUT TESTS FAILED (%d)\n" : "all vision input tests passed\n", failures);
   return failures ? 1 : 0;
+#endif
 }
