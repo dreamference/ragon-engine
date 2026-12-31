@@ -171,7 +171,9 @@ gpu paged_head_major
 host pairing
 host pick_room
 host plan_accept
+host plan_bad_row
 host plan_costs
+host plan_empty_mask
 host plan_rider
 gpu prefill
 gpu prefill_hip hip

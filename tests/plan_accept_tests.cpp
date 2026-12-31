@@ -2,6 +2,8 @@
 // src/core/speculate.cpp by tests/route_text.py) and logits given here; no GPU.
 //   plan_accept_tests          a penalised request ends as the plain sampler ends it, token by token: the same tokens, or
 //                              the same error after the same tokens. A bad row it never reaches changes nothing.
+//   plan_accept_tests empty    so does a request without a penalty whose grammar allows no token at a row.
+//   plan_accept_tests bad      a value that is not finite is never taken for such a row.
 //   plan_accept_tests rider    a request that takes one row of a batch counts its output only when it has a penalty.
 //   plan_accept_tests costs    a request without a penalty takes no memory beyond what its rows need.
 #include <algorithm>
@@ -127,6 +129,31 @@ const std::vector<Case> kCases{
      {15, 0, 0, 15, 15}, {-1, 0, 1, 0, 3}, "", 2},
 };
 
+// Without a penalty a row's best token is its highest one. A mask's bit 4 is past the vocabulary: no token.
+const std::vector<Row> kChain{{0, 9, 8, 0}, {0, 0, 9, 8}, {0, 0, 0, 9}}, kOff{{0, 8, 0, 9}, {0, 0, 9, 8}, {0, 0, 0, 9}};
+const std::vector<Row> kTree{{0, 8, 0, 9}, {}, {}, {0, 9, 0, 8}, {0, 0, 9, 0}}, kStem{{0, 9, 0, 8}, {0, 0, 9, 0}, {}, {}, {}};
+const std::vector<Case> kEmpty{
+    {"no penalty, healthy", {0, 1, 2}, kChain, {15, 15, 7}, {}, "", 2},
+    {"no penalty, nothing is allowed", {0, 1, 2}, kChain, {0, 15, 15}, {}, "grammar", 0},
+    {"no penalty, only ids past the vocabulary are allowed", {0, 1, 2}, kChain, {16, 15, 15}, {}, "grammar", 0},
+    {"no penalty, nothing is allowed after a draft", {0, 1, 2}, kChain, {15, 0, 15}, {}, "grammar", 1},
+    {"no penalty, nothing is allowed after the last draft", {0, 1, 2}, kChain, {15, 15, 0}, {}, "grammar", 2},
+    {"no penalty, nothing is allowed in a row never reached", {0, 1, 2}, kOff, {15, 0, 15}, {}, "", 0},
+    {"no penalty, a tree, nothing is allowed", {0, 1, 2, 3, 1}, kTree, {0, 15, 15, 15, 15}, {-1, 0, 1, 0, 3}, "grammar", 0},
+    {"no penalty, nothing is allowed on the tree's chain", {0, 1, 2, 3, 1}, kStem, {15, 0, 15, 15, 15}, {-1, 0, 1, 0, 3}, "grammar", 1},
+    {"no penalty, nothing is allowed on a branch", {0, 1, 2, 3, 1}, kTree, {15, 15, 15, 15, 0}, {-1, 0, 1, 0, 3}, "grammar", 2},
+    {"no penalty, nothing is allowed on another branch", {0, 1, 2, 3, 1}, kTree, {15, 0, 0, 15, 15}, {-1, 0, 1, 0, 3}, "", 2},
+};
+// The device skips a NaN, so a row whose allowed tokens are all NaN lists what a row that allows nothing lists.
+const std::vector<Case> kBad{
+    {"no penalty, every allowed value is NaN", {0, 1, 2}, {{0, 9, kNan, 0}, {0, 0, 9, 8}, {0, 0, 0, 9}}, {4, 15, 15}, {}, "logits", 0},
+    {"no penalty, every allowed value is NaN after a draft", {0, 1, 2}, {{0, 9, 8, 0}, {0, 0, kNan, 8}, {0, 0, 0, 9}}, {15, 4, 15}, {}, "logits", 1},
+    {"no penalty, an allowed value is infinite", {0, 1, 2}, {{0, 9, kInf, 0}, {0, 0, 9, 8}, {0, 0, 0, 9}}, {15, 15, 15}, {}, "logits", 0},
+    {"no penalty, NaN where nothing is allowed", {0, 1, 2}, {{0, 9, kNan, 0}, {0, 0, 9, 8}, {0, 0, 0, 9}}, {0, 15, 15}, {}, "logits", 0},
+    {"no penalty, every allowed value on a branch is NaN", {0, 1, 2, 3, 1}, {{0, 8, 0, 9}, {}, {}, {0, 9, 0, 8}, {0, 0, kNan, 0}},
+     {15, 15, 15, 15, 4}, {-1, 0, 1, 0, 3}, "logits", 2},
+};
+
 struct Ended {
   std::vector<int> kept;  // the drafts written
   int next = -1;          // the token after them
@@ -174,10 +201,10 @@ Ended plain(const Case& c, const SamplingParams& p) {
   }
 }
 
-// The same through the engine's plan, given each row's best token as the device lists it: a NaN is skipped, and a row
-// that allows nothing holds the filler. A step may end at a draft it could have gone past; the next one then starts at
+// The same through the engine's plan, given each row's best tokens as the device lists them: a NaN is skipped, and the
+// filler stands where a row allows no more. `beside`: another request's row comes first in the pass. A step may end at a draft it could have gone past; the next one then starts at
 // that draft's row. A step that ends the request may keep no draft: nobody would be sent it.
-Ended drafted(const Case& c, const SamplingParams& p, bool lookup) {
+Ended drafted(const Case& c, const SamplingParams& p, bool lookup, bool beside) {
   Ended e;
   Session s{.history = {3, 3, 3}, .prompt_len = 3};
   std::vector<int> tokens = c.tokens, parent = c.parent;
@@ -185,17 +212,26 @@ Ended drafted(const Case& c, const SamplingParams& p, bool lookup) {
   std::vector<int32_t> masks = c.masks;
   for (int at = 0;;) {  // the row of the case that this step starts at
     const int rows = int(tokens.size());
-    std::vector<float> vals(rows);
-    std::vector<int> ids(rows);
-    for (int r = 0; r < rows; ++r) {
-      vals[r] = -FLT_MAX, ids[r] = INT_MAX;
-      for (int t = 0; t < V; ++t)
-        if ((masks.empty() || mask_allows(&masks[r], t)) && logits[r][t] > vals[r]) vals[r] = logits[r][t], ids[r] = t;
-    }
-    Engine engine{.model_ = &model, .draft_ = &drafter, .logits_dev_ = logits[0].data(), .mask_pin_ = masks.data()};
+    const int K = p.temperature <= 0.f ? 1 : V;
+    std::vector<float> vals(rows * K, -FLT_MAX);
+    std::vector<int> ids(rows * K, INT_MAX);
+    for (int r = 0; r < rows; ++r)
+      for (int k = 0; k < K; ++k)
+        for (int t = 0; t < V; ++t) {
+          const auto row = ids.begin() + r * K;
+          if ((masks.empty() || mask_allows(&masks[r], t)) && logits[r][t] > vals[r * K + k] &&
+              std::find(row, row + k, t) == row + k)
+            vals[r * K + k] = logits[r][t], row[k] = t;
+        }
+    std::vector<Row> pass(beside, Row{0, 0, 0, 0});
+    pass.insert(pass.end(), logits.begin(), logits.end());
+    std::vector<int32_t> pins(beside, 15);
+    pins.insert(pins.end(), masks.begin(), masks.end());
+    Engine engine{.model_ = &model, .draft_ = &drafter, .logits_dev_ = pass[0].data(), .mask_pin_ = pins.data()};
     Engine::StepPlan sp;
     sp.s = &s, sp.p = &p, sp.anchor = tokens[0], sp.greedy = p.temperature <= 0.f, sp.use_lookup = lookup;
-    sp.rows = tokens, sp.V = rows, sp.K = 1;
+    sp.rows = tokens, sp.V = rows, sp.K = K;
+    if (beside) sp.row0 = 1, sp.mask = pins.data() + 1;
     sp.masked = !masks.empty();
     sp.tree = !parent.empty();
     sp.E = sp.cut = sp.tree ? 2 : rows - 1;
@@ -209,9 +245,12 @@ Ended drafted(const Case& c, const SamplingParams& p, bool lookup) {
     e.error = error_of([&] { engine.plan_accept(sp, vals.data(), ids.data()); });
     if (!e.error.empty()) {
       if (sp.accepted) e.error += " with a draft nobody was sent";
+      if (e.error == "grammar" && sp.tree && sp.path != std::vector{0}) e.error += " without its anchor's row";
       return e;
     }
     s.history.push_back(tokens[0]);
+    if (sp.tree && int(sp.path.size()) != sp.accepted + 1) e.error = "a path past the accepted drafts";
+    if (!e.error.empty()) return e;
     int last = at;
     for (int j = 1; j <= sp.accepted; ++j) {
       last = sp.tree ? sp.path.at(j) : j;
@@ -232,28 +271,29 @@ Ended drafted(const Case& c, const SamplingParams& p, bool lookup) {
   }
 }
 
-bool ends_as_plain() {
+bool ends_as_plain(const std::vector<Case>& cases, float presence) {
   bool ok = true;
-  for (const Case& c : kCases)
+  for (const Case& c : cases)
     for (const bool greedy : {true, false}) {
       // One candidate is left to draw from, so a sampled answer is the greedy one, by the sampled rules.
-      const SamplingParams p{.temperature = greedy ? 0.f : 1.f, .top_k = 1, .top_p = 1.f, .presence_penalty = 5.f};
+      const SamplingParams p{.temperature = greedy ? 0.f : 1.f, .top_k = 1, .top_p = 1.f, .presence_penalty = presence};
       const Ended want = plain(c, p);
       if (want.error != c.error || want.kept.size() != c.kept) {
         std::printf("%s: the plain sampler gives %s\n", c.name, show(want).c_str());
         std::abort();
       }
-      for (const bool lookup : {false, true}) {
-        if (lookup && !c.parent.empty()) continue;  // a looked-up text is a chain
-        const Ended got = drafted(c, p, lookup);
-        Ended expected = want;
-        // These nonfinite fixtures fail in the first speculative step, before any prefix can be emitted.
-        if (expected.error == "logits") expected.kept.clear();
-        std::printf("%s, %s%s: %s, expected %s, plain %s: %s\n", c.name, greedy ? "greedy" : "sampled",
-                    lookup ? ", looked up" : "", show(got).c_str(), show(expected).c_str(), show(want).c_str(),
-                    got == expected ? "ok" : "FAIL");
-        ok &= got == expected;
-      }
+      Ended expected = want;
+      // These nonfinite fixtures fail in the first speculative step, before any prefix can be emitted.
+      if (expected.error == "logits") expected.kept.clear();
+      for (const bool lookup : {false, true})
+        for (const bool beside : {false, true}) {
+          if (lookup && !c.parent.empty()) continue;  // a looked-up text is a chain
+          const Ended got = drafted(c, p, lookup, beside);
+          std::printf("%s, %s%s%s: %s, expected %s, plain %s: %s\n", c.name, greedy ? "greedy" : "sampled",
+                      lookup ? ", looked up" : "", beside ? ", beside another" : "", show(got).c_str(),
+                      show(expected).c_str(), show(want).c_str(), got == expected ? "ok" : "FAIL");
+          ok &= got == expected;
+        }
     }
   return ok;
 }
@@ -351,5 +391,11 @@ bool costs() {
 
 int main(int argc, char** argv) {
   const std::string_view part = argc > 1 ? argv[1] : "";
-  return (part == "rider" ? stand::rider() : part == "costs" ? stand::costs() : stand::ends_as_plain()) ? 0 : 1;
+  return (part == "rider"   ? stand::rider()
+          : part == "costs" ? stand::costs()
+          : part == "empty" ? stand::ends_as_plain(stand::kEmpty, 0.f)
+          : part == "bad"   ? stand::ends_as_plain(stand::kBad, 0.f)
+                            : stand::ends_as_plain(stand::kCases, 5.f))
+             ? 0
+             : 1;
 }

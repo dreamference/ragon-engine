@@ -511,6 +511,8 @@ target_include_directories(ragon-plan-accept-tests PRIVATE src)
 add_spec_text(ragon-plan-accept-tests spec_plan.hpp spec_ride.hpp)
 target_compile_definitions(ragon-plan-accept-tests PRIVATE RAGON_BACKEND_METAL)
 add_test(NAME plan_accept COMMAND ragon-plan-accept-tests)
+add_test(NAME plan_empty_mask COMMAND ragon-plan-accept-tests empty)
+add_test(NAME plan_bad_row COMMAND ragon-plan-accept-tests bad)
 add_test(NAME plan_rider COMMAND ragon-plan-accept-tests rider)
 add_test(NAME plan_costs COMMAND ragon-plan-accept-tests costs)
 if(NOT WIN32)
@@ -925,7 +927,7 @@ if(TARGET ragon-serve)
   set_tests_properties(tiny_kv_pool PROPERTIES LABELS validate TIMEOUT 240 RUN_SERIAL TRUE)
   add_test(NAME tiny_drafter COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
            ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_drafter.py)
-  set_tests_properties(tiny_drafter PROPERTIES LABELS validate TIMEOUT 240)
+  set_tests_properties(tiny_drafter PROPERTIES LABELS validate TIMEOUT 300)
   add_test(NAME tiny_tokenizer COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
            RAGON_TOKENIZE_BIN=$<TARGET_FILE:ragon-tokenize> RAGON_TEMPLATE_BIN=$<TARGET_FILE:ragon-template>
            ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_tokenizer.py)

@@ -166,15 +166,15 @@ def unwritable(tmp_path_factory):
     return path
 
 
-def dead_end(client, value: str, beside: bool) -> dict:
-    """What a penalised request leaves behind whose grammar ends in a value that cannot be written, and what a request
+def dead_end(client, value: str, beside: bool, penalty: float) -> dict:
+    """What a request leaves behind whose grammar ends in a value that cannot be written, and what a request
     decoded beside it writes."""
     long = {"model": client.model, "prompt": cases()["runs-0"][0], "max_tokens": 400, "temperature": 0,
             "repetition_detection": False, "ignore_eos": True}
     text = cases()["runs-1"][0]
     schema = {"type": "object", "additionalProperties": False, "required": ["a"], "properties": {"a": {"const": value}}}
     ask = {"model": client.model, "prompt": text, "max_tokens": 200, "temperature": 0, "repetition_detection": False,
-           "presence_penalty": 20,
+           "presence_penalty": penalty,
            "response_format": {"type": "json_schema", "json_schema": {"name": "one", "schema": schema}}}
     alone = None if beside else client.post("/v1/completions", long)
     status, answer = client.request("/v1/completions", ask)
@@ -196,18 +196,19 @@ def dead_end(client, value: str, beside: bool) -> dict:
             "beside": other, "nonfinite": float(nonfinite)}
 
 
+@pytest.mark.parametrize("penalty", [20, 0])
 @pytest.mark.parametrize("value", ["Z", "ABCZ"])  # the drafter proposes the A, B and C, so the dead end follows a draft
 @pytest.mark.parametrize("at_once", [1, 2])
 @pytest.mark.parametrize("flags", [[], ["--tree", 0], ["--lookup", 2]], ids=["tree", "chain", "lookup"])
-def test_a_grammar_that_allows_no_token_ends_as_without_a_drafter(unwritable, flags, at_once, value):
+def test_a_grammar_that_allows_no_token_ends_as_without_a_drafter(unwritable, flags, at_once, value, penalty):
     with serve(unwritable, *FLAGS) as client:
-        plain = dead_end(client, value, False)
+        plain = dead_end(client, value, False, penalty)
     assert plain["written"].endswith('"' + value[:-1]) and plain["nonfinite"] == 0, plain
     assert len(plain["errors"]) == 1 and "allows no token" in plain["errors"][0], plain
     assert plain["cached"] >= LENGTH, plain
     with serve(unwritable, "--sessions", 2, "--batch", at_once, *FLAGS[4:], "--draft", unwritable / "drafter", *DRAFT,
                *flags) as client:
-        assert dead_end(client, value, at_once > 1) == plain
+        assert dead_end(client, value, at_once > 1, penalty) == plain
         stats = client.request("/spec_stats")[1]
     assert stats["drafted"] > stats["accepted"] > 0 and (stats["batched_steps"] > 0) == (at_once > 1), stats
 
