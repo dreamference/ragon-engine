@@ -86,6 +86,41 @@ def test_tokenize_answers_without_running(server):
         assert server.request(TOKENIZE, body)[0] == status
 
 
+def models_named(value):
+    """Every `model` in an answer's body or in one event's data."""
+    if isinstance(value, list):
+        return [name for item in value for name in models_named(item)]
+    if not isinstance(value, dict):
+        return []
+    return ([value["model"]] if "model" in value else []) + models_named(list(value.values()))
+
+
+@pytest.mark.parametrize("asked", ["omitted", "empty", "served", "unknown", "other case"])
+@pytest.mark.parametrize("path, body", [
+    (CHAT, {"messages": [USER], "max_tokens": 4}),
+    (CHAT, {"messages": [USER], "max_tokens": 4, "n": 2}),
+    ("/v1/completions", {"prompt": "OK", "max_tokens": 4}),
+    ("/v1/completions", {"prompt": "OK", "max_tokens": 4, "n": 2}),
+    ("/v1/responses", {"input": "Reply.", "max_output_tokens": 4}),
+], ids=["chat", "chat-n2", "completions", "completions-n2", "responses"])
+def test_every_answer_names_the_served_model(server, path, body, asked):
+    """A plain name is not refused, and the answer names the model that ran, not the request's text."""
+    name = {"empty": "", "served": server.model, "unknown": "made-up-model", "other case": server.model.upper()}
+    body = body if asked == "omitted" else {**body, "model": name[asked]}
+    assert models_named(server.post(path, body)) == [server.model]
+    usage = {} if path == "/v1/responses" else {"stream_options": {"include_usage": True}}
+    status, events = server.stream(path, {**body, **usage, "stream": True})
+    assert status == 200
+    data = [event["data"] for event in events if event["data"] != "[DONE]"]
+    if path == "/v1/responses":  # its first and last events hold the response object
+        ends = [event["type"] for event in data if models_named(event)]
+        assert ends[0] == "response.created" and ends[-1] in ("response.completed", "response.incomplete"), ends
+    else:
+        assert all("model" in event for event in data)
+    names = models_named(data)
+    assert len(names) >= 2 and set(names) == {server.model}
+
+
 @pytest.mark.parametrize("stop, text, matched", [("K", "O", "K"), (["never", "K"], "O", "K"), (["OK", "O"], "", "O"),
                                                  (["never"], "OK", None), (None, "OK", None)])
 def test_matched_stop(server, stop, text, matched):
