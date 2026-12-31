@@ -864,6 +864,9 @@ OutputParser::CallEnd::Kind OutputParser::open_value_end(std::string_view rest, 
     if (rest[at++] != '>') return CallEnd::Quoted;
     next = take(kParameterOpen);
     if (next == CallEnd::Closed) {
+      at = rest.find_first_of("<>\r\n", at);
+      if (at == npos) return CallEnd::Open;
+      if (rest[at++] != '>') return CallEnd::Quoted;
       if (rest.find(kParameterClose, at) != npos) return CallEnd::Closed;
       // No value closes any more: the calls were all left open, if the answer stopped right after the end of one.
       const bool at_end = stopped && ends_with_tag(rest, kCallClose) && ends_with_tag(rest.substr(0, rest.rfind(kCallClose)), kFunctionClose);
