@@ -45,6 +45,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -205,6 +206,7 @@ struct Engine::StepPlan {
   int cut = 0;
   int32_t* mask = nullptr;
   std::vector<char> chain_filled;
+  std::optional<std::mt19937_64> undrawn;  // the session's random state before a sampled draft under an armed grammar
   size_t topk_at = 0;  // where its top K lands in vals_dev_ / pin_->topk_vals (verify_batch_launch)
   int topk_run = 1;    // the sequences from here on that share one top-K launch (0: inside another's run)
 };
@@ -1176,6 +1178,7 @@ void Engine::plan_walk(StepPlan& sp, int B, const int* cand, const float* scores
     w.masks = sp.mask ? sp.mask : mask_pin_;
     w.words = mask_words_;
   }
+  if (w.armed && !sp.greedy) sp.undrawn = sp.s->rng;  // plan_accept puts it back when the first row allows no token
   walk_chain(w, sp.s->rng);
   sp.chain_filled = std::move(w.filled);
   for (int e = 0; e < E; ++e) sp.rows[e + 1] = w.drafts[e];
@@ -1269,9 +1272,8 @@ void Engine::plan_accept(StepPlan& sp, const float* vals, const int* ids) {
   const int V = sp.V, K = sp.K, E = sp.E;
   if (sp.masked) {  // structured output: a masked row may hold fewer than K valid entries; drafts past the cut never count
     // A row that allows no token lists only the filler, as a row does whose allowed values are all NaN: its mask tells
-    // them apart. It then counts as one that allows the filler alone, which no draft equals, so a step that reaches the
-    // row takes the filler there, and a row not reached changes nothing.
-    constexpr int kFiller = 0x7fffffff;
+    // them apart. It then holds no entry (valid 0) and no draft equals its filler, so a step that reaches the row ends
+    // there with kNoToken, nothing drawn for it, and a row not reached changes nothing.
     const int vocab = model_->config().vocab;
     const int32_t* masks = sp.mask ? sp.mask : mask_pin_;
     const auto allows_none = [vocab](const int32_t* mask) {
@@ -1281,8 +1283,8 @@ void Engine::plan_accept(StepPlan& sp, const float* vals, const int* ids) {
     };
     std::vector<int> valid(V);
     for (int i = 0; i < V; ++i)
-      valid[i] = ids[size_t(i) * K] == kFiller && allows_none(masks + size_t(i) * mask_words_)
-                     ? 1
+      valid[i] = ids[size_t(i) * K] == kNoToken && allows_none(masks + size_t(i) * mask_words_)
+                     ? 0
                      : require_finite_topk_masked({vals + size_t(i) * K, size_t(K)}, {ids + size_t(i) * K, size_t(K)}, vocab);
     const int K16 = draft_->config().selector_top_k;
     if (sp.tree) {  // the tree under its masks: the rules of the unmasked tree, dead nodes never entered
@@ -1297,7 +1299,8 @@ void Engine::plan_accept(StepPlan& sp, const float* vals, const int* ids) {
           return qt;
         };
         std::vector<Dist> P(V);
-        for (int i = 0; i < V; ++i) P[i] = target_dist(vals + size_t(i) * K, ids + size_t(i) * K, valid[i], *sp.p);
+        for (int i = 0; i < V; ++i)
+          if (valid[i]) P[i] = target_dist(vals + size_t(i) * K, ids + size_t(i) * K, valid[i], *sp.p);
         sp.path = accept_tree_sampled(sp.tr, P, q_of, sp.s->rng, sp.next);
       }
       sp.accepted = static_cast<int>(sp.path.size()) - 1;
@@ -1316,17 +1319,19 @@ void Engine::plan_accept(StepPlan& sp, const float* vals, const int* ids) {
         return qt;
       };
       std::vector<Dist> P(sp.cut + 1);
-      for (int i = 0; i <= sp.cut; ++i) P[i] = target_dist(vals + size_t(i) * K, ids + size_t(i) * K, valid[i], *sp.p);
+      for (int i = 0; i <= sp.cut; ++i)
+        if (valid[i]) P[i] = target_dist(vals + size_t(i) * K, ids + size_t(i) * K, valid[i], *sp.p);
       const auto [acc, tok] =
           accept_sampled(P, std::vector<int>(sp.rows.begin() + 1, sp.rows.begin() + 1 + sp.cut), q_of, sp.s->rng);
       sp.accepted = acc;
       sp.next = tok;
     }
-    if (sp.next != kFiller) return;
+    if (sp.next != kNoToken) return;
     // The row reached allows no token. As with a penalty: after a draft the step ends with that draft as its next token,
     // and the next step meets the row as its first. There the plain sampler's own check of the whole row throws.
     const int reached = sp.tree ? sp.path.back() : sp.accepted;
     if (reached == 0) {
+      if (sp.undrawn) sp.s->rng = *sp.undrawn;  // a plain step throws before its draw
       std::vector<float> row(vocab);
       check(gpu::memcpy_sync(row.data(), logits_dev_ + size_t(sp.row0) * vocab, vocab * sizeof(float), gpu::kD2H),
             "refused row");

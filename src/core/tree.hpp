@@ -97,6 +97,10 @@ std::vector<int> accept_tree_sampled_rows(const DraftTree& t, const Rows& P,
   for (;;) {
     int x;
     const auto& row = P(u);
+    if (row.empty()) {
+      next = kNoToken;
+      return path;
+    }
     if (u < t.E && t.parent[u + 1] == u && t.live(u + 1)) {  // a chain row below its end: its child u + 1
       const int tok = t.token[u + 1];
       double pd = 0;

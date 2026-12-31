@@ -17,6 +17,10 @@ using Dist = std::vector<std::pair<int, double>>;  // (token, probability), prob
 // of sample_topk (temperature, top-k, top-p, min-p), as (token, probability) pairs.
 Dist target_dist(const float* vals, const int* ids, int K, const SamplingParams& p);
 
+// The token of a row that allows none (the device's top-K filler). Such a row's distribution is empty: the accept rules
+// end at it, with this token and without a draw.
+constexpr int kNoToken = 0x7fffffff;
+
 // Draws from a distribution (the last token if rounding leaves u above the total).
 int draw(const Dist& d, std::mt19937_64& rng);
 
@@ -36,6 +40,7 @@ std::pair<int, int> accept_sampled_rows(const Rows& P, const std::vector<int>& d
   for (int i = 0; i < E; ++i) {
     const int tok = drafts[i];
     const auto& row = P(i);
+    if (row.empty()) return {i, kNoToken};
     double pd = 0;
     for (const auto& [t, pr] : row)
       if (t == tok) pd = pr;
@@ -54,7 +59,8 @@ std::pair<int, int> accept_sampled_rows(const Rows& P, const std::vector<int>& d
     for (auto& [t, r] : R) r /= total;
     return {i, draw(R, rng)};
   }
-  return {E, draw(P(E), rng)};
+  const auto& row = P(E);
+  return {E, row.empty() ? kNoToken : draw(row, rng)};
 }
 inline std::pair<int, int> accept_sampled(const std::vector<Dist>& P, const std::vector<int>& drafts,
                                           const std::function<double(int, int)>& q, std::mt19937_64& rng) {
