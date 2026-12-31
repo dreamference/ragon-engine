@@ -17,7 +17,8 @@ from pathlib import Path
 PARTS = [("serve/main.cpp", "struct JobSink {")]
 FILES = {
     "spec_sampling.hpp": [("core/speculate.cpp", "bool Engine::can_speculate(")],
-    "spec_plan.hpp": [("core/speculate.cpp", start) for start in ("struct Engine::StepPlan {", "void Engine::plan_accept(",
+    "spec_plan.hpp": [("core/speculate.cpp", start) for start in ("struct Engine::StepPlan {", "void Engine::plan_walk(",
+                                                                  "void Engine::plan_fixed(", "void Engine::plan_accept(",
                                                                   "void Engine::plan_accept_penalized(",
                                                                   "std::vector<int> Engine::output_with(")],
     "spec_ride.hpp": [("core/speculate.cpp", "      if (sp.ride) {")],

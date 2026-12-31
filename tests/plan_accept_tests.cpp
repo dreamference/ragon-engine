@@ -1,8 +1,9 @@
-// What a drafting step decides for one request, on the engine's own text (plan_accept and a rider's draw, cut out of
+// What a drafting step decides for one request, on the engine's own text (its walks, plan_accept and a rider's draw, cut out of
 // src/core/speculate.cpp by tests/route_text.py) and logits given here; no GPU.
 //   plan_accept_tests          a penalised request ends as the plain sampler ends it, token by token: the same tokens, or
 //                              the same error after the same tokens. A bad row it never reaches changes nothing.
-//   plan_accept_tests empty    so does a request without a penalty whose grammar allows no token at a row.
+//   plan_accept_tests empty    so does a request without a penalty whose grammar allows no token at a row, and that row
+//                              takes nothing from the session's random state.
 //   plan_accept_tests bad      a value that is not finite is never taken for such a row.
 //   plan_accept_tests rider    a request that takes one row of a batch counts its output only when it has a penalty.
 //   plan_accept_tests costs    a request without a penalty takes no memory beyond what its rows need.
@@ -15,7 +16,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <new>
+#include <optional>
 #include <random>
 #include <span>
 #include <string>
@@ -28,6 +31,7 @@
 #include "core/penalty_rows.hpp"
 #include "core/sampling.hpp"
 #include "core/tree.hpp"
+#include "core/walk.hpp"
 
 static size_t calls = 0, bytes = 0;
 // Out of line: inlined, GCC 13 takes the pair for malloc with delete and warns at every use.
@@ -58,6 +62,9 @@ struct Session {
   std::vector<int> history;
   size_t prompt_len = 0;
   std::mt19937_64 rng{5336};
+  std::shared_ptr<TokenConstraint> constraint;
+  bool armed = true;
+  int arm_token = -1;
 };
 
 struct Engine {
@@ -80,6 +87,8 @@ struct Engine {
   int mask_words_ = 1;
   const Pinned* pin_ = nullptr;
 
+  void plan_walk(StepPlan& sp, int B, const int* cand, const float* scores);
+  void plan_fixed(StepPlan& sp);
   void plan_accept(StepPlan& sp, const float* vals, const int* ids);
   void plan_accept_penalized(StepPlan& sp);
   std::vector<int> output_with(const Session& s, int anchor) const;
@@ -108,6 +117,19 @@ struct Case {
   std::vector<int> parent;
   const char* error;  // what the plain sampler ends with, "" for a token
   size_t kept;        // the drafts it writes before that
+  int draws = 0;      // what the accept rules draw for those drafts when a row that allows nothing follows them
+};
+
+// The case's grammar along the drafted chain: after r drafts it allows what row r allows.
+struct Grammar : TokenConstraint {
+  std::vector<int32_t> masks;
+  size_t row = 0;
+  explicit Grammar(std::vector<int32_t> m) : masks(std::move(m)) {}
+  int words() const override { return 1; }
+  void fill(int32_t* mask) override { *mask = masks.at(row); }
+  bool accept(int) override { return ++row, true; }
+  void rollback(int n) override { row -= n; }
+  bool terminated() const override { return false; }
 };
 
 // Presence penalty 5, the output is 0: a row's best token is the best one after 0 and the tokens written since lose 5.
@@ -136,12 +158,13 @@ const std::vector<Case> kEmpty{
     {"no penalty, healthy", {0, 1, 2}, kChain, {15, 15, 7}, {}, "", 2},
     {"no penalty, nothing is allowed", {0, 1, 2}, kChain, {0, 15, 15}, {}, "grammar", 0},
     {"no penalty, only ids past the vocabulary are allowed", {0, 1, 2}, kChain, {16, 15, 15}, {}, "grammar", 0},
-    {"no penalty, nothing is allowed after a draft", {0, 1, 2}, kChain, {15, 0, 15}, {}, "grammar", 1},
-    {"no penalty, nothing is allowed after the last draft", {0, 1, 2}, kChain, {15, 15, 0}, {}, "grammar", 2},
+    {"no penalty, nothing is allowed after a draft", {0, 1, 2}, kChain, {15, 0, 15}, {}, "grammar", 1, 1},
+    {"no penalty, nothing is allowed after the last draft", {0, 1, 2}, kChain, {15, 15, 0}, {}, "grammar", 2, 2},
     {"no penalty, nothing is allowed in a row never reached", {0, 1, 2}, kOff, {15, 0, 15}, {}, "", 0},
     {"no penalty, a tree, nothing is allowed", {0, 1, 2, 3, 1}, kTree, {0, 15, 15, 15, 15}, {-1, 0, 1, 0, 3}, "grammar", 0},
-    {"no penalty, nothing is allowed on the tree's chain", {0, 1, 2, 3, 1}, kStem, {15, 0, 15, 15, 15}, {-1, 0, 1, 0, 3}, "grammar", 1},
-    {"no penalty, nothing is allowed on a branch", {0, 1, 2, 3, 1}, kTree, {15, 15, 15, 15, 0}, {-1, 0, 1, 0, 3}, "grammar", 2},
+    {"no penalty, nothing is allowed on the tree's chain", {0, 1, 2, 3, 1}, kStem, {15, 0, 15, 15, 15}, {-1, 0, 1, 0, 3}, "grammar", 1, 1},
+    // Three draws: the chain's draft is refused, another is drawn in its place, and row 3 draws the one after it.
+    {"no penalty, nothing is allowed on a branch", {0, 1, 2, 3, 1}, kTree, {15, 15, 15, 15, 0}, {-1, 0, 1, 0, 3}, "grammar", 2, 3},
     {"no penalty, nothing is allowed on another branch", {0, 1, 2, 3, 1}, kTree, {15, 0, 0, 15, 15}, {-1, 0, 1, 0, 3}, "", 2},
 };
 // The device skips a NaN, so a row whose allowed tokens are all NaN lists what a row that allows nothing lists.
@@ -202,8 +225,10 @@ Ended plain(const Case& c, const SamplingParams& p) {
 }
 
 // The same through the engine's plan, given each row's best tokens as the device lists them: a NaN is skipped, and the
-// filler stands where a row allows no more. `beside`: another request's row comes first in the pass. A step may end at a draft it could have gone past; the next one then starts at
-// that draft's row. A step that ends the request may keep no draft: nobody would be sent it.
+// filler stands where a row allows no more. `beside`: another request's row comes first in the pass. A step may end at a
+// draft it could have gone past; the next one then starts at that draft's row. A step that ends the request may keep no
+// draft: nobody would be sent it. The drafts are the drafter's only candidates, walked by the engine, which draws for
+// each when sampled; a looked-up text is walked without a draw.
 Ended drafted(const Case& c, const SamplingParams& p, bool lookup, bool beside) {
   Ended e;
   Session s{.history = {3, 3, 3}, .prompt_len = 3};
@@ -231,18 +256,28 @@ Ended drafted(const Case& c, const SamplingParams& p, bool lookup, bool beside) 
     Engine::StepPlan sp;
     sp.s = &s, sp.p = &p, sp.anchor = tokens[0], sp.greedy = p.temperature <= 0.f, sp.use_lookup = lookup;
     sp.rows = tokens, sp.V = rows, sp.K = K;
-    if (beside) sp.row0 = 1, sp.mask = pins.data() + 1;
-    sp.masked = !masks.empty();
     sp.tree = !parent.empty();
     sp.E = sp.cut = sp.tree ? 2 : rows - 1;
-    sp.cand.assign(tokens.begin() + 1, tokens.end());
-    sp.q.assign(rows - 1, {1.});
+    if (!masks.empty()) s.constraint = std::make_shared<Grammar>(masks);
+    const auto start = s.rng;
+    std::vector<int32_t> walked(rows);
+    const std::vector<float> scores(rows, 0.f);
+    sp.mask = walked.data();
+    if (lookup) engine.plan_fixed(sp);
+    else engine.plan_walk(sp, sp.E + 1, tokens.data() + 1, scores.data());
+    auto drawn = s.rng;
+    sp.rows = tokens;  // the tree's other rows too
+    sp.mask = nullptr;
+    if (beside) sp.row0 = 1, sp.mask = pins.data() + 1;
     if (sp.tree) {
       sp.tr.E = sp.E, sp.tr.parent = parent, sp.tr.token = tokens;
       sp.tr.children.resize(rows);
       for (int r = 1; r < rows; ++r) sp.tr.children[parent[r]].push_back(r);
     }
     e.error = error_of([&] { engine.plan_accept(sp, vals.data(), ids.data()); });
+    // The row that allows nothing takes no draw. A penalised request's refusal keeps its draft's draws: not judged here.
+    const bool judged = !penalizes(p) && std::string_view(c.error) == "grammar";
+    if (judged && e.error == "grammar" && s.rng != start) e.error += " with the random state moved";
     if (!e.error.empty()) {
       if (sp.accepted) e.error += " with a draft nobody was sent";
       if (e.error == "grammar" && sp.tree && sp.path != std::vector{0}) e.error += " without its anchor's row";
@@ -250,6 +285,8 @@ Ended drafted(const Case& c, const SamplingParams& p, bool lookup, bool beside) 
     }
     s.history.push_back(tokens[0]);
     if (sp.tree && int(sp.path.size()) != sp.accepted + 1) e.error = "a path past the accepted drafts";
+    drawn.discard(p.temperature > 0.f ? c.draws : 0);
+    if (judged && s.rng != drawn) e.error = "a draw for the row that allows nothing";
     if (!e.error.empty()) return e;
     int last = at;
     for (int j = 1; j <= sp.accepted; ++j) {
