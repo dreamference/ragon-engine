@@ -121,6 +121,17 @@ def test_every_answer_names_the_served_model(server, path, body, asked):
     assert len(names) >= 2 and set(names) == {server.model}
 
 
+@pytest.mark.parametrize("prompt, expected", [("Reply.", "incomplete"), ("x" * 4096, "failed")])
+def test_terminal_response_names_the_served_model(server, prompt, expected):
+    body = {"input": prompt, "model": "client-alias", "stream": True,
+            "max_output_tokens": 1, "temperature": 0, "reasoning": {"effort": "none"}}
+    status, events = server.stream("/v1/responses", body)
+    assert status == 200
+    terminal = events[-1]["data"]["response"]
+    assert terminal["status"] == expected
+    assert terminal["model"] == server.model
+
+
 @pytest.mark.parametrize("stop, text, matched", [("K", "O", "K"), (["never", "K"], "O", "K"), (["OK", "O"], "", "O"),
                                                  (["never"], "OK", None), (None, "OK", None)])
 def test_matched_stop(server, stop, text, matched):
