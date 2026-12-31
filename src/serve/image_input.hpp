@@ -48,9 +48,9 @@ void set_jpeg_decoder(JpegDecoder d);
 // 20,000 x 20,000 one took 1.8 GB on nvJPEG).
 bool nvjpeg_takes(int planes, const int* w, const int* h);
 
-// Decodes PNG, JPEG or WebP to 8-bit RGB as production's loader leaves it (alpha dropped, not composited; no EXIF
-// rotation). Anything else: ImageError (unsupported_image_format); a corrupt file, or one whose header claims more than
-// the limits above: ImageError (invalid_image). `pixels` off: only the size, from the header.
+// Decodes PNG, JPEG or WebP to 8-bit RGB (transparency blended onto white, as a person sees the picture on a page; no
+// EXIF rotation). Anything else: ImageError (unsupported_image_format); a corrupt file, or one whose header claims more
+// than the limits above: ImageError (invalid_image). `pixels` off: only the size, from the header.
 DecodedImage decode_image(const std::string& bytes, bool pixels = true);
 DecodedImage decode_jpeg_cpu(const std::string& bytes, bool pixels = true);
 

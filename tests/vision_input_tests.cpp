@@ -453,6 +453,25 @@ void test_alpha_decoders() {
   }
 }
 
+// A transparent PNG that ends halfway, after rows were read: the usual error, and no picture.
+void test_cut_alpha_png() {
+  const int side = 256;
+  std::vector<uint8_t> px(size_t(side) * side * 4);
+  uint32_t x = 1;
+  for (uint8_t& v : px) v = uint8_t((x = x * 1664525u + 1013904223u) >> 24);  // does not compress: many IDAT chunks
+  for (const int interlace : {PNG_INTERLACE_NONE, PNG_INTERLACE_ADAM7}) {
+    const std::string whole = encode_png(px, side, side, PNG_COLOR_TYPE_RGB_ALPHA, 4, {.interlace = interlace});
+    std::string code = "none";
+    try {
+      decode_image(whole.substr(0, whole.size() / 2));
+    } catch (const ImageError& e) {
+      code = e.code;
+    }
+    expect(code == "invalid_image", "cut PNG RGBA, interlace " + std::to_string(interlace) + ": got " + code);
+    if (code == "invalid_image") std::printf("PASS: cut PNG RGBA, interlace %d, is refused\n", interlace);
+  }
+}
+
 void test_opaque_decoders() {
   const auto rgb = alpha_raster(3);
   const std::vector<Rgb> colours = {{13, 61, 94}, {20, 80, 140}, {27, 149, 211}};
@@ -1493,7 +1512,10 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
   if (argc == 2 && (std::strcmp(argv[1], "--decoder-controls") == 0 || std::strcmp(argv[1], "--decoders") == 0)) {
     set_jpeg_decoder(JpegDecoder::Cpu);
     test_opaque_decoders();
-    if (std::strcmp(argv[1], "--decoders") == 0) test_alpha_decoders();
+    if (std::strcmp(argv[1], "--decoders") == 0) {
+      test_alpha_decoders();
+      test_cut_alpha_png();
+    }
     return failures ? 1 : 0;
   }
 #endif
@@ -1515,6 +1537,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
   test_urls_and_formats();
   test_opaque_decoders();
   test_alpha_decoders();
+  test_cut_alpha_png();
   test_decoding_fits_its_room();
   test_webp_code_tables();
   test_resize();

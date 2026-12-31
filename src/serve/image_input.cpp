@@ -76,8 +76,21 @@ bool size_ok(uint64_t w, uint64_t h) {
                    "invalid_image");
 }
 
-// ---- PNG (libpng, low-level: palette and low bit depths expanded, 16 bits to their high byte, grey to RGB, alpha
-// stripped without compositing, as Pillow's convert("RGB") leaves them; no gamma). ----
+// RGBA in img.rgb becomes RGB on white: straight alpha, in the file's own sample space, to the nearest level, so a pixel
+// of alpha 255 keeps its bytes. In place: a 120-megapixel picture takes 480 MB, not that and 360 MB of RGB beside it.
+void blend_on_white(DecodedImage& img) {
+  const size_t n = size_t(img.width) * img.height;
+  const uint8_t* in = img.rgb.data();
+  uint8_t* out = img.rgb.data();  // never ahead of `in`
+  for (size_t i = 0; i < n; ++i, in += 4, out += 3) {
+    const int a = in[3];
+    for (int c = 0; c < 3; ++c) out[c] = static_cast<uint8_t>((in[c] * a + 255 * (255 - a) + 127) / 255);
+  }
+  img.rgb.resize(n * 3);
+}
+
+// ---- PNG (libpng, low-level: palette and low bit depths expanded, 16 bits to their high byte, grey to RGB,
+// transparency of any kind blended onto white; no gamma, and the file's own background colour is not used). ----
 struct PngSrc {
   const uint8_t* p;
   size_t n, off;
@@ -120,19 +133,21 @@ DecodedImage decode_png(const std::string& bytes, bool pixels) {
   png_set_expand(png);
   png_set_strip_16(png);
   png_set_gray_to_rgb(png);
-  png_set_strip_alpha(png);
   png_set_interlace_handling(png);
   png_read_update_info(png, info);
-  if (png_get_rowbytes(png, info) != size_t(img.width) * 3) png_error(png, "unexpected row size");
-  img.rgb.resize(size_t(img.width) * img.height * 3);
+  const size_t channels = png_get_channels(png, info);  // 4 only where the file has an alpha channel or a tRNS chunk
+  const size_t stride = size_t(img.width) * channels;
+  if ((channels != 3 && channels != 4) || png_get_rowbytes(png, info) != stride) png_error(png, "unexpected row size");
+  img.rgb.resize(stride * img.height);
   rows.resize(img.height);
-  for (int y = 0; y < img.height; ++y) rows[y] = img.rgb.data() + size_t(y) * img.width * 3;
+  for (int y = 0; y < img.height; ++y) rows[y] = img.rgb.data() + y * stride;
   png_read_image(png, rows.data());
   png_read_end(png, nullptr);
+  if (channels == 4) blend_on_white(img);  // after every pass of an interlaced file
   return img;
 }
 
-// ---- WebP (libwebp: its default decoder, fancy upsampling; alpha dropped). ----
+// ---- WebP (libwebp: its default decoder, fancy upsampling; transparency blended onto white). ----
 static_assert(WEBP_DECODER_ABI_VERSION >= 0x0209,
               "libwebp 1.1 or later: before 1.0.1 a file of one block could ask for the code tables of 65,536");
 DecodedImage decode_webp(const std::string& bytes, bool pixels) {
@@ -153,9 +168,12 @@ DecodedImage decode_webp(const std::string& bytes, bool pixels) {
                          " blocks with code tables of their own, which take too much memory to decode: save it again as PNG, "
                          "JPEG or a plain WebP",
                      "invalid_image");
-  img.rgb.resize(size_t(f.width) * f.height * 3);
-  if (!WebPDecodeRGBInto(p, bytes.size(), img.rgb.data(), img.rgb.size(), f.width * 3))
+  const int stride = f.width * (f.has_alpha ? 4 : 3);
+  img.rgb.resize(size_t(stride) * f.height);
+  const auto decode = f.has_alpha ? WebPDecodeRGBAInto : WebPDecodeRGBInto;
+  if (!decode(p, bytes.size(), img.rgb.data(), img.rgb.size(), stride))
     throw ImageError("the WebP image could not be decoded", "invalid_image");
+  if (f.has_alpha) blend_on_white(img);
   return img;
 }
 
