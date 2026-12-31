@@ -1,9 +1,9 @@
 // What a drafting step decides for one request, on the engine's own text (its walks, plan_accept and a rider's draw, cut out of
 // src/core/speculate.cpp by tests/route_text.py) and logits given here; no GPU.
 //   plan_accept_tests          a penalised request ends as the plain sampler ends it, token by token: the same tokens, or
-//                              the same error after the same tokens. A bad row it never reaches changes nothing.
-//   plan_accept_tests empty    so does a request without a penalty whose grammar allows no token at a row, and that row
-//                              takes nothing from the session's random state.
+//                              the same error after the same tokens. A bad row it never reaches changes nothing, and
+//                              a row that allows no token takes nothing from the session's random state.
+//   plan_accept_tests empty    so does a request without a penalty whose grammar allows no token at a row.
 //   plan_accept_tests bad      a value that is not finite is never taken for such a row.
 //   plan_accept_tests rider    a request that takes one row of a batch counts its output only when it has a penalty.
 //   plan_accept_tests costs    a request without a penalty takes no memory beyond what its rows need.
@@ -137,7 +137,7 @@ const std::vector<Case> kCases{
     {"healthy", {0, 1, 2}, {{9, 8, 0, 0}, {0, 9, 8, 0}, {0, 0, 0, 9}}, {}, {}, "", 2},
     {"healthy, under a grammar", {0, 1, 2}, {{9, 8, 0, 0}, {0, 9, 8, 0}, {0, 0, 0, 9}}, {15, 15, 7}, {}, "", 2},
     {"nothing is allowed", {0, 1, 2}, {{9, 8, 0, 0}, {0, 9, 8, 0}, {0, 0, 0, 9}}, {0, 15, 15}, {}, "grammar", 0},
-    {"nothing is allowed after a draft", {0, 1, 2}, {{9, 8, 0, 0}, {0, 9, 8, 0}, {0, 0, 0, 9}}, {15, 0, 15}, {}, "grammar", 1},
+    {"nothing is allowed after a draft", {0, 1, 2}, {{9, 8, 0, 0}, {0, 9, 8, 0}, {0, 0, 0, 9}}, {15, 0, 15}, {}, "grammar", 1, 1},
     {"nothing is allowed in a row never reached", {0, 1, 2}, {{9, 0, 0, 8}, {0, 9, 8, 0}, {0, 0, 0, 9}}, {15, 0, 15}, {}, "", 0},
     {"infinite in a row never reached", {0, 1, 2}, {{9, 0, 0, 8}, {0, kInf, 8, 0}, {0, 0, 0, 9}}, {}, {}, "", 0},
     {"infinite in a row never reached, under a grammar", {0, 1, 2}, {{9, 0, 0, 8}, {0, kInf, 8, 0}, {0, 0, 0, 9}}, {15, 15, 15}, {}, "", 0},
@@ -145,8 +145,10 @@ const std::vector<Case> kCases{
     {"a bad value the best tokens do not show", {0, 1, 2}, {{9, 8, 0, kNan}, {0, 9, 8, 0}, {0, 0, 0, 9}}, {}, {}, "logits", 0},
     // Row 3 is a second draft after the anchor, and row 4 follows it.
     {"a branch", {0, 1, 2, 3, 1}, {{9, 0, 0, 8}, {}, {}, {0, 9, 0, 8}, {0, 0, 9, 0}}, {}, {-1, 0, 1, 0, 3}, "", 2},
+    {"a tree, nothing is allowed", {0, 1, 2, 3, 1}, {{9, 0, 0, 8}, {}, {}, {0, 9, 0, 8}, {0, 0, 9, 0}},
+     {0, 15, 15, 15, 15}, {-1, 0, 1, 0, 3}, "grammar", 0},
     {"nothing is allowed on a branch", {0, 1, 2, 3, 1}, {{9, 0, 0, 8}, {}, {}, {0, 9, 0, 8}, {0, 0, 9, 0}},
-     {15, 15, 15, 15, 0}, {-1, 0, 1, 0, 3}, "grammar", 2},
+     {15, 15, 15, 15, 0}, {-1, 0, 1, 0, 3}, "grammar", 2, 3},
     {"nothing is allowed on another branch", {0, 1, 2, 3, 1}, {{9, 0, 0, 8}, {}, {}, {0, 9, 0, 8}, {0, 0, 9, 0}},
      {15, 0, 0, 15, 15}, {-1, 0, 1, 0, 3}, "", 2},
 };
@@ -275,8 +277,8 @@ Ended drafted(const Case& c, const SamplingParams& p, bool lookup, bool beside) 
       for (int r = 1; r < rows; ++r) sp.tr.children[parent[r]].push_back(r);
     }
     e.error = error_of([&] { engine.plan_accept(sp, vals.data(), ids.data()); });
-    // The row that allows nothing takes no draw. A penalised request's refusal keeps its draft's draws: not judged here.
-    const bool judged = !penalizes(p) && std::string_view(c.error) == "grammar";
+    // The row that allows nothing takes no draw.
+    const bool judged = std::string_view(c.error) == "grammar";
     if (judged && e.error == "grammar" && s.rng != start) e.error += " with the random state moved";
     if (!e.error.empty()) {
       if (sp.accepted) e.error += " with a draft nobody was sent";
