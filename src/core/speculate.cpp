@@ -1419,7 +1419,10 @@ void Engine::plan_accept_penalized(StepPlan& sp) {
     for (int r = reached ? rows.parent(reached) : 0; r >= 0; r = rows.parent(r)) sp.path.push_back(r);
     std::reverse(sp.path.begin(), sp.path.end());
     sp.accepted = static_cast<int>(sp.path.size()) - 1;
-    if (!reached) throw;
+    if (!reached) {
+      if (sp.undrawn) sp.s->rng = *sp.undrawn;  // a plain step throws before its draw
+      throw;
+    }
     sp.next = sp.rows[reached];
   }
   sp.accepted = static_cast<int>(sp.path.size()) - 1;
