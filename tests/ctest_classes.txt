@@ -1,5 +1,6 @@
 # What each CTest needs, one per line: CLASS NAME, or CLASS NAME BACKEND for a test the CUDA build does not have
-# (BACKEND: hip or metal). A test missing here fails `ctest_classes`.
+# (BACKEND: hip or metal), or CLASS NAME proxygen for a test registered only when ragon-serve is built over proxygen:
+# it may be absent, and runs where it is registered. A test missing here fails `ctest_classes`.
 #   host   the CPU alone, and the pinned tokenizer.json that the product's hosted runner fetches (RAGON_TOKENIZER_JSON,
 #          for grammar and structured). That runner builds and runs every one of the CUDA build's.
 #   gpu    a device of the build's backend, and only files the build or the test writes itself.
@@ -178,6 +179,7 @@ host request_span_temp_dir
 host safetensors
 host tensor_hash_cli
 host sampling
+host serve_held proxygen
 host server_log_selftest
 host serving_gate
 host session_slots

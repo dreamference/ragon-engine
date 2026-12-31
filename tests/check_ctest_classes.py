@@ -12,17 +12,18 @@ CLASSES = Path(__file__).with_name("ctest_classes.txt")
 
 
 def read_classes(text: str, backend: str) -> dict[str, str]:
-    """{test name: class} for one backend's build; a malformed line or a name given twice is an error."""
+    """{test name: class} for one backend's build; a malformed line or a name given twice is an error. A proxygen test
+    has its class in every backend's build: whether it is registered depends on the HTTP library, not on the backend."""
     classes: dict[str, str] = {}
     names = set()
     for line in text.splitlines():
         if not line or line.startswith("#"):
             continue
         kind, name, *only = line.split(" ")
-        if kind not in ("host", "gpu", "model") or only not in ([], ["hip"], ["metal"]) or name in names:
+        if kind not in ("host", "gpu", "model") or only not in ([], ["hip"], ["metal"], ["proxygen"]) or name in names:
             raise ValueError(f"bad line: {line!r}")
         names.add(name)
-        if only in ([], [backend]):
+        if only in ([], [backend], ["proxygen"]):
             classes[name] = kind
     return classes
 
