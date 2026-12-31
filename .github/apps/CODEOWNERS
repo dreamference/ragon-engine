@@ -306,3 +306,5 @@
 /runs/92.sh @dreamference/engine
 /tests/stage_link_service_tests.cpp @dreamference/engine
 /tests/tools/stage_link_startup.py @dreamference/engine
+
+/tests/test_check_ctest_classes.py @dreamference/engine
