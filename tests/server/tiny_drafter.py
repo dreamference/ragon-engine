@@ -158,7 +158,7 @@ def test_every_penalty_drafts(target):
 def unwritable(tmp_path_factory):
     """The target with a tokenizer that has no token for "Z", so a grammar that asks for one allows no token there."""
     path = tmp_path_factory.mktemp("unwritable")
-    write_target(path, 1024)
+    write_target(path, 4096)
     write_drafter(path / "drafter")
     tokenizer = json.loads((path / "tokenizer.json").read_text())
     del tokenizer["model"]["vocab"]["Z"]
@@ -169,7 +169,8 @@ def unwritable(tmp_path_factory):
 def dead_end(client, value: str, beside: bool, penalty: float) -> dict:
     """What a request leaves behind whose grammar ends in a value that cannot be written, and what a request
     decoded beside it writes."""
-    long = {"model": client.model, "prompt": cases()["runs-0"][0], "max_tokens": 400, "temperature": 0,
+    # Long enough to outlast the request on every drafter: 400 tokens took 32 ms, and the request 37 ms.
+    long = {"model": client.model, "prompt": cases()["runs-0"][0], "max_tokens": 3000, "temperature": 0,
             "repetition_detection": False, "ignore_eos": True}
     text = cases()["runs-1"][0]
     schema = {"type": "object", "additionalProperties": False, "required": ["a"], "properties": {"a": {"const": value}}}
@@ -201,12 +202,13 @@ def dead_end(client, value: str, beside: bool, penalty: float) -> dict:
 @pytest.mark.parametrize("at_once", [1, 2])
 @pytest.mark.parametrize("flags", [[], ["--tree", 0], ["--lookup", 2]], ids=["tree", "chain", "lookup"])
 def test_a_grammar_that_allows_no_token_ends_as_without_a_drafter(unwritable, flags, at_once, value, penalty):
-    with serve(unwritable, *FLAGS) as client:
+    context = ["--max-context", 4096, "--prefix-kv-mb", 0]
+    with serve(unwritable, *FLAGS[:4], *context) as client:
         plain = dead_end(client, value, False, penalty)
     assert plain["written"].endswith('"' + value[:-1]) and plain["nonfinite"] == 0, plain
     assert len(plain["errors"]) == 1 and "allows no token" in plain["errors"][0], plain
     assert plain["cached"] >= LENGTH, plain
-    with serve(unwritable, "--sessions", 2, "--batch", at_once, *FLAGS[4:], "--draft", unwritable / "drafter", *DRAFT,
+    with serve(unwritable, "--sessions", 2, "--batch", at_once, *context, "--draft", unwritable / "drafter", *DRAFT,
                *flags) as client:
         assert dead_end(client, value, at_once > 1, penalty) == plain
         stats = client.request("/spec_stats")[1]
