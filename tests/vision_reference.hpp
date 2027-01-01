@@ -232,6 +232,21 @@ inline Row attend(const Row& qkv, int heads, const std::vector<size_t>& rows, st
   return out;
 }
 
+// GELU of each BF16 value, by tanh or by erf, from the exact functions.
+inline Row gelu(Row v, bool erf) {
+  for (uint16_t& b : v) {
+    const double x = f32(b);
+    b = bf16(float(erf ? 0.5 * x * std::erfc(-x / std::sqrt(2.0))
+                       : x / (1 + std::exp(-2 * std::sqrt(2 / M_PI) * (x + 0.044715 * x * x * x)))));
+  }
+  return v;
+}
+
+inline Row plus(Row a, const Row& b) {
+  for (size_t i = 0; i < a.size(); ++i) a[i] = bf16(f32(a[i]) + f32(b[i]));
+  return a;
+}
+
 inline std::vector<size_t> all(size_t n) {
   std::vector<size_t> v(n);
   for (size_t i = 0; i < n; ++i) v[i] = i;
@@ -263,9 +278,27 @@ class Tower {
     qkv = rotate(std::move(qkv), c.heads, gw);
     return attend(qkv, c.heads, rows.empty() ? all(qkv.size() / (3 * size_t(c.hidden))) : rows);
   }
+  // Block i's output, for the same rows.
+  Row block(const Row& x, int i, int gw, const std::vector<size_t>& rows = {}, size_t n = 0) const {
+    const std::string b = "blocks." + std::to_string(i) + ".";
+    const size_t H = size_t(c.hidden), once = x.size() / H;
+    Row mine;
+    for (const size_t r : rows.empty() ? all(once) : rows)
+      mine.insert(mine.end(), x.begin() + long(r % once * H), x.begin() + long((r % once + 1) * H));
+    mine = plus(mine, affine(attention(x, i, gw, rows, n), b + "attn.proj"));
+    return plus(mine, mlp(norm(mine, get(b + "norm2.weight"), get(b + "norm2.bias")), b + "mlp.linear_fc", false));
+  }
+  // Four consecutive patches of the stream x make one row: linear() reads the norm's output that wide.
+  Row merge(const Row& x) const { return mlp(norm(x, get("merger.norm.weight"), get("merger.norm.bias")), "merger.linear_fc", true); }
+  Row forward(const Row& patches, int gh, int gw) const {
+    Row x = embed(patches, gh, gw);
+    for (int i = 0; i < c.depth; ++i) x = block(x, i, gw);
+    return merge(x);
+  }
   const ragon::VisionConfig c;
 
  private:
+  Row mlp(const Row& x, const std::string& layer, bool erf) const { return affine(gelu(affine(x, layer + "1"), erf), layer + "2"); }
   ragon::Checkpoint ck_;
 };
 

@@ -22,8 +22,12 @@ struct Linear {
   uint32_t N = 0, K = 0;
 };
 void open(Queue& q);  // the device, a command queue and these kernels
-// out[m] = bf16(x[m] . W^T + b), [M][N]. `x` and `out` hold whole tiles of 64 rows; the rows of the last one past M become 0.
-void linear(Queue& q, View x, uint32_t M, const Linear& l, View out);
+// What follows a linear layer's BF16 output v: GELU by tanh (the MLP) or by erf (the merger), rounded to BF16; then
+// `residual` adds it to what `out` holds.
+enum class Act : uint32_t { none, gelu_tanh, gelu_erf };
+// out[m] = bf16(x[m] . W^T + b), [M][N], and then the above. `x` and `out` hold whole tiles of 64 rows; the rows of the last
+// one past M become 0.
+void linear(Queue& q, View x, uint32_t M, const Linear& l, View out, Act act = Act::none, bool residual = false);
 // LayerNorm with epsilon 1e-6 over each of `rows` rows of `cols`, scaled by w and moved by b.
 void norm(Queue& q, View x, View w, View b, View out, uint32_t rows, uint32_t cols);
 // x[p] = bf16(x[p] + bf16(sum_i bf16(table[idx[i][p]] * wt[i][p]))), the interpolated position embedding.
@@ -54,12 +58,17 @@ class VisionTower {
   };
   VisionTower(const std::string& dir, Options o);
 
-  // The patch and position embeddings of one picture: `patches` are [gh * gw][1536] BF16 values in merge-window order (the
-  // processor's). Returns the residual stream [gh * gw][hidden], complete, valid until the next picture.
+  // One picture: `patches` are [gh * gw][1536] BF16 values in merge-window order (the processor's), gh and gw even. `out`
+  // receives [gh * gw / 4][out] BF16 and holds whole tiles of 64 rows. Complete on return.
+  void forward(const uint16_t* patches, int gh, int gw, View out);
+
+  // Its stages, each complete on return, over the residual stream [gh * gw][hidden] that embed() and block() return: the patch
+  // and position embeddings, block i, and the merger of four consecutive patches into one row.
   View embed(const uint16_t* patches, int gh, int gw);
 
-  // Block i's attention over the residual stream, [gh * gw][hidden], before its projection.
-  View attend(int i);
+  View block(int i);
+  void merge(View out);
+  View attend(int i);  // the first part of block(i): its attention before the projection
 
   size_t workspace_bytes() const { return workspace_; }
   size_t wrapped_bytes() const { return wrapped_; }  // of the weights, in pages
@@ -68,6 +77,9 @@ class VisionTower {
  private:
   void load(const Options& o);
   vision_kernels::Linear linear(const std::string& layer, int N, int K) const;
+  void norm(const std::string& layer);  // of the residual stream, into xn_
+  // xn_ as `rows` rows of `in`, through `layer`1, `act` and `layer`2, into or onto `out`.
+  void mlp(const std::string& layer, uint32_t rows, int in, int inter, int width, vision_kernels::Act act, View out, bool residual);
 
   VisionConfig c_;
   uint32_t max_patches_;
@@ -80,6 +92,7 @@ class VisionTower {
   View x_;          // the residual stream
   View xn_;         // a norm's output
   View qkv_;        // the patches, then each block's q, k and v
+  View act_;        // an MLP's or the merger's activations, at most kChunk rows
   View attn_, pos_idx_, pos_wt_, rot_pos_, turns_;
 };
 

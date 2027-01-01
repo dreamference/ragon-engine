@@ -194,6 +194,46 @@ void test_attention(Queue& q) {
   }
 }
 
+// ---- step 6: the activations, the residual sums, the blocks and the merger ----
+
+using vision_kernels::Act;
+
+void test_activations(Queue& q) {
+  // Every finite BF16 value through an identity layer without a bias.
+  Row x(65536), one(64 * 64, 0);
+  for (size_t i = 0; i < x.size(); ++i) x[i] = (i & 0x7f80) == 0x7f80 ? 0 : uint16_t(i);
+  for (size_t i = 0; i < 64; ++i) one[i * 65] = ref::bf16(1);
+  const View in = upload(q, x), out = q.alloc(x.size() * 2);
+  const vision_kernels::Linear l{upload(q, one), upload(q, Row(64, 0)), 64, 64};
+  for (const Act act : {Act::gelu_tanh, Act::gelu_erf}) {
+    vision_kernels::linear(q, in, 1024, l, out, act);
+    q.sync();
+    const Row want = ref::gelu(x, act == Act::gelu_erf);
+    double worst = 0, at = 0;
+    for (size_t i = 0; i < x.size(); ++i) {
+      const double w = ref::f32(want[i]), e = std::fabs(ref::f32(out.host<uint16_t>()[i]) - w) / (std::fabs(w) + 1e-30);
+      if (!(e <= worst)) worst = std::isfinite(e) ? e : INFINITY, at = ref::f32(x[i]);
+    }
+    char line[160];
+    std::snprintf(line, sizeof line, "GELU by %s of every BF16 value: relative error %.5f at %g (at most 0.01)",
+                  act == Act::gelu_erf ? "erf" : "tanh", worst, at);
+    check(worst <= 0.01, line);
+  }
+}
+
+void test_residual(Queue& q) {
+  const uint32_t M = 70, N = 144, K = 528;
+  const Row x = ref::noise(size_t(M) * K, 1, 51), w = ref::noise(size_t(N) * K, 1 / std::sqrt(float(K)), 52), b = ref::noise(N, 0.1f, 53),
+            held = ref::noise(size_t(M) * N, 1, 54);
+  const View in = upload(q, x, M, K), out = upload(q, held, M, N);
+  vision_kernels::linear(q, in, M, {upload(q, Row(w.size(), 0)), upload(q, Row(N, 0)), N, K}, out, Act::none, true);
+  q.sync();
+  check(!std::memcmp(out.host<uint16_t>(), held.data(), held.size() * 2), "a layer of zeros added to the stream leaves its bits");
+  vision_kernels::linear(q, in, M, {upload(q, w), upload(q, b), N, K}, out, Act::none, true);
+  q.sync();
+  same(out.host<uint16_t>(), ref::plus(held, ref::linear(x, w, b)), "a layer added to the stream", true);
+}
+
 const int kGrids[][2] = {{2, 2}, {2, 34}, {34, 2}, {10, 14}, {48, 48}, {62, 36}, {8, 250}};
 
 void test_embed(const std::string& dir) {
@@ -245,6 +285,62 @@ void test_attend(const std::string& dir) {
   check(run(tower, a, 10, 14) == wa && run(tower, b, 6, 6) == wb && run(tower, a, 10, 14) == wa,
         "after a picture of infinities, two pictures in turn: the bits each has alone");
   check(wa != Row(wa.size(), 0), "and they are not 0");
+}
+
+void test_blocks(const std::string& dir) {
+  VisionTower tower(dir, {.max_patches = 2304, .config = small()});
+  const ref::Tower want(dir, small());
+  Queue q;
+  q.open();
+  const View out = q.alloc(size_t(576 + 63) / 64 * 64 * 320 * 2);
+  for (const auto& [gh, gw] : kGrids) {
+    const std::string grid = ", " + std::to_string(gh) + " x " + std::to_string(gw);
+    const Row p = pixels(size_t(gh * gw), uint32_t(gh * 1000 + gw));
+    Row x = want.embed(p, gh, gw);
+    tower.embed(p.data(), gh, gw);
+    for (int i = 0; i < want.c.depth; ++i) {  // each from the reference's input
+      const Row next = want.block(x, i, gw);
+      put(tower.embed(p.data(), gh, gw), x);
+      near(tower.block(i).host<uint16_t>(), next, "block " + std::to_string(i) + grid);
+      x = next;
+    }
+    put(tower.embed(p.data(), gh, gw), x);
+    tower.merge(out);
+    const Row merged = want.merge(x);
+    near(out.host<uint16_t>(), merged, "merger" + grid);
+    tower.forward(p.data(), gh, gw, out);
+    near(out.host<uint16_t>(), merged, "the whole tower" + grid, 0.008);
+  }
+  {  // each of a window's four patches reaches that window's row and no other
+    const Row p = pixels(140, 41), x = want.embed(p, 10, 14);
+    const auto merged = [&](const Row& stream) {
+      put(tower.embed(p.data(), 10, 14), stream);
+      tower.merge(out);
+      return Row(out.host<uint16_t>(), out.host<uint16_t>() + 35 * 320);
+    };
+    const Row before = merged(x);
+    for (size_t lane = 0; lane < 4; ++lane) {
+      Row other = x;
+      for (size_t c = 0; c < 144; c += 2) std::swap(other[(4 * 17 + lane) * 144 + c], other[(4 * 17 + lane) * 144 + c + 1]);
+      const Row after = merged(other);
+      bool right = true;
+      for (size_t r = 0; r < 35; ++r)
+        right &= std::equal(after.begin() + long(r * 320), after.begin() + long((r + 1) * 320), before.begin() + long(r * 320)) == (r != 17);
+      check(right, "patch " + std::to_string(lane) + " of window 17 changes row 17 alone");
+    }
+  }
+  // Two pictures through the whole tower, after one of infinities.
+  const auto run = [&](VisionTower& t, const Row& p, int gh, int gw) {
+    std::memset(out.host<char>(), 0x7f, 64 * 320 * 2);
+    t.forward(p.data(), gh, gw, out);
+    return Row(out.host<uint16_t>(), out.host<uint16_t>() + size_t(gh * gw / 4) * 320);
+  };
+  const Row a = pixels(140, 31), b = pixels(36, 32);
+  VisionTower alone(dir, {.max_patches = 256, .config = small()});
+  const Row wa = run(alone, a, 10, 14), wb = run(alone, b, 6, 6);
+  tower.forward(Row(size_t(2304) * 1536, 0x7f80).data(), 48, 48, out);
+  check(run(tower, a, 10, 14) == wa && run(tower, b, 6, 6) == wb && run(tower, a, 10, 14) == wa && distance(wa.data(), want.forward(a, 10, 14)) <= 0.008,
+        "the whole tower after a picture of infinities, two pictures in turn: the bits each has alone, and the right ones");
 }
 
 // The weights' buffers: in place where they can be; else counted, charged to the plan, and only then copied.
@@ -310,9 +406,11 @@ void test_largest(const std::string& dir) {
   for (size_t i = 4096 * 1536; i < p.size(); ++i) p[i] = p[i - 4096 * 1536];
   for (int i = 0; i < n; ++i) p[size_t(i) * 1536] = ref::bf16(float(i % 251) / 64);
   const ref::Tower want(dir, one_block());
-  const long pixels_mb = long(p.size() * 2 >> 20);
+  const long pixels_mb = long(p.size() * 2 >> 20), rows_mb = 160;
   const View x = t.embed(p.data(), side, side);
   const uint16_t* got = x.host<uint16_t>();
+  Queue out_queue;  // the rows' buffer is the caller's: 160 MiB, charged on their own
+  out_queue.open();
   for (const int first : {0, 8188, 40000, n - 8}) {
     const Row some(p.begin() + long(first) * 1536, p.begin() + long(first + 8) * 1536);
     same(got + size_t(first) * 1152, want.embed(some, side, side, first), "256 x 256 patches, rows from " + std::to_string(first), true);
@@ -324,20 +422,40 @@ void test_largest(const std::string& dir) {
   const auto start = std::chrono::steady_clock::now();
   const uint16_t* attended = t.attend(0).host<uint16_t>();
   const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  const View rows_out = out_queue.alloc(size_t(n) / 4 * 5120 * 2);
+  Row after_block;
+  {
+    const std::vector<size_t> some{0, 8191, 8192, size_t(n) - 1};
+    const uint16_t* y = t.block(0).host<uint16_t>();
+    for (const size_t r : some) after_block.insert(after_block.end(), y + r * 1152, y + (r + 1) * 1152);
+  }
+  // Windows on both sides of the merger's chunks, and the last.
+  Row windows, merged;
+  t.merge(rows_out);
+  for (const size_t w : {size_t(0), size_t(8191), size_t(8192), size_t(n) / 4 - 1}) {
+    windows.insert(windows.end(), x.host<uint16_t>() + w * 4608, x.host<uint16_t>() + (w + 1) * 4608);
+    merged.insert(merged.end(), rows_out.host<uint16_t>() + w * 5120, rows_out.host<uint16_t>() + (w + 1) * 5120);
+  }
   const long most = footprint_mb(true);
   {  // four patches, each over all 65,536
     const std::vector<size_t> rows{0, 8191, 8192, size_t(n) - 1};
     Row some;
     for (const size_t r : rows) some.insert(some.end(), attended + r * 1152, attended + (r + 1) * 1152);
     near(some.data(), want.attention(stream, 0, side, rows, size_t(n)), "attention over 256 x 256 patches, in " + std::to_string(seconds) + " s");
+    near(after_block.data(), want.block(stream, 0, side, rows, size_t(n)), "a block over 256 x 256 patches");
+    near(merged.data(), want.merge(windows), "the merger over 256 x 256 patches");
   }
   // The wrapped weights are the file's pages; `p` and its first 12 MB are this test's, and 64 MB are for Metal and the rest.
-  check(before >= 0 && most - before - pixels_mb <= long(ragon::serve::kPictureTowerBytes >> 20) + 64,
-        "the process grew by " + std::to_string(most - before - pixels_mb) + " MB beside the pixels");
+  check(before >= 0 && most - before - pixels_mb - rows_mb <= long(ragon::serve::kPictureTowerBytes >> 20) + 64,
+        "the process grew by " + std::to_string(most - before - pixels_mb - rows_mb) + " MB beside the pixels and the rows");
   const Row s = pixels(140, 10);
-  const Row after(t.embed(s.data(), 10, 14).host<uint16_t>(), t.embed(s.data(), 10, 14).host<uint16_t>() + 140 * 1152);
+  const auto run = [&](VisionTower& tower) {
+    tower.forward(s.data(), 10, 14, rows_out);
+    return Row(rows_out.host<uint16_t>(), rows_out.host<uint16_t>() + 35 * 5120);
+  };
+  const Row after = run(t);
   VisionTower alone(dir, {.max_patches = 256, .config = one_block()});
-  check(!std::memcmp(alone.embed(s.data(), 10, 14).host<uint16_t>(), after.data(), after.size() * 2), "a small picture after the largest: the bits it has alone");
+  check(run(alone) == after, "a small picture after the largest: the bits it has alone");
   const std::string why = refusal([&] { VisionTower less(dir, {.max_patches = n, .workspace = used - 16384, .config = one_block()}); });
   check(why.find("of what was admitted") != std::string::npos, "a page less than it takes: refused, " + why);
 }
@@ -355,9 +473,12 @@ int main() {
     test_norm(q);
     test_rotary(q);
     test_attention(q);
+    test_activations(q);
+    test_residual(q);
   }
   test_embed(dir);
   test_attend(dir);
+  test_blocks(dir);
   test_weights(dir);
   test_largest(wide);
   std::filesystem::remove_all(dir);

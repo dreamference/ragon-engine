@@ -32,7 +32,7 @@ namespace vision_kernels {
 
 void open(Queue& q) { q.open(kMetalVisionSource); }
 
-void linear(Queue& q, View x, uint32_t M, const Linear& l, View out) {
+void linear(Queue& q, View x, uint32_t M, const Linear& l, View out, Act, bool) {
   const struct { uint32_t M, N, K; } a{M, l.N, l.K};
   id<MTLComputeCommandEncoder> e = q.encoder();
   [e setComputePipelineState:q.pipe("vis_linear")];
@@ -179,5 +179,11 @@ View VisionTower::attend(int i) {
   q_.sync();
   return attn_;
 }
+
+void VisionTower::norm(const std::string&) {}
+void VisionTower::mlp(const std::string&, uint32_t, int, int, int, vision_kernels::Act, View, bool) {}
+View VisionTower::block(int) { return x_; }
+void VisionTower::merge(View) {}
+void VisionTower::forward(const uint16_t* patches, int gh, int gw, View) { embed(patches, gh, gw); }
 
 }  // namespace ragon::metal
