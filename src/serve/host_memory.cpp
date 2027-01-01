@@ -9,6 +9,7 @@
 #ifdef __APPLE__
 #include <libproc.h>
 #include <mach-o/dyld.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 
 #include <cstdlib>
@@ -51,6 +52,21 @@ long host_total_mb() {
 #endif
 }
 
+#ifdef __APPLE__
+// Whether the file at `path` is the one this program's code is mapped from, by device and inode: an update may have put
+// another version there since the program was started. False when either cannot be read.
+static bool runs_from(const char* path) {
+  proc_regionwithpathinfo code{};
+  struct stat file {};
+  if (proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, reinterpret_cast<uint64_t>(&runs_from), &code, sizeof code) !=
+          static_cast<int>(sizeof code) ||
+      stat(path, &file) != 0)
+    return false;
+  const vinfo_stat& mapped = code.prp_vip.vip_vi.vi_stat;
+  return mapped.vst_dev == static_cast<uint32_t>(file.st_dev) && mapped.vst_ino == file.st_ino;
+}
+#endif
+
 bool mac_returns_freed_blocks([[maybe_unused]] char** argv) {
 #ifdef __APPLE__
   constexpr const char* kCache = "MallocLargeCache";
@@ -58,7 +74,7 @@ bool mac_returns_freed_blocks([[maybe_unused]] char** argv) {
     char exe[4096];
     uint32_t n = sizeof exe;
     // execv returns only when it failed; the measurement below then says what holds.
-    if (_NSGetExecutablePath(exe, &n) == 0 && setenv(kCache, "0", 1) == 0) execv(exe, argv);
+    if (_NSGetExecutablePath(exe, &n) == 0 && setenv(kCache, "0", 1) == 0 && runs_from(exe)) execv(exe, argv);
   }
   const auto charged = [] {
     rusage_info_v4 r{};

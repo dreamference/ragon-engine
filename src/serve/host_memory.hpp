@@ -59,8 +59,9 @@ long host_available_mb();
 // blocks of growing size, 3,231 for text requests of up to 64 MiB. No call gives them back
 // (malloc_zone_pressure_relief does nothing); only MallocLargeCache=0 in the environment a program starts with does,
 // so this starts the program again with it, once: the same process, with its arguments, environment, working folder,
-// descriptors and ignored signals; where that fails the program goes on and the answer is false. Apple does not
-// document that setting, so the answer is measured on a block of 64 MiB. Always true on other systems.
+// descriptors and ignored signals. Where that fails, or another file is at the program's path by then (an update), the
+// program goes on and the answer is false. Apple does not document that setting, so the answer is measured on a block of
+// 64 MiB. Always true on other systems.
 bool mac_returns_freed_blocks(char** argv);
 
 inline std::string gb(size_t bytes) {
