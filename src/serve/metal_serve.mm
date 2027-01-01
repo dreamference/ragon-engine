@@ -1907,8 +1907,9 @@ int main(int argc, char** argv, char** envp) try {
       });
       pictures.emplace(pad, max_ctx);
       S.tower = &*tower, S.pictures = &*pictures;
-      std::fprintf(stderr, "metal serve: pictures on (--vision on): a tower of %d tensors, %s; at most %s of prepared pictures in "
-                   "all requests\n", picture_plan.weights.tensors, gb(picture_plan.weights.bytes).c_str(), gb(plan.picture_patches).c_str());
+      std::fprintf(stderr, "metal serve: pictures on (--vision on): a BF16 tower of %d tensors, %s, and at most %s of workspace; at "
+                   "most %s of prepared pictures in all requests\n", picture_plan.weights.tensors, gb(picture_plan.weights.bytes).c_str(),
+                   gb(kPictureTowerBytes).c_str(), gb(plan.picture_patches).c_str());
     } catch (const std::exception& e) {
       return no_pictures(e);
     } else {
