@@ -16,6 +16,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "server"))
@@ -243,6 +245,26 @@ def every_route_reads_pictures(server):
         assert "stand-in tower: 16 x 16, red" in server.log() and "stand-in tower: 16 x 16, blue" in server.log(), server.log()
 
 
+def a_further_choice_reads_the_picture_itself(server):
+    """Another conversation takes the only slot before the second choice starts, which then finds nothing of its prompt."""
+    lead = "c" * 6000 if METAL else "\x02"  # the stand-in takes a second for each part of a prompt with this byte
+    body = chat(words(lead), part(BLUE), n=2)
+    size = ok(server, "/tokenize", body)["count"]
+    for _ in range(5):
+        before = len(server.log())
+        with ThreadPoolExecutor(1) as pool:
+            two = pool.submit(ok, server, "/v1/chat/completions", body)
+            time.sleep(0.05)  # it is reading by now, and its second choice queues behind this one
+            ok(server, "/v1/chat/completions", chat(words("d" * 40)))
+            assert [c["message"]["content"] for c in two.result()["choices"]] == ["B" if METAL else "OK"] * 2, two.result()
+        reused = [int(n) for n in re.findall(rf"prompt {size} reused (\d+) ", server.log()[before:])]
+        assert len(reused) == 2, server.log()[before:]
+        if max(reused) < size - ROWS:
+            return
+        ok(server, "/v1/chat/completions", chat(words("e" * 40)))
+    raise AssertionError("the second choice always found its start")
+
+
 def more_than_64_pictures(server):
     """The oldest are left out, and the answer says so wherever the CUDA server's does."""
     small = png(2, 2, lambda x, y: (220, 30, 30))
@@ -337,7 +359,8 @@ def main():
         run(a_restart_gives_a_picture_another_id, root)
         try:
             with running_server(root, *FLAGS, "--vision", "on", env=ENV, metal=True) as server:
-                for test in (every_route_reads_pictures, more_than_64_pictures, refusals_are_those_of_cuda):
+                for test in (every_route_reads_pictures, a_further_choice_reads_the_picture_itself, more_than_64_pictures,
+                             refusals_are_those_of_cuda):
                     run(test, server)
         except BaseException as e:  # pytest's own failure of a server that does not start is no Exception
             failed += 1
