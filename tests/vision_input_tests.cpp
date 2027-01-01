@@ -361,13 +361,55 @@ std::string webp_claiming(uint32_t w, uint32_t h, bool lossless) {
   return s;
 }
 
+// The bits of a lossless WebP, low bits first.
+struct Bits {
+  std::string s;
+  int used = 8;  // of the last byte
+  void put(uint32_t v, int n) {
+    for (; n > 0; --n, v >>= 1, ++used) {
+      if (used == 8) s += '\0', used = 0;
+      s.back() = static_cast<char>(uint8_t(s.back()) | (v & 1) << used);
+    }
+  }
+  void zeros() {  // a code for each of green, red, blue, alpha and distance that holds the one symbol 0: no bits a pixel
+    for (int k = 0; k < 5; ++k) put(1, 4);
+  }
+};
+
+// A black lossless WebP in some 300 KB whose decoder holds all that a picture of its size can make it hold: two transforms
+// with a value for every 4 x 4 pixels, and the 65,536 groups of codes a file can have, with the largest colour cache.
+std::string webp_of_many_codes(uint32_t w, uint32_t h) {
+  Bits b;
+  b.put(0x2f, 8), b.put(w - 1, 14), b.put(h - 1, 14), b.put(0, 4);
+  for (uint32_t transform : {0, 1}) b.put(1 | transform << 1, 7), b.zeros();
+  b.put(0, 1);           // no more transforms
+  b.put(1 | 11 << 1, 5);  // a colour cache of 2^11
+  b.put(1 | 3 << 1, 4);  // a group of codes for every 32 x 32 pixels, its number in red and green:
+  b.put(0, 1);
+  for (int k = 0; k < 2; ++k) {  // 256 symbols of 8 bits each
+    b.put(8 << 1, 5);
+    for (int i = 0; i < 12; ++i) b.put(i == 11, 3);  // the one length in use is 8, the twelfth of the format's order
+    b.put(1 | 3 << 1 | 254 << 4, 12);
+  }
+  for (int k = 0; k < 3; ++k) b.put(1, 4);
+  for (uint32_t i = 0; i < (w + 31) / 32 * ((h + 31) / 32); ++i) b.put(i & 0xffff, 16);
+  for (int k = 0; k < 65536; ++k) b.zeros();
+  b.s.append(64 + b.s.size() % 2, '\0');
+  const auto size = [](size_t n) {
+    std::string s(4, '\0');
+    for (int k = 0; k < 4; ++k) s[k] = static_cast<char>(n >> (8 * k));
+    return s;
+  };
+  return "RIFF" + size(12 + b.s.size()) + "WEBPVP8L" + size(b.s.size()) + b.s;
+}
+
 struct Answer {
   std::string code, text;  // of the ImageError; both empty when the image was taken, code "other" for another exception
   long rise_mb = 0;        // how far the process's peak memory rose
 };
 
-// One image through the server's path (attach_images), in a process of its own that may take 256 MB more than it has.
-Answer send_image(const std::string& bytes, bool pixels = true) {
+// One image through the server's path (attach_images), in a process of its own that may take `room` more bytes than it has.
+Answer send_image(const std::string& bytes, bool pixels = true, size_t room = size_t(256) << 20) {
   auto attempt = [&] {
     Answer a;
     try {
@@ -397,7 +439,7 @@ Answer send_image(const std::string& bytes, bool pixels = true) {
       std::fclose(f);
     }
     if (pages > 0) {
-      const rlim_t most = rlim_t(pages) * sysconf(_SC_PAGESIZE) + (rlim_t(256) << 20);
+      const rlim_t most = rlim_t(pages) * sysconf(_SC_PAGESIZE) + rlim_t(room);
       const rlimit lim{most, most};
       setrlimit(RLIMIT_AS, &lim);
     }
@@ -405,7 +447,12 @@ Answer send_image(const std::string& bytes, bool pixels = true) {
     getrusage(RUSAGE_SELF, &before);
     const Answer a = attempt();
     getrusage(RUSAGE_SELF, &after);
-    const std::string line = std::to_string((after.ru_maxrss - before.ru_maxrss) / 1024) + "\n" + a.code + "\n" + a.text;
+#ifdef __APPLE__
+    constexpr long rss_units_a_mib = 1 << 20;  // macOS counts bytes, Linux KiB
+#else
+    constexpr long rss_units_a_mib = 1024;
+#endif
+    const std::string line = std::to_string((after.ru_maxrss - before.ru_maxrss) / rss_units_a_mib) + "\n" + a.code + "\n" + a.text;
     _exit(write(fd[1], line.data(), line.size()) == ssize_t(line.size()) ? 0 : 1);
   }
   close(fd[1]);
@@ -463,6 +510,22 @@ void test_claimed_sizes() {
   const PreparedImage prep = prepare_image(photo);
   expect(photo.width == 8064 && photo.height == 6048 && prep.tokens() > 16000 && prep.tokens() <= 16384,
          "a 48-megapixel photo is read and scaled to the model's largest image");
+}
+
+// A Mac's plan has room for one picture's decoding (kPictureDecodeBytes). The two files that take the most of each format, in
+// a process that may not take more than that room: on Linux every allocation counts against it, touched or not.
+void test_decoding_fits_its_room() {
+  std::string jpeg = jpeg_claiming(59970, 2001, true);  // its missing rows are grey; neither side is a whole number of blocks
+  size_t at = 2;
+  while (uint8_t(jpeg[at + 1]) != 0xc2) at += 2 + (uint8_t(jpeg[at + 2]) << 8 | uint8_t(jpeg[at + 3]));
+  for (int c = 0; c < 3; ++c) jpeg[at + 11 + 3 * c] = 0x11;  // no chroma subsampling
+  for (const auto& [what, bytes] : {std::pair<const char*, std::string>{"a progressive JPEG of 59970 x 2001", jpeg},
+                                    {"a lossless WebP of 16383 x 7324 with 65,536 groups of codes", webp_of_many_codes(16383, 7324)}}) {
+    const Answer a = send_image(bytes, true, kPictureDecodeBytes);
+    expect(a.code.empty() && a.rise_mb <= long(kPictureDecodeBytes >> 20),
+           std::string(what) + " decodes in the room the plan has for it (got " + a.code + ": " + a.text + "; " +
+               std::to_string(a.rise_mb) + " MB)");
+  }
 }
 
 // Which decoder gets a JPEG, from its planes' sizes alone (no nvJPEG needed).
@@ -623,8 +686,6 @@ void test_patches() {
 
 // The smallest picture that is not resized, in the values every backend's tower reads first.
 void test_square() {
-  // The Metal plan's room for one picture's decoding is for the largest picture that is accepted.
-  static_assert(kPictureDecodeBytes == 9 * kMaxImagePixels);
   const int pad = 7;
   for (const auto& [level, bits] : {std::pair<int, uint16_t>{0, 0xbf80}, {255, 0x3f80}}) {  // black is -1, white 1
     const std::string png = encode_png(std::vector<uint8_t>(256 * 256 * 3, uint8_t(level)), 256, 256, PNG_COLOR_TYPE_RGB, 3);
@@ -1019,6 +1080,7 @@ int main() {
   test_smart_resize();
   test_urls_and_formats();
   test_decoders();
+  test_decoding_fits_its_room();
   test_resize();
   test_patches();
   test_square();
