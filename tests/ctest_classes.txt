@@ -33,6 +33,7 @@ host chunk_end
 host clean_relay
 host ctest_classes
 host ctest_classes_backends
+host serve_configure
 host draft_guard
 host drafter_routes
 host fair_gate

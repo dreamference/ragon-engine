@@ -553,7 +553,7 @@ target_link_libraries(ragon-force PRIVATE ragon_api)
 add_executable(ragon-template tools/ragon_template.cpp)
 target_link_libraries(ragon-template PRIVATE ragon_api)
 
-# ragon-serve: the HTTP server (proxygen), built when proxygen is found.
+# ragon-serve: the CUDA HTTP server, using proxygen or the built-in HTTP front.
 set(RAGON_PROXYGEN_PREFIX "$ENV{HOME}/ragon-deps/proxygen" CACHE PATH "Where proxygen and its dependencies are installed")
 # getdeps installs each project under its own directory of the prefix (folly/, fizz/, proxygen/, ...).
 file(GLOB _ragon_dep_prefixes "${RAGON_PROXYGEN_PREFIX}/*")
@@ -564,20 +564,25 @@ set(RAGON_FBCODE_CMAKE "$ENV{HOME}/ragon-deps/src/proxygen/build/fbcode_builder/
 list(APPEND CMAKE_MODULE_PATH "${RAGON_FBCODE_CMAKE}")
 # RAGON_SERVE_MINI_HTTP builds it over the built-in HTTP front instead (serve/mini_http.hpp, as the HIP build does).
 option(RAGON_SERVE_MINI_HTTP "build ragon-serve over the built-in HTTP front, without proxygen" OFF)
-find_package(proxygen CONFIG QUIET)
 if(RAGON_SERVE_MINI_HTTP)
   add_executable(ragon-serve src/serve/main.cpp src/serve/mini_http.cpp src/link/port.cpp)
   target_compile_definitions(ragon-serve PRIVATE RAGON_MINI_HTTP=1)
   target_link_libraries(ragon-serve PRIVATE ragon_api Threads::Threads)
-elseif(proxygen_FOUND)
+else()
+  find_package(proxygen CONFIG QUIET)
+  if(NOT proxygen_FOUND)
+    message(FATAL_ERROR
+      "Cannot build ragon-serve: proxygen or a dependency is missing under ${RAGON_PROXYGEN_PREFIX}.\n"
+      "${proxygen_NOT_FOUND_MESSAGE}\n"
+      "Provide a complete proxygen installation and its development dependencies, "
+      "or configure with -DRAGON_SERVE_MINI_HTTP=ON to use the built-in HTTP front.")
+  endif()
   add_executable(ragon-serve src/serve/main.cpp src/link/port.cpp)
   target_link_libraries(ragon-serve PRIVATE ragon_api proxygen::proxygenhttpserver Folly::folly_init_init)
   add_executable(ragon-serve-held-tests tests/serve_held_tests.cpp src/link/port.cpp)
   target_include_directories(ragon-serve-held-tests PRIVATE src)
   target_link_libraries(ragon-serve-held-tests PRIVATE proxygen::proxygenhttpserver)
   add_test(NAME serve_held COMMAND ragon-serve-held-tests)
-else()
-  message(WARNING "proxygen not found under ${RAGON_PROXYGEN_PREFIX}: ragon-serve is not built")
 endif()
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/start_memory_tests.cmake)
 if(TARGET ragon-serve AND NOT WIN32)

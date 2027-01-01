@@ -36,7 +36,6 @@ class ServeConfigureTest(unittest.TestCase):
         )
         return build, run
 
-    @unittest.expectedFailure  # bug #6818 (an unexpected success fails the test run)
     def test_incomplete_proxygen_stops_configuration(self):
         _, run = self.configure()
         self.assertNotEqual(run.returncode, 0, run.stdout)

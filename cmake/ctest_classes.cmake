@@ -21,4 +21,6 @@ if(RAGON_BACKEND STREQUAL "cuda" AND NOT WIN32)
   add_test(NAME advisor_tests_named COMMAND ${Python3_EXECUTABLE}
            ${CMAKE_CURRENT_SOURCE_DIR}/tests/advisor_tests_named.py ${CMAKE_CURRENT_BINARY_DIR}/advisor_tests_named)
   set_tests_properties(advisor_tests_named PROPERTIES LABELS check TIMEOUT 300)
+  add_test(NAME serve_configure COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_serve_configure.py)
+  set_tests_properties(serve_configure PROPERTIES LABELS check TIMEOUT 240)
 endif()
