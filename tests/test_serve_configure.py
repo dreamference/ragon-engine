@@ -18,9 +18,15 @@ class ServeConfigureTest(unittest.TestCase):
         package.mkdir()
         (package / "proxygen-config.cmake").write_text(
             "include(CMakeFindDependencyMacro)\n"
-            "find_dependency(Sodium CONFIG PATHS \"${CMAKE_CURRENT_LIST_DIR}\" NO_DEFAULT_PATH)\n"
+            "find_dependency(fizz CONFIG PATHS \"${CMAKE_CURRENT_LIST_DIR}\" NO_DEFAULT_PATH)\n"
             "add_library(proxygen::proxygenhttpserver INTERFACE IMPORTED)\n"
             "add_library(Folly::folly_init_init INTERFACE IMPORTED)\n",
+            encoding="utf-8",
+        )
+        # Two levels, as the installed packages have them: proxygen, then fizz, then Sodium.
+        (package / "fizz-config.cmake").write_text(
+            "include(CMakeFindDependencyMacro)\n"
+            "find_dependency(Sodium CONFIG PATHS \"${CMAKE_CURRENT_LIST_DIR}\" NO_DEFAULT_PATH)\n",
             encoding="utf-8",
         )
         if sodium_present:
@@ -40,7 +46,7 @@ class ServeConfigureTest(unittest.TestCase):
         _, run = self.configure()
         self.assertNotEqual(run.returncode, 0, run.stdout)
         self.assertIn("ragon-serve", run.stdout)
-        self.assertIn("Sodium", run.stdout)
+        self.assertIn("dependency Sodium could not be found", " ".join(run.stdout.split()))
 
     def test_complete_proxygen_configures_serve(self):
         self.assert_serve_target(*self.configure(sodium_present=True))

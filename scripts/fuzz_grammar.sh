@@ -15,7 +15,7 @@ OUT=build-fuzz
 mkdir -p "$OUT/corpus" "$OUT/findings"
 # shellcheck disable=SC2086
 nice -n 19 cmake -S . -B "$OUT" -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_CXX_COMPILER="${CLANGXX:-clang++-18}" \
-  -DRAGON_GRAMMAR=ON -DRAGON_SANITIZE=ON ${FUZZ_CMAKE_ARGS:-} > "$OUT/configure.log"
+  -DCMAKE_CUDA_COMPILER= -DRAGON_GRAMMAR=ON -DRAGON_SANITIZE=ON ${FUZZ_CMAKE_ARGS:-} > "$OUT/configure.log"
 nice -n 19 cmake --build "$OUT" -j8 --target ragon-grammar-fuzz > "$OUT/build.log"
 
 # Seeds: one per front end (the first byte picks it; 5 and 6 are the route bodies, chat with bit 3 set).

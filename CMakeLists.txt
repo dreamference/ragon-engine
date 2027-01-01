@@ -569,12 +569,15 @@ if(RAGON_SERVE_MINI_HTTP)
   target_compile_definitions(ragon-serve PRIVATE RAGON_MINI_HTTP=1)
   target_link_libraries(ragon-serve PRIVATE ragon_api Threads::Threads)
 else()
-  find_package(proxygen CONFIG QUIET)
+  # Not QUIET: CMake then names each level of a missing dependency, down to the package that is absent.
+  find_package(proxygen CONFIG)
   if(NOT proxygen_FOUND)
     message(FATAL_ERROR
       "Cannot build ragon-serve: proxygen or a dependency is missing under ${RAGON_PROXYGEN_PREFIX}.\n"
       "${proxygen_NOT_FOUND_MESSAGE}\n"
-      "Provide a complete proxygen installation and its development dependencies, "
+      "The warnings above name what is missing; CMake stops at the first. Provide a complete proxygen installation "
+      "and all its development packages (on Ubuntu among them: libsodium-dev libdwarf-dev libiberty-dev libgflags-dev "
+      "libssl-dev libevent-dev liblz4-dev libsnappy-dev libaio-dev libdouble-conversion-dev), "
       "or configure with -DRAGON_SERVE_MINI_HTTP=ON to use the built-in HTTP front.")
   endif()
   add_executable(ragon-serve src/serve/main.cpp src/link/port.cpp)

@@ -21,7 +21,7 @@ endmacro()
 
 macro(find_package package)
   set(_wanted ${ARGN})
-  if("${package}" MATCHES "^(Python3|Threads|Sodium)$" OR ("${package}" STREQUAL "proxygen" AND DEFINED proxygen_DIR))
+  if("${package}" MATCHES "^(Python3|Threads|Sodium|fizz)$" OR ("${package}" STREQUAL "proxygen" AND DEFINED proxygen_DIR))
     _find_package(${package} ${ARGN})
   elseif("${package}" STREQUAL "${ABSENT}")
     set(${package}_FOUND FALSE)
