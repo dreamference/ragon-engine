@@ -22,6 +22,10 @@
 /cmake/advisor.cmake                    @dreamference/engine
 /scripts/advisor_pair_launch.py         @dreamference/engine
 /src/link/socket.hpp                    @dreamference/engine
+/src/link/cable.hpp                     @dreamference/engine
+/src/link/cable.cpp                     @dreamference/engine
+/tests/link_cable_tests.cpp             @dreamference/engine
+/runs/5453.sh                           @dreamference/engine
 /tests/tools/test_advisor_pair_launch.py @dreamference/engine
 /tests/advisor_fixture/advisor/glm53_stage.hpp @dreamference/engine
 /tests/tools/advisor_pair_cli.py              @dreamference/engine

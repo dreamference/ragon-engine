@@ -29,7 +29,8 @@ inline constexpr uint32_t kStop = 1u << 4;
 // OPEN: the session resumes from a stored prefix (advisor/reuse.hpp): its first chunk starts at any position up to the
 // OPEN's step, the one the last stage answers by ACK.
 inline constexpr uint32_t kResume = 1u << 5;
-inline constexpr uint32_t kKnown = (1u << 6) - 1;
+inline constexpr uint32_t kCable = 1u << 6;  // ROWS: the payload does not follow, it is in the receiver's next slot
+inline constexpr uint32_t kKnown = (1u << 7) - 1;
 }  // namespace flag
 
 struct Header {

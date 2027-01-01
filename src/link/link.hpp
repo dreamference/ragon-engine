@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "link/socket.hpp"
+#include "link/cable.hpp"
 #include "link/frame.hpp"
 #include "link/port.hpp"
 #include "link/secure.hpp"
@@ -72,6 +73,10 @@ struct LinkConfig {
   std::filesystem::path advisor_record;    // sent as it is to who asks for it, read anew each time; empty: there is none
   std::function<bool()> advisor_ready;     // whether a HELLO is answered yet; none: always. Called on the link's thread
   std::vector<Ed25519Key> advisor_peers;   // may ask, as `pinned` may, but not open the link
+  // The direct cable to the neighbor; none: TLS carries everything. Set it only for a cable that joins the two boxes
+  // directly: the ROWS bytes on it are neither encrypted nor signed (docs/stage-link.md section 8).
+  std::shared_ptr<CableCard> cable;
+  Ms cable_wait{5000};                     // dialer: from the connection to the other end's answer, else TLS keeps it
 };
 
 struct Message {
@@ -100,6 +105,11 @@ struct LinkStats {
   uint64_t tcp_bytes_received = 0;
   uint64_t frames_sent = 0;
   uint64_t frames_received = 0;
+  enum class CableUse { kOff, kAgreeing, kInUse };
+  CableUse cable = CableUse::kOff;
+  std::string cable_why;            // while it is not in use: why, in words; empty when the link has none
+  uint64_t cable_bytes_sent = 0;    // ROWS bytes that went over the direct cable, over every connection
+  uint64_t cable_bytes_received = 0;
 };
 
 // Registered owners outlive their registration. release_epoch runs outside the link lock and

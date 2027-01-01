@@ -361,7 +361,7 @@ void test_checker() {
     h.ver = 2;
     expect(!last({h}).empty(), "checker: another wire version is caught");
     expect(!last({frame(Kind(23), 0, 9)}).empty(), "checker: an unknown kind is caught");
-    expect(!last({frame(Kind::Open, 0, 9, 0, 0, 1u << 6)}).empty(), "checker: an unknown flag is caught");
+    expect(!last({frame(Kind::Open, 0, 9, 0, 0, 1u << 7)}).empty(), "checker: an unknown flag is caught");
     expect(!last({frame(Kind::Open, 0, 0)}).empty(), "checker: a session frame for session 0 is caught");
     expect(!last({frame(Kind::Hello, 0)}).empty(), "checker: a second HELLO is caught");
     expect(!last({frame(Kind::Ping, 0, 0, 0, 0, flag::kMore)}).empty(), "checker: a fragmented PING is caught");

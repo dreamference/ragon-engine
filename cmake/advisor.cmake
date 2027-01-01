@@ -11,7 +11,8 @@ target_link_libraries(ragon_stage_model PUBLIC ragon_prefix_kv Threads::Threads)
 # keeps out of this build are still in CTest, as Skipped, so that nobody reads a green run as complete; a build that never
 # runs CTest names them when its configuration ends. tests/advisor_tests_named.py keeps the list whole.
 set(_advisor_tests advisor_admission advisor_packed_load advisor_packed_ops advisor_packed_scripts advisor_pair
-    advisor_pair_night advisor_pair_switch link_certificate link_probe_cli stage_link_service ragon-packed-chain-tests
+    advisor_pair_night advisor_pair_switch link_cable link_certificate link_probe_cli stage_link_service
+    ragon-packed-chain-tests
     ragon-packed-half-tests ragon-packed-half-tests-long shared_memory_probe windows_memory)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   list(APPEND _advisor_tests advisor_pair_recovery)
@@ -56,7 +57,7 @@ if(NOT OpenSSL_FOUND OR NOT nlohmann_json_FOUND)
 endif()
 enable_testing()
 add_library(ragon_link STATIC src/link/frame.cpp src/link/secure.cpp src/link/link.cpp src/link/standin.cpp
-                              src/link/check.cpp src/link/port.cpp)
+                              src/link/check.cpp src/link/port.cpp src/link/cable.cpp)
 target_include_directories(ragon_link PUBLIC src)
 target_compile_features(ragon_link PUBLIC cxx_std_20)
 target_link_libraries(ragon_link PUBLIC OpenSSL::SSL OpenSSL::Crypto nlohmann_json::nlohmann_json Threads::Threads)
@@ -228,6 +229,10 @@ if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
   add_executable(ragon-link-tests tests/link_tests.cpp)
   target_link_libraries(ragon-link-tests PRIVATE ragon_link)
   add_test(NAME link COMMAND ragon-link-tests)
+  add_executable(ragon-link-cable-tests tests/link_cable_tests.cpp)
+  target_link_libraries(ragon-link-cable-tests PRIVATE ragon_link)
+  add_test(NAME link_cable COMMAND ragon-link-cable-tests)
+  set_tests_properties(link_cable PROPERTIES TIMEOUT 120)
   add_test(NAME link_temp_dir COMMAND ${CMAKE_COMMAND} -DPROG=$<TARGET_FILE:ragon-link-tests> -DARG=keys
            -DWORK=${CMAKE_CURRENT_BINARY_DIR}/temp_dir_link -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/temp_dir_check.cmake)
 endif()
