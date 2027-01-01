@@ -28,5 +28,8 @@ constexpr size_t kImageTokenBytes = 4 * 1536 * sizeof(uint16_t);  // 12,288
 // 200-megapixel one is refused.
 constexpr uint64_t kMaxImagePixels = 120000000, kMaxImageSide = 65536;
 constexpr size_t kMaxImageFile = size_t(20) << 20;  // and its largest file
+// The blocks with code tables of their own that a WebP may cut its picture or its alpha into. A block costs its decoder some
+// 40 KB before it has read one of its tables. libwebp's own encoder makes at most 2,614 (2,600 since its version 0.5).
+constexpr uint64_t kMaxWebpCodeBlocks = 4096;
 
 }  // namespace ragon

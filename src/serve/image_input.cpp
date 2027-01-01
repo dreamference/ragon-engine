@@ -6,6 +6,7 @@
 #include <webp/decode.h>
 
 #include "serve/api.hpp"
+#include "serve/webp_codes.hpp"
 #if !defined(RAGON_BACKEND_HIP) && !defined(RAGON_API_HOST_ONLY)
 #define RAGON_NVJPEG  // the CUDA build; every other one decodes JPEGs on the CPU
 #include <dlfcn.h>
@@ -143,6 +144,13 @@ DecodedImage decode_webp(const std::string& bytes, bool pixels) {
   img.width = f.width;
   img.height = f.height;
   if (!pixels) return img;
+  const int64_t blocks = WebpCodes::blocks(p, bytes.size(), f.width, f.height);
+  if (blocks < 0) throw ImageError("the WebP image could not be decoded", "invalid_image");
+  if (blocks > int64_t(kMaxWebpCodeBlocks))
+    throw ImageError("the WebP image is cut into more than " + std::to_string(kMaxWebpCodeBlocks) +
+                         " blocks with code tables of their own, which take too much memory to decode: save it again as PNG, "
+                         "JPEG or a plain WebP",
+                     "invalid_image");
   img.rgb.resize(size_t(f.width) * f.height * 3);
   if (!WebPDecodeRGBInto(p, bytes.size(), img.rgb.data(), img.rgb.size(), f.width * 3))
     throw ImageError("the WebP image could not be decoded", "invalid_image");
