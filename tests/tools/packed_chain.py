@@ -116,6 +116,52 @@ class Front:
             self.line()
 
 
+def cancellation(chain, case):
+    job = JOBS[2] | {"id": 7}
+    after = JOBS[0]
+    queued = JOBS[1] | {"id": "7"}
+    args = ["single", chain.root / "pack0", chain.pins[0], chain.root / "pack1", chain.pins[1]]
+    want = chain.single([job, after])
+    step = 8 if case == "decode" else 2  # 26 prompt tokens in six chunks
+    if case == "finished":
+        with subprocess.Popen([chain.probe, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as front:
+            front.stdin.write(lines([job]))
+            front.stdin.flush()
+            assert same(json.loads(front.stdout.readline()), want[7])
+            tail, _ = front.communicate(lines([{"cancel": 7}, job]), timeout=10)
+            replies = list(map(json.loads, tail.splitlines()))
+            assert front.returncode == 0 and len(replies) == 1 and same(replies[0], want[7]), replies
+        return
+    tail = {
+        "prompt": [{"cancel": 7}, after],
+        "decode": [{"cancel": 7}, after],
+        "queued": [queued, queued, {"cancel": "7"}, {"cancel": "unknown"}, after],
+        "malformed": [{"cancel": [7]}, after],
+        "oversize": ["x" * 4097, after],
+        "eof": [],
+    }[case]
+    done = chain.run(*args, str(step), jobs=[job, *tail])
+    assert done.returncode == 0, done
+    replies = list(map(json.loads, done.stdout.splitlines()))
+    stopped = [a for a in replies if a.get("error") == "cancelled"]
+    expected = {"prompt": [7], "decode": [7], "queued": ["7", "7"]}.get(case, [])
+    assert [a["id"] for a in stopped] == expected, replies
+    assert all(set(a) == {"id", "error", "why"} and a["why"] for a in stopped), stopped
+    completed = [a for a in replies if "ids" in a]
+    ids = ([7] if case not in ("prompt", "decode") else []) + ([after["id"]] if tail else [])
+    assert [a["id"] for a in completed] == ids and all(same(a, want[a["id"]]) for a in completed), replies
+    bad = [a for a in replies if a.get("error") == "bad_job"]
+    assert len(bad) == int(case in ("malformed", "oversize")), replies
+    assert all(a["id"] is None and a["why"] for a in bad), bad
+    assert len(replies) == len(stopped) + len(completed) + len(bad), replies
+    assert f"sessions={1 + bool(tail)} " in done.stderr, done.stderr
+    if case in ("prompt", "decode"):
+        assert f"first_runs={step}\n" in done.stderr, done.stderr
+
+
+CANCEL_CASES = ("prompt", "decode", "queued", "malformed", "oversize", "eof", "finished")
+
+
 def over_the_link(chain):
     want = chain.single(JOBS)
     assert [len(want[j["id"]]["ids"]) for j in JOBS] == [j["max_new"] for j in JOBS], want
@@ -205,6 +251,11 @@ def main():
     probe, keygen = sys.argv[1:3]
     with tempfile.TemporaryDirectory() as tmp:
         chain = Chain(probe, keygen, Path(tmp))
+        for case in (sys.argv[3:] or CANCEL_CASES):
+            cancellation(chain, case)
+            print(f"{case} pass")
+        if sys.argv[3:]:
+            return
         # A stage that says nothing more is ended, so that the test fails and does not wait.
         silent = threading.Timer(30, chain.end)
         silent.start()

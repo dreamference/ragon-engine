@@ -66,9 +66,49 @@ struct Loaded {
   }
 };
 
+// Deliver the first job, then the remaining input (including EOF) during exactly one model run.
+class StepInput final : public std::streambuf {
+ public:
+  explicit StepInput(std::istream& source) {
+    std::getline(source, first_);
+    first_ += '\n';
+    rest_.assign(std::istreambuf_iterator<char>(source), {});
+    setg(first_.data(), first_.data(), first_.data() + first_.size());
+  }
+
+  void inside_step() {
+    std::unique_lock lock(mu_);
+    started_ = true;
+    changed_.notify_one();
+    check(changed_.wait_for(lock, std::chrono::seconds(3), [&] { return drained_; }),
+          "the job reader did not consume input during the step");
+  }
+
+ private:
+  int_type underflow() override {
+    std::unique_lock lock(mu_);
+    check(changed_.wait_for(lock, std::chrono::seconds(3), [&] { return started_; }), "the step did not start");
+    if (!rest_.empty() && !delivered_) {
+      delivered_ = true;
+      setg(rest_.data(), rest_.data(), rest_.data() + rest_.size());
+      return traits_type::to_int_type(*gptr());
+    }
+    drained_ = true;
+    changed_.notify_one();
+    return traits_type::eof();
+  }
+
+  std::string first_, rest_;
+  std::mutex mu_;
+  std::condition_variable changed_;
+  bool started_ = false, delivered_ = false, drained_ = false;
+};
+
 // Both halves behind one interface: the run without a link that the chain must equal.
 struct Whole final : StageModel {
   StageModel &front, &back;
+  std::function<void()> before_run;
+  size_t sessions = 0, first_runs = 0;
   Whole(StageModel& f, StageModel& b) : front(f), back(b) {}
   uint32_t row_bytes() const override { return front.row_bytes(); }
   uint32_t max_rows() const override { return front.max_rows(); }
@@ -76,7 +116,10 @@ struct Whole final : StageModel {
   bool has_head() const override { return true; }
   uint64_t max_context() const override { return front.max_context(); }
   uint32_t vocab() const override { return front.vocab(); }
-  void open(uint32_t s) override { front.open(s), back.open(s); }
+  void open(uint32_t s) override {
+    ++sessions;
+    front.open(s), back.open(s);
+  }
   const char* close(uint32_t s) override {
     const char *a = front.close(s), *b = back.close(s);
     return a ? a : b;
@@ -84,6 +127,8 @@ struct Whole final : StageModel {
   bool knows(uint32_t s) const override { return front.knows(s) && back.knows(s); }
   uint64_t position(uint32_t s) const override { return back.position(s); }
   void run_tokens(uint32_t s, const uint32_t* tokens, uint32_t n) override {
+    if (sessions == 1) ++first_runs;
+    if (before_run) before_run();
     front.run_tokens(s, tokens, n);
     std::vector<uint8_t> rows(size_t(n) * row_bytes());
     front.read_rows(rows.data());
@@ -246,10 +291,21 @@ int main(int argc, char** argv) try {
     Loaded half(argv[2], std::stoi(argv[3]), argv[4]);
     against_reference(*half.stage, half.half, Reference(argv[5], argv[6], argv[4]));
     std::cout << "rows pass\n";
-  } else if (mode == "single" && argc == 6) {
+  } else if (mode == "single" && (argc == 6 || argc == 7)) {
     Loaded front(argv[2], 0, argv[3]), back(argv[4], 1, argv[5]);
     Whole whole(*front.stage, *back.stage);
-    answer_jobs(whole, nullptr, {}, &kChat, std::cin, lines, {});
+    if (argc == 7) {
+      StepInput buffer(std::cin);
+      std::istream input(&buffer);
+      const size_t step = std::stoul(argv[6]);
+      whole.before_run = [&] {
+        if (whole.sessions == 1 && whole.first_runs == step) buffer.inside_step();
+      };
+      answer_jobs(whole, nullptr, {}, &kChat, input, lines, {});
+      std::cerr << "sessions=" << whole.sessions << " first_runs=" << whole.first_runs << "\n";
+    } else {
+      answer_jobs(whole, nullptr, {}, &kChat, std::cin, lines, {});
+    }
   } else if (mode == "drive" && argc == 7) {
     Loaded front(argv[2], 0, argv[3]);
     ragon::link::Link link(linked(*front.stage, argv + 4));
