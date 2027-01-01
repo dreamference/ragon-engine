@@ -164,6 +164,7 @@ gpu metal_kernels metal
 host metal_plan
 host metal_projection metal
 gpu metal_stage metal
+gpu metal_vision metal
 host mini_http
 gpu own_memory hip
 host windows_memory
