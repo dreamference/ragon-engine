@@ -61,6 +61,7 @@
 /src/backend/metal/stage_buffers.mm           @dreamference/engine
 /tests/mac_stage_tests.cpp                    @dreamference/engine
 /tests/mac_stage_load_tests.cpp               @dreamference/engine
+/tests/metal_equal_prompts_tests.mm          @dreamference/engine
 /tests/metal_stage_tests.mm                   @dreamference/engine
 /src/advisor/mac_stage_run.hpp                @dreamference/engine
 /src/advisor/mac_stage_run.cpp                @dreamference/engine
@@ -287,6 +288,7 @@
 /runs/5316.sh @dreamference/engine
 /runs/5336.sh @dreamference/engine
 /runs/6494.sh @dreamference/engine
+/runs/7179.sh @dreamference/engine
 /runs/6516.sh @dreamference/engine
 /runs/4621.sh @dreamference/engine
 /runs/4621.ps1 @dreamference/engine

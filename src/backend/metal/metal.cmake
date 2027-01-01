@@ -102,6 +102,12 @@ add_executable(ragon-metal-kernel-tests tests/metal_kernel_tests.mm)
 target_compile_options(ragon-metal-kernel-tests PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(ragon-metal-kernel-tests PRIVATE ragon_metal)
 add_test(NAME metal_kernels COMMAND ragon-metal-kernel-tests)
+# Equal prompts give equal bits from load to load (made weights; a stalled GPU wait ends at the limit).
+add_executable(ragon-metal-equal-prompts-tests tests/metal_equal_prompts_tests.mm)
+target_compile_options(ragon-metal-equal-prompts-tests PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(ragon-metal-equal-prompts-tests PRIVATE ragon_metal)
+add_test(NAME metal_equal_prompts COMMAND ragon-metal-equal-prompts-tests)
+set_tests_properties(metal_equal_prompts PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
 # The chat fields of a client adapter on the built server, with a drafter and without one.
 # An attention-only checkpoint must start with exactly the slots planned from its config.
 add_test(NAME metal_start_plan_native COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_start_plan_test.py
