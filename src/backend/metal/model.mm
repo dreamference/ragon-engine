@@ -1379,7 +1379,9 @@ void Model::layer(size_t i, int T, int pos0, const Dump& dump) {
   }
 }
 
-void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const Dump& dump) {
+void Model::pictures(std::vector<PictureSpan>) {}
+
+void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const Dump& dump, const PictureRows&) {
   if (T > (all_logits ? C_ : Ct_)) fail("forward: T exceeds the chunk");
   if (pos0 + T > max_ctx_) fail("forward: context exceeds max_ctx");
   if (all_logits && T > logit_rows_) fail("forward: more rows of logits than loaded for (load with full_logits)");
@@ -1395,7 +1397,7 @@ void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const
       return;
     }
   }
-  if (ids) std::memcpy(ids_.host<uint32_t>(), ids, size_t(T) * 4);  // null: the ids are already on the device
+  if (ids) std::transform(ids, ids + T, ids_.host<uint32_t>(), [&](uint32_t id) { return id < uint32_t(V_) ? id : 0; });
   if (ids && !verify_) {
     sh_observe(ids, cut ? cut : T, pos0);
     if (cut) {

@@ -17,6 +17,7 @@
 #include "backend/metal/ane_ffn.hpp"
 #include "backend/metal/device.hpp"
 #include "backend/metal/slot_plan.hpp"
+#include "core/picture_rope.hpp"
 
 namespace ragon::metal {
 
@@ -122,9 +123,16 @@ class Model {
   // RAGON_METAL_MEMLOG=1: the device's allocated bytes, the process footprint and each checkpoint file's residency.
   void mem_log(const char* when) const;
   void reset();  // a new sequence: zero the recurrent and conv states (the KV cache is overwritten by position)
+  // The pictures of the current slot's prompt, set before the prompt is read (none: text) and kept with the slot. Where they
+  // stand gives every row its rotary positions, also of what is written after them; a row keeps its index in the KV cache.
+  void pictures(std::vector<PictureSpan> spans);
+  // A picture's rows, [len][hidden] BF16, for the forward that reads its ids. They may lie where the last one's did: the
+  // model is done with those.
+  using PictureRows = std::function<View(const PictureSpan&)>;
   // Runs T <= chunk tokens at positions pos0.. and leaves logits for the last row (all rows if all_logits) in
   // logits(). With dump set, syncs at each check point and hands the buffer to it.
-  void forward(const uint32_t* ids, int T, int pos0, bool all_logits, const Dump& dump = nullptr);
+  void forward(const uint32_t* ids, int T, int pos0, bool all_logits, const Dump& dump = nullptr,
+               const PictureRows& rows = nullptr);
   // A new sequence's whole prompt (P tokens from position 0) in chunk-sized pieces, layer by layer: each layer's
   // weights are dequantized once for all chunks. Same kernels on the same inputs as forward() chunk by chunk, so
   // the same results; RAGON_METAL_LAYER_MAJOR=0 runs the chunk loop instead. Leaves the last row's logits.

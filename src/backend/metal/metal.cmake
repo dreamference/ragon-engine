@@ -159,6 +159,11 @@ add_executable(ragon-metal-vision-tests tests/metal_vision_tests.mm)
 target_compile_options(ragon-metal-vision-tests PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(ragon-metal-vision-tests PRIVATE ragon_metal nlohmann_json::nlohmann_json)
 add_test(NAME metal_vision COMMAND ragon-metal-vision-tests)
+# Pictures in the text model, on made weights; needs a Metal device, no model.
+add_executable(ragon-metal-picture-rows-tests tests/metal_picture_rows_tests.mm)
+target_compile_options(ragon-metal-picture-rows-tests PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(ragon-metal-picture-rows-tests PRIVATE ragon_metal nlohmann_json::nlohmann_json)
+add_test(NAME metal_picture_rows COMMAND ragon-metal-picture-rows-tests)
 # Whether a stage of the three-Mac advisor chain may load, from the shard headers: host only, no GPU.
 add_executable(ragon-mac-stage-tests tests/mac_stage_tests.cpp src/advisor/mac_stage.cpp)
 target_compile_features(ragon-mac-stage-tests PRIVATE cxx_std_20)

@@ -352,3 +352,5 @@
 /src/backend/metal/vision.metal @dreamference/engine
 /tests/metal_vision_tests.mm @dreamference/engine
 /tests/vision_reference.hpp @dreamference/engine
+/tests/made_text_model.hpp @dreamference/engine
+/tests/metal_picture_rows_tests.mm @dreamference/engine
