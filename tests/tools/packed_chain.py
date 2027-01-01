@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -122,6 +123,20 @@ def cancellation(chain, case):
     queued = JOBS[1] | {"id": "7"}
     args = ["single", chain.root / "pack0", chain.pins[0], chain.root / "pack1", chain.pins[1]]
     want = chain.single([job, after])
+    if case == "linkwait":
+        front = chain.drive(ports.free())
+        try:
+            front.wait("down")
+            # The bad-job reply confirms admission of the preceding job. Give it time to enter the 30 s link wait.
+            assert front.tell(lines([job, {}]).rstrip().encode())["error"] == "bad_job"
+            time.sleep(1)
+            tail, _ = front.process.communicate(lines([{"cancel": 7}]), timeout=5)
+            replies = [a for a in map(json.loads, tail.splitlines()) if "state" not in a]
+            assert front.process.returncode == 0 and replies == [{"id": 7, "error": "cancelled", "why": "cancelled"}], replies
+        finally:
+            front.process.kill()
+            front.process.wait()
+        return
     if case.startswith("link-"):
         stage, port = chain.serve()
         try:
@@ -147,16 +162,18 @@ def cancellation(chain, case):
             replies = list(map(json.loads, tail.splitlines()))
             assert front.returncode == 0 and len(replies) == 1 and same(replies[0], want[7]), replies
         return
-    if case == "pressure":
-        waiting = queued | {"padding": "x" * 256}
-        count = 32
-        done = chain.run(*args, str(step), jobs=[job, *([waiting] * count), {"cancel": "7"}, {"cancel": 7}])
-        assert done.returncode == 0 and f"sessions=1 first_runs={step}\n" in done.stderr, done
+    if case in ("burst", "pressure"):
+        if case == "burst":
+            jobs = [after | {"id": f"b{i}"} for i in range(40)]
+            controls = []
+        else:
+            # Legal lines can each occupy the entire waiting budget. The trailing cancel arrives after job 0 ends.
+            jobs = [after | {"id": i, "padding": "x" * 4000} for i in range(3)]
+            controls = [{"cancel": 0}]
+        done = chain.run(*args, jobs=[*jobs, *controls])
         replies = list(map(json.loads, done.stdout.splitlines()))
-        assert len(replies) == count + 1 and sum(a["id"] == 7 and a["error"] == "cancelled" for a in replies) == 1
-        errors = [a["error"] for a in replies if a["id"] == "7"]
-        assert len(errors) == count and set(errors) == {"busy", "cancelled"}, replies
-        assert errors.count("cancelled") <= 4096 // len(json.dumps(waiting)), replies
+        assert done.returncode == 0 and [a["id"] for a in replies] == [j["id"] for j in jobs], replies
+        assert all("ids" in a and same(a, want[after["id"]]) for a in replies), replies
         return
     tail = {
         "prompt": [{"cancel": 7}, after],
@@ -186,7 +203,7 @@ def cancellation(chain, case):
         assert f"first_runs={step}\n" in done.stderr, done.stderr
 
 
-CANCEL_CASES = ("prompt", "decode", "queued", "malformed", "oversize", "eof", "finished", "integer", "pressure", "link-prompt", "link-decode")
+CANCEL_CASES = ("prompt", "decode", "queued", "malformed", "oversize", "eof", "finished", "integer", "burst", "pressure", "linkwait", "link-prompt", "link-decode")
 
 
 def over_the_link(chain):

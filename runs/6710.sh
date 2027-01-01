@@ -8,7 +8,7 @@ head=${RUN_HEAD:-$(git -C "$root" rev-parse HEAD)} || exit 1
 result=FAIL
 if "$build/ragon-pair-tests" cancellable-prompt-overlap &&
     python3 "$root/tests/tools/packed_chain.py" "$build/ragon-packed-chain-tests" ssh-keygen \
-    prompt decode queued malformed oversize eof finished integer pressure link-prompt link-decode; then
+    prompt decode queued malformed oversize eof finished integer burst pressure linkwait link-prompt link-decode; then
     result=PASS
 fi
 printf 'RUN-RESULT issue=6710 result=%s platform=%s head=%s needs=none\n' "$result" "$(uname -s)" "$head"
