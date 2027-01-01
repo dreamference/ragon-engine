@@ -14,7 +14,31 @@ inline float rb(float x) { return float(bfloat(x)); }
 // past the tensors' extents (N 4,304 ends inside a tile).
 struct LinearArgs {
   uint M, N, K;
+  uint act, residual;  // vision.hpp's Act; whether out is added to
 };
+
+// x times the normal distribution's Phi(x), GELU. MSL has no erf: Phi(-z) = exp(-z^2 / 2) g(1 / (1 + 0.3 z)) for z >= 0, g a
+// polynomial fitted here to a relative error of 2.2e-6 up to z = 13, past which Phi(-z) < 2^-126. Written for the tail, it
+// keeps the digits that 1 + erf(x) loses below -3.
+inline float gelu_erf(float x) {
+  const float z = min(fabs(x), 13.f), t = 1 / (1 + 0.3f * z);
+  float g = -0.084590085f;
+  g = g * t + 0.24056067f;
+  g = g * t - 0.048625562f;
+  g = g * t + 0.16474941f;
+  g = g * t + 0.10671102f;
+  g = g * t + 0.12127327f;
+  g = g * t - 7.9665464e-05f;
+  const float q = exp(-0.5f * z * z) * g;
+  return x < 0 ? (x <= -13 ? 0.f : x * q) : x * (1 - q);
+}
+// 0.5 x (1 + tanh(sqrt(2 / pi) (x + 0.044715 x^3))), the published approximation of it, as a logistic function: the same
+// value, and digits below -4 as well.
+inline float gelu_tanh(float x) {
+  if (x < -10) return 0;
+  const float z = min(x, 10.f);
+  return x / (1 + exp(-2 * 0.7978845608028654f * (z + 0.044715f * z * z * z)));
+}
 kernel void vis_linear(device bfloat* x [[buffer(0)]], device bfloat* w [[buffer(1)]], device const bfloat* b [[buffer(2)]],
                        device bfloat* out [[buffer(3)]], constant LinearArgs& a [[buffer(4)]],
                        uint2 tg [[threadgroup_position_in_grid]]) {
@@ -31,7 +55,12 @@ kernel void vis_linear(device bfloat* x [[buffer(0)]], device bfloat* w [[buffer
     if (y.is_valid_element(i)) {
       const auto at = y.get_multidimensional_index(i);
       const uint r = tg.y * 64 + uint(at[1]), c = tg.x * 64 + uint(at[0]);
-      if (c < a.N) out[(ulong)r * a.N + c] = r < a.M ? bfloat(y[i] + float(b[c])) : bfloat(0);
+      if (c >= a.N) continue;
+      device bfloat& o = out[(ulong)r * a.N + c];
+      float v = rb(y[i] + float(b[c]));
+      if (a.act == 1) v = rb(gelu_tanh(v));
+      if (a.act == 2) v = rb(gelu_erf(v));
+      o = r < a.M ? bfloat(a.residual ? float(o) + v : v) : bfloat(0);
     }
 }
 

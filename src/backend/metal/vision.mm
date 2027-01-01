@@ -18,6 +18,7 @@ namespace ragon::metal {
 namespace {
 
 constexpr uint32_t kTile = 64;  // rows of a tile of vis_linear
+constexpr uint32_t kChunk = 8192;  // rows of an MLP or of the merger at a time: what act_ holds
 uint32_t tiles(uint32_t n) { return (n + kTile - 1) / kTile; }
 
 uint16_t to_bf16(float f) {  // to nearest, ties to even
@@ -32,8 +33,8 @@ namespace vision_kernels {
 
 void open(Queue& q) { q.open(kMetalVisionSource); }
 
-void linear(Queue& q, View x, uint32_t M, const Linear& l, View out, Act, bool) {
-  const struct { uint32_t M, N, K; } a{M, l.N, l.K};
+void linear(Queue& q, View x, uint32_t M, const Linear& l, View out, Act act, bool residual) {
+  const struct { uint32_t M, N, K; Act act; uint32_t residual; } a{M, l.N, l.K, act, residual};
   id<MTLComputeCommandEncoder> e = q.encoder();
   [e setComputePipelineState:q.pipe("vis_linear")];
   bind(e, {x, l.w, l.b, out});
@@ -98,7 +99,7 @@ VisionTower::VisionTower(const std::string& dir, Options o)
   q_.lease = &lease_;
   load(o);
   q_.room = o.workspace;
-  const size_t P = size_t(tiles(max_patches_)) * kTile;
+  const size_t P = (size_t(max_patches_) + 4 * kTile - 1) / (4 * kTile) * (4 * kTile);  // whole tiles of the merger's rows too
   const auto alloc = [&](size_t bytes) {
     const View v = q_.alloc(bytes);
     workspace_ += [v.buf allocatedSize];
@@ -108,6 +109,7 @@ VisionTower::VisionTower(const std::string& dir, Options o)
   xn_ = alloc(P * c_.hidden * 2);
   qkv_ = alloc(P * std::max(3 * c_.hidden, c_.patch_dim()) * 2);
   attn_ = alloc(P * c_.hidden * 2);
+  act_ = alloc(std::min<size_t>(P, kChunk) * std::max(c_.inter, c_.merged()) * 2);
   pos_idx_ = alloc(4 * P * 4);
   pos_wt_ = alloc(4 * P * 2);
   rot_pos_ = alloc(2 * P * 4);
@@ -171,8 +173,8 @@ View VisionTower::embed(const uint16_t* patches, int gh, int gw) {
 
 View VisionTower::attend(int i) {
   const std::string b = "blocks." + std::to_string(i) + ".";
-  const uint32_t hidden = uint32_t(c_.hidden), heads = uint32_t(c_.heads);
-  vision_kernels::norm(q_, x_, t_.at(b + "norm1.weight"), t_.at(b + "norm1.bias"), xn_, n_, hidden);
+  const uint32_t heads = uint32_t(c_.heads);
+  norm(b + "norm1");
   vision_kernels::linear(q_, xn_, n_, linear(b + "attn.qkv", 3 * c_.hidden, c_.hidden), qkv_);
   vision_kernels::rotary(q_, qkv_, rot_pos_, turns_, n_, heads);
   vision_kernels::attention(q_, qkv_, attn_, n_, heads);
@@ -180,10 +182,41 @@ View VisionTower::attend(int i) {
   return attn_;
 }
 
-void VisionTower::norm(const std::string&) {}
-void VisionTower::mlp(const std::string&, uint32_t, int, int, int, vision_kernels::Act, View, bool) {}
-View VisionTower::block(int) { return x_; }
-void VisionTower::merge(View) {}
-void VisionTower::forward(const uint16_t* patches, int gh, int gw, View) { embed(patches, gh, gw); }
+void VisionTower::norm(const std::string& layer) {
+  vision_kernels::norm(q_, x_, t_.at(layer + ".weight"), t_.at(layer + ".bias"), xn_, n_, uint32_t(c_.hidden));
+}
+
+void VisionTower::mlp(const std::string& layer, uint32_t rows, int in, int inter, int width, vision_kernels::Act act, View out,
+                      bool residual) {
+  for (uint32_t r = 0; r < rows; r += kChunk) {
+    const uint32_t m = std::min(kChunk, rows - r);
+    vision_kernels::linear(q_, xn_.at(size_t(r) * in * 2), m, linear(layer + "1", inter, in), act_, act);
+    vision_kernels::linear(q_, act_, m, linear(layer + "2", width, inter), out.at(size_t(r) * width * 2),
+                           vision_kernels::Act::none, residual);
+    if (r + m < rows) q_.flush();
+  }
+}
+
+View VisionTower::block(int i) {
+  const std::string b = "blocks." + std::to_string(i) + ".";
+  attend(i);
+  vision_kernels::linear(q_, attn_, n_, linear(b + "attn.proj", c_.hidden, c_.hidden), x_, vision_kernels::Act::none, true);
+  norm(b + "norm2");
+  mlp(b + "mlp.linear_fc", n_, c_.hidden, c_.inter, c_.hidden, vision_kernels::Act::gelu_tanh, x_, true);
+  q_.sync();
+  return x_;
+}
+
+void VisionTower::merge(View out) {
+  norm("merger.norm");
+  mlp("merger.linear_fc", n_ / 4, c_.merged(), c_.merged(), c_.out, vision_kernels::Act::gelu_erf, out, false);
+  q_.sync();
+}
+
+void VisionTower::forward(const uint16_t* patches, int gh, int gw, View out) {
+  embed(patches, gh, gw);
+  for (int i = 0; i < c_.depth; ++i) block(i);
+  merge(out);
+}
 
 }  // namespace ragon::metal
