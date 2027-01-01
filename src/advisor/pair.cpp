@@ -852,7 +852,12 @@ bool StageServer::run(std::optional<Ms> most) {
     }
     if (!link_.next(&e, downstream_ ? Ms(0) : Ms(100))) {
       if (link_.stopped()) break;
-      if ((left = most && std::chrono::steady_clock::now() - start >= *most && !link_.stats().connections)) break;
+      if (most && std::chrono::steady_clock::now() - start >= *most) {
+        uint64_t connections = 0;
+        link_.wait_up(Ms(0), &connections);
+        if ((left = connections == 0)) break;
+        most.reset();
+      }
       if (downstream_ && !returned) events_->wait(Ms(100));
       continue;
     }
