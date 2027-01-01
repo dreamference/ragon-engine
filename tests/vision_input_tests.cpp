@@ -483,6 +483,44 @@ void test_alpha_decoders() {
       for (size_t c = 0; c < want[i].size(); ++c) want[i][c] = on_white(raw[i * 4 + c], raw[i * 4 + 3]);
     check_pixels(name, bytes, want, rounded);
   }
+
+  // PNG bKGD and gAMA metadata are ignored: blending stays in sample space on white.
+  {
+    std::string meta_png;
+    png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    png_infop info = png_create_info_struct(png);
+    png_set_write_fn(png, &meta_png, png_write_mem, png_flush_mem);
+    png_set_IHDR(png, info, kAlphaW, kAlphaH, 8, PNG_COLOR_TYPE_RGB_ALPHA, PNG_INTERLACE_NONE,
+                 PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    png_color_16 bg{};
+    bg.green = 255;
+    png_set_bKGD(png, info, &bg);
+    png_set_gAMA(png, info, 1.0);
+    png_write_info(png, info);
+    std::vector<png_bytep> rows(kAlphaH);
+    for (int y = 0; y < kAlphaH; ++y) rows[y] = const_cast<png_bytep>(rgba.data() + size_t(y) * kAlphaW * 4);
+    png_write_image(png, rows.data());
+    png_write_end(png, nullptr);
+    png_destroy_write_struct(&png, &info);
+    check_pixels("PNG RGBA ignores bKGD and gAMA", meta_png, white, rounded);
+  }
+
+  // Hidden RGB under alpha 0 does not enter hash_pixels or ImageRegistry.
+  {
+    std::vector<uint8_t> alt = rgba;
+    for (size_t i = 0; i < kAlphaW * kAlphaH; ++i)
+      if (alt[i * 4 + 3] == 0) {
+        alt[i * 4 + 0] = 240;
+        alt[i * 4 + 1] = 10;
+        alt[i * 4 + 2] = 5;
+      }
+    const DecodedImage d1 = decode_image(encode_png(rgba, kAlphaW, kAlphaH, PNG_COLOR_TYPE_RGB_ALPHA, 4));
+    const DecodedImage d2 = decode_image(encode_png(alt, kAlphaW, kAlphaH, PNG_COLOR_TYPE_RGB_ALPHA, 4));
+    ImageRegistry reg;
+    const bool same = hash_pixels(d1) == hash_pixels(d2) && reg.id_for(hash_pixels(d1)) == reg.id_for(hash_pixels(d2));
+    expect(same, "transparent pixels with different hidden colours share one pixel hash and registry id");
+    if (same) std::printf("PASS: transparent hidden colours share hash and registry id\n");
+  }
 }
 
 // A transparent PNG that ends halfway, after rows were read: the usual error, and no picture.
@@ -524,6 +562,26 @@ void test_opaque_decoders() {
   expect(n != 0, "opaque WebP fixture encodes");
   if (n != 0) check_pixels("opaque WebP lossless", std::string(reinterpret_cast<char*>(out), n), colours);
   WebPFree(out);
+
+  uint8_t* lossy_out = nullptr;
+  const size_t lossy_n = WebPEncodeRGB(rgb.data(), kAlphaW, kAlphaH, kAlphaW * 3, 90.0f, &lossy_out);
+  expect(lossy_n != 0, "opaque lossy WebP fixture encodes");
+  if (lossy_n != 0) {
+    const std::string lossy_bytes(reinterpret_cast<char*>(lossy_out), lossy_n);
+    WebPBitstreamFeatures features{};
+    std::vector<uint8_t> want_rgb(rgb.size());
+    const bool ok = WebPGetFeatures(lossy_out, lossy_n, &features) == VP8_STATUS_OK && features.format == 1 &&
+                    !features.has_alpha &&
+                    WebPDecodeRGBInto(lossy_out, lossy_n, want_rgb.data(), want_rgb.size(), kAlphaW * 3) != nullptr;
+    expect(ok, "opaque lossy WebP fixture has format 1 without alpha");
+    if (ok) {
+      const DecodedImage got = decode_image(lossy_bytes);
+      const bool match = got.width == kAlphaW && got.height == kAlphaH && got.rgb == want_rgb;
+      expect(match, "opaque WebP lossy pixels match WebPDecodeRGBInto");
+      if (match) std::printf("PASS: opaque WebP lossy pixels match\n");
+    }
+  }
+  WebPFree(lossy_out);
 
   // The existing CPU JPEG control keeps its bound for the lossy grayscale gradient.
   std::vector<uint8_t> big(size_t(64) * 48 * 3);
