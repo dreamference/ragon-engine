@@ -125,9 +125,9 @@ def free_port():
         return str(s.getsockname()[1])
 
 
-def start_fails(root, *flags, code=3, env={}):
+def start_fails(root, *flags, code=3, env={}, common=FLAGS):
     """A start that must be refused: its output, in which the server was never ready."""
-    done = subprocess.run(server_argv(root, "--port", free_port(), *FLAGS, *flags, metal=True), env={**CLEAN_ENV, **ENV, **env},
+    done = subprocess.run(server_argv(root, "--port", free_port(), *common, *flags, metal=True), env={**CLEAN_ENV, **ENV, **env},
                           capture_output=True, text=True, timeout=120)
     log = done.stdout + done.stderr
     assert done.returncode == code and "listening on" not in log, f"exit {done.returncode}: {log[-2000:]}"
@@ -181,6 +181,27 @@ def weights_that_metal_copies_are_planned(root):
     assert "refused to start: pictures: 300.0 GB of the tower cannot be read in place: no room for 1 sessions" in log, log
     with running_server(root, *FLAGS, "--vision", "on", env={**ENV, "RAGON_STANDIN_TOWER_COPIES": "1000000000"}, metal=True) as server:
         says(ok(server, "/v1/chat/completions", chat(part(RED))), "A")
+
+
+def a_small_mac_has_room_for_what_metal_copies(root):
+    """A 32 GB Mac without --sessions starts with a warning while it takes some of the 6,144 MB to be kept free, never with a plan
+    above its memory. Both also hold when Metal copies 20 MiB of the tower, which the first plan does not know."""
+    flags = ["--max-context", str(CONTEXT), "--chunk", "128", "--admit-reserve-mb", "0", "--start-wait-seconds", "0", "--vision", "on"]
+
+    def env(available, copies=20 << 20):
+        return {**ENV, "RAGON_STANDIN_HOST_MB": f"{available} 32768", "RAGON_STANDIN_TOWER_COPIES": str(copies)}
+
+    log = start_fails(root, common=flags, env=env(1))
+    plan = int(re.search(r"refused to start: .* needs (\d+) MB and only 1 MB is available", log)[1])
+    log = start_fails(root, common=flags, env=env(plan + 19))
+    assert re.search(rf"refused to start: pictures: .* of the tower cannot be read in place: .* needs {plan + 20} MB and only {plan + 19} MB", log), log
+    # the plan fits to the megabyte; the first one kept the reserve free and the copies take of it; they leave it free
+    for available, copies, warned in ((plan, 0, plan), (plan + 20, 20 << 20, plan + 20), (plan + 6144, 20 << 20, plan + 20), (plan + 6164, 20 << 20, None)):
+        with running_server(root, *flags, env=env(available, copies), metal=True) as server:
+            says(ok(server, "/v1/chat/completions", chat(part(RED))), "A")
+            note, log = server.request("/model_info")[1].get("sessions_note", ""), server.log()
+            assert ("WARNING: this 32 GB Mac" in log) == (warned is not None), (available, log)
+            assert warned is None or f"(plan {warned} MB, {available} MB available, 6144 MB should stay free)" in note, (available, note)
 
 
 def a_picture_the_tower_failed_on(root):
@@ -358,6 +379,7 @@ def main():
         run(on_needs_a_plan_with_room, root)
         run(on_needs_memory_that_comes_back if METAL else weights_that_metal_copies_are_planned, root)
         if not METAL:
+            run(a_small_mac_has_room_for_what_metal_copies, root)
             run(a_picture_the_tower_failed_on, root)
         run(a_restart_gives_a_picture_another_id, root)
         try:

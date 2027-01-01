@@ -12,7 +12,7 @@ string(REPLACE "#import " "#include " source "${source}")
 file(CONFIGURE OUTPUT ${metal_serve} CONTENT "${source}" @ONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/serve/metal_serve.mm)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/images.cmake)
-set(metal_standin src/serve/api.cpp src/serve/session_store.cpp src/serve/host_memory.cpp src/serve/request_span.cpp
+set(metal_standin src/serve/api.cpp src/serve/session_store.cpp tests/metal_standin/host_memory.cpp src/serve/request_span.cpp
     src/core/sampling.cpp src/core/safetensors.cpp src/backend/metal/vision_weights.cpp src/link/port.cpp
     $<$<PLATFORM_ID:Linux>:${CMAKE_CURRENT_SOURCE_DIR}/tests/standin_listen.cpp>)
 add_executable(ragon-metal-serve-standin ${metal_serve} ${metal_standin})
