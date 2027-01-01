@@ -353,8 +353,7 @@ class Link {
   std::unique_ptr<Lane> lane_;
   std::string cable_fault_;  // the cable failed once: this link does not use it again, and says this
   std::chrono::steady_clock::time_point cable_until_;  // dialer, while agreeing: then it refuses
-  std::vector<Arrival> arrivals_;
-  size_t arrived_ = 0;                                  // of arrivals_: read already
+  std::vector<Arrival> arrivals_;  // the unread ones, no more than the slots
   uint64_t sent_slots_ = 0, written_slots_ = 0, returned_slots_ = 0;  // ours: given to the card, done by it, read there
   uint64_t taken_slots_ = 0, told_slots_ = 0;           // the peer's: read here, and what it was told of that
   std::optional<std::chrono::steady_clock::time_point> awaits_bytes_;  // since when a header is here without its bytes

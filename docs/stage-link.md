@@ -397,12 +397,16 @@ frames after it wait meanwhile. A slot is used again when the receiver has repor
 sent. While none is free `ROWS` wait and other messages go on. So up to 4 MiB are past the order of section 3, 0.3 ms at
 100 Gbit/s.
 
-**What ends it.** The keys end with the connection, also when it was ended for another reason; the next connection agrees
-anew with new ones. A write that the card reports failed (a pulled cable: within about 2 s), or bytes that have not
-followed their header after `dead_after`, end the connection: the running answers fail once with `advisor_peer_lost`, as
-on any lost connection. That link does not use the cable again: each later connection starts with a `REFUSE` that names
-the failure, and the rows go over TLS until the stage is started again. A lost peer is not always told from a lost
-cable, so a box that lost its power can have the same effect.
+**What ends it.** The keys end with the connection, also when it was ended for another reason; the next connection
+agrees anew with new ones. One key can last longer: the dialer's, when the connection ends while its card still looks up
+the listener's address. It ends when that look-up returns, because the queue and its memory cannot be taken from under
+the call. It opens only that connection's own slots, which nobody reads any more. More writes unread than there are
+slots end the connection as a protocol error: a slot is written again only after it was reported read, so no honest end
+does that, and what arrives without a frame never holds more than the slots. A write that the card reports failed (a
+pulled cable: within about 2 s), or bytes that have not followed their header after `dead_after`, end the connection:
+the running answers fail once with `advisor_peer_lost`, as on any lost connection. That link does not use the cable
+again: each later connection starts with a `REFUSE` that names the failure, and the rows go over TLS until the stage is
+started again. A lost peer is not always told from a lost cable, so a box that lost its power can have the same effect.
 
 **What the engine offers setup, the status line and the unit.** `LinkStats::cable` is `kOff`, `kAgreeing` or `kInUse`,
 `cable_why` the reason while it is not in use, in words, at both ends; `cable_bytes_sent` and `cable_bytes_received` count

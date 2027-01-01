@@ -1284,16 +1284,16 @@ void Link::take_frames() {
     if (rbuf_.size() - roff_ < here) return;
     if (by_cable) {
       if (cable_at_ != CableAt::kInUse) return drop(Code::kProtocol, "protocol error: ROWS by a cable not in use");
-      if (arrived_ == arrivals_.size()) cable_poll();
+      if (arrivals_.empty()) cable_poll();
       if (conn_.fd == net::invalid) return;
-      if (arrived_ == arrivals_.size()) {
+      if (arrivals_.empty()) {
         if (!awaits_bytes_) awaits_bytes_ = Clock::now();
         return;
       }
       awaits_bytes_.reset();
     }
     std::string bad = checker_->check(h);
-    if (bad.empty() && by_cable && (arrivals_[arrived_].seq != h.seq || arrivals_[arrived_].bytes != h.bytes)) {
+    if (bad.empty() && by_cable && (arrivals_.front().seq != h.seq || arrivals_.front().bytes != h.bytes)) {
       bad = "the cable brought other bytes than the frame's";
     }
     if (!bad.empty()) return drop(Code::kProtocol, "protocol error: " + bad);
@@ -1306,10 +1306,7 @@ void Link::take_frames() {
     if (!by_cable) continue;
     cable_received_ += h.bytes;
     ++taken_slots_;
-    if (++arrived_ == arrivals_.size()) {
-      arrivals_.clear();
-      arrived_ = 0;
-    }
+    arrivals_.erase(arrivals_.begin());
     if (tells_slots()) return;
   }
 }
@@ -1369,7 +1366,8 @@ void Link::cable_begin_locked() {
   if (!cfg_.listen) cable_job_locked(nullptr, std::nullopt);
 }
 
-// Ends the keys, and whatever the cable's thread still does for this connection is for nobody.
+// Ends the keys, and whatever the cable's thread still does for this connection is for nobody. A lane that is in its
+// join() is that thread's, and its key ends when join() returns: nothing may take the queue from under the call.
 void Link::cable_end_locked(std::string why) {
   if (!cfg_.cable) return;
   ++cable_turn_;
@@ -1378,7 +1376,6 @@ void Link::cable_end_locked(std::string why) {
   cable_work_.reset();
   cable_done_.reset();
   arrivals_.clear();
-  arrived_ = 0;
   sent_slots_ = written_slots_ = returned_slots_ = taken_slots_ = told_slots_ = 0;
   awaits_bytes_.reset();
   cable_use_ = LinkStats::CableUse::kOff;
@@ -1486,6 +1483,11 @@ bool Link::cable_poll() {
   std::string why;
   if (!lane_->cable->poll(&arrivals_, &written_slots_, &why)) {
     cable_lost(why);
+    return true;
+  }
+  // A slot is written again only after we reported it read, so more unread writes than slots are no honest peer's.
+  if (arrivals_.size() > kCableSlots) {
+    drop(Code::kProtocol, "protocol error: more writes by the cable than slots");
     return true;
   }
   return arrivals_.size() != came || written_slots_ != written;
@@ -1622,7 +1624,9 @@ void Link::io_loop() {
         if (conn_.fd == net::invalid) continue;
       }
       int timeout = capped || until <= now ? 0 : int(std::chrono::duration_cast<Ms>(until - now).count()) + 1;
-      wait_io(short((holds_back() ? 0 : POLLIN) | (want_out ? POLLOUT : 0)), timeout, idle);
+      // While the socket does not take the report that tells_slots() waits for, nothing is read: no wake for it either.
+      const bool reads = !holds_back() && !(want_out && tells_slots());
+      wait_io(short((reads ? POLLIN : 0) | (want_out ? POLLOUT : 0)), timeout, idle);
     } catch (const std::bad_alloc&) {
       drop_oom();
     }

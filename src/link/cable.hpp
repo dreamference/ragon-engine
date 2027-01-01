@@ -50,7 +50,8 @@ class Cable {
   virtual bool join(const CableEnd& peer, std::string* why) = 0;
   // Sends slot `slot` of `out` into the same slot of the peer's `in`. The slot is the card's until `written` counts it.
   virtual bool write(uint32_t slot, uint32_t bytes, uint32_t seq, std::string* why) = 0;
-  // Adds what came since the last call to both.
+  // Adds what came since the last call to both, until `arrivals`, the unread ones, are one more than the slots: that is
+  // more than an honest peer can have under way, and the connection is to end. What is left comes with the next call.
   virtual bool poll(std::vector<Arrival>* arrivals, uint64_t* written, std::string* why) = 0;
   // ready() becomes readable with the next failure, and with `all` also with the next arrival or finished write. What
   // came before the call does not count, so poll() once more after it.

@@ -177,7 +177,9 @@ class VerbsCable : public Cable {
     while (v_.ibv_get_cq_event(channel_, &cq, &unused) == 0) v_.ibv_ack_cq_events(cq, 1);
     ibv_wc done[16];
     int n = 0;
-    while ((n = ibv_poll_cq(cq_, 16, done)) > 0) {
+    // A neighbor that writes on and on must not keep the caller here.
+    while (arrivals->size() <= buffers_.slots &&
+           (n = ibv_poll_cq(cq_, int(std::min<size_t>(16, buffers_.slots + 1 - arrivals->size())), done)) > 0) {
       for (const ibv_wc& d : std::span(done, size_t(n))) {
         if (d.status != IBV_WC_SUCCESS) {
           *why = std::string("RDMA: ") + v_.ibv_wc_status_str(d.status);
@@ -192,7 +194,7 @@ class VerbsCable : public Cable {
       }
     }
     if (n < 0) *why = "ibv_poll_cq failed";
-    return n == 0;
+    return n >= 0;
   }
 
   bool arm(bool all, std::string* why) override {
