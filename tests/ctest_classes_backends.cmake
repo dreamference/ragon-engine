@@ -21,7 +21,7 @@ endmacro()
 
 macro(find_package package)
   set(_wanted ${ARGN})
-  if("${package}" MATCHES "^(Python3|Threads)$")
+  if("${package}" MATCHES "^(Python3|Threads|Sodium)$" OR ("${package}" STREQUAL "proxygen" AND DEFINED proxygen_DIR))
     _find_package(${package} ${ARGN})
   elseif("${package}" STREQUAL "${ABSENT}")
     set(${package}_FOUND FALSE)
@@ -38,7 +38,8 @@ macro(pkg_check_modules prefix)
 endmacro()
 
 foreach(_target hip::host JPEG::JPEG PNG::PNG WebP::webp WebP::webpdecoder ICU::uc PCRE2::8BIT PkgConfig::PCRE2
-                PkgConfig::PAIR_TEXT OpenSSL::SSL OpenSSL::Crypto nlohmann_json::nlohmann_json)
+                PkgConfig::PAIR_TEXT PkgConfig::IMAGE_LIBS OpenSSL::SSL OpenSSL::Crypto nlohmann_json::nlohmann_json
+                CUDA::cudart CUDA::cuda_driver CUDA::nvtx3)
   if(NOT "${_target}" STREQUAL "${ABSENT}")
     add_library(${_target} INTERFACE IMPORTED)
   endif()

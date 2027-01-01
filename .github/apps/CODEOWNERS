@@ -255,6 +255,7 @@
 /tests/ctest_classes_backends.cmake @dreamference/engine
 /tests/ctest_classes_backends.py @dreamference/engine
 /tests/advisor_tests_named.py @dreamference/engine
+/tests/test_serve_configure.py @dreamference/engine
 /tests/check_programs.py @dreamference/engine
 /tests/file_cache.hpp @dreamference/engine
 /tests/server/tiny_drafter_routes.py @dreamference/engine
