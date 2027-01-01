@@ -107,9 +107,9 @@ def complete(port, size=0, key=None):
 
 def same_environment(got, want):
     """`got`: the lines of a started process; `want`: the variables it should have. macOS adds its own __CF ones."""
-    lines = {f"{k}={v}" for k, v in want.items()}
-    extra = {v for v in set(got) ^ lines if not v.startswith("__CF")}
-    assert not extra and len(got) == len(set(got)), f"the environment differs in {extra}"
+    lines = [f"{k}={v}" for k, v in want.items()]
+    names = {v.split("=", 1)[0] for v in {*got, *lines} if got.count(v) != lines.count(v) and not v.startswith("__CF")}
+    assert not names, f"the environment differs in {', '.join(sorted(names))}"
 
 
 def the_environment_check_names_variables_only(_root):
@@ -226,8 +226,9 @@ def main():
     failed = 0
     with tempfile.TemporaryDirectory() as folder:
         root = tiny.write_metal_models(Path(folder).resolve(), CONTEXT, tag=(ord("~"),))
-        for test in (the_environment_check_names_variables_only, gives_back_the_memory_of_large_requests, the_second_start_keeps_what_the_first_was_given,
-                     a_stop_signal_still_saves, a_file_that_may_not_run_is_not_started, another_version_is_not_started):
+        for test in (the_environment_check_names_variables_only, gives_back_the_memory_of_large_requests,
+                     the_second_start_keeps_what_the_first_was_given, a_stop_signal_still_saves,
+                     a_file_that_may_not_run_is_not_started, another_version_is_not_started):
             start = time.monotonic()
             try:
                 test(root)
