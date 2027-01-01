@@ -12,8 +12,8 @@
 // Stage 0 prints one JSON line per answer to --out (default stdout) in the shape tests/tools/glm53_ref/compare.py
 // reads, {"prompt_id", "effort", "ids"} (the stop token included), with the pick's gap and logit digest per token,
 // "end" ("stop" or "max_new") and timings. A failed answer (the link lost, stage 1's ERROR) goes to stderr as a
-// JSON line with "error" instead and the run goes on with the next prompt once the link is back (at most --up-wait
-// seconds for each outage, default 900: stage 1 reloads its weights after a restart); the exit code is then 3. The last
+// JSON line with "error" instead. Before an answer, --question-wait bounds a question's wait for the link
+// (default 30 seconds). The exit code is 3 if any answer fails. The last
 // of three or more stages ends with 3 too when the one before it has not come within --up-wait. Every line carries
 // the run identity (advisor/pair_run.hpp: this binary's sha256, the checkpoint, the cut, the stop set, the chunk)
 // with the prompt ids' sha256 and max_new; answers already in --out are skipped and new ones appended, so a run
@@ -121,7 +121,7 @@ std::string usage_text() {
                "       ragon-glm53-pair --ckpt DIR --stage 0 --layers 0-K [--peer HOST:PORT --link-key F --link-peers F]\n"
                "         (--tokens IDS[;IDS...] --max-new N | --prompts FILE --tokenizer FILE [--efforts low,high]\n"
                "          [--only ID,...] [--max-new N]) [--out FILE] [--max-chunk N] [--max-context N] [--up-wait S]\n"
-               "         [--max-seconds S] [--force FILE] [--reuse-mb N] [--weights bf16|w8] [--conversations N]\n"
+               "         [--question-wait S] [--max-seconds S] [--force FILE] [--reuse-mb N] [--weights bf16|w8] [--conversations N]\n"
                "         (stage 1 too: [--reuse-mb N] [--weights bf16|w8] [--conversations N], the same on both)\n"
                "         [--stage-cuts N[,N...] [--preflight-only]]\n"
                "       both stages: [--draft K] (speculation: K drafted tokens a step from the draft layer; 0 = off;\n"
@@ -130,6 +130,7 @@ std::string usage_text() {
                "--conversations: questions answered at the same time, 1 (default) to %zu, by turns: every answer is\n"
                "  the one it is alone. Not with --stage-cuts. Stage 1 needs it only above the conversations it holds by itself:\n"
                "  four, or two with --draft and --reuse-mb.\n"
+               "--question-wait: seconds a question can wait for its peer before answering (default 30).\n"
                "--weights: how both stages hold the checkpoint's BF16 matrices, bf16 as stored or w8 at 8 bits a weight;\n"
                "  default %s. w8 pays off for long answers after short prompts and takes 2.6 to 3 GiB less memory a box,\n"
                "  but reads long prompts slower.",
@@ -362,7 +363,7 @@ int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
 }
 
 int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, const Plan& plan,
-          const PairSettings& settings, const Addresses& at, std::chrono::seconds up_wait, double max_seconds,
+          const PairSettings& settings, const Addresses& at, std::chrono::seconds question_wait, double max_seconds,
           StageOutput& output) {
   const int conversations = settings.conversations;
   std::unique_ptr<link::Link> l;
@@ -390,7 +391,8 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, cons
   size_t next = 0;
   std::mutex mu;  // next, failed, left and the lines of the answers
   std::optional<ragon::advisor::OutageWait> outage;
-  if (l) outage.emplace(*l, up_wait);
+  if (l) outage.emplace(*l, question_wait);
+  using QuestionLink = ragon::advisor::OutageWait::QuestionLink;
   // Each conversation takes the next question in the file's order; the answers are written as they end.
   const auto converse = [&](GenerateConfig g) {
     std::unique_lock lk(mu);
@@ -405,14 +407,17 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, cons
         continue;
       }
       lk.unlock();
-      if (outage && outage->gave_up()) {
-        output.note(text("the link is still down after %llds: %s", (long long)up_wait.count(),
+      const auto peer = outage ? outage->wait_for_question() : QuestionLink::kReady;
+      if (peer == QuestionLink::kReportDown) {
+        output.note(text("the link is still down after %llds: %s", (long long)question_wait.count(),
                          l->stats().last_failure.c_str()));
       }
       g.max_new = j.max_new;
       g.forced = j.forced.value_or(std::vector<uint32_t>{});
       const std::chrono::duration<double, std::milli> started = std::chrono::steady_clock::now() - start;
-      const Answer r = d.generate(j.tokens, g);
+      const Answer r = peer == QuestionLink::kReady
+          ? d.generate(j.tokens, g)
+          : Answer{.code = link::Code::kPeerLost, .why = "the pair is not connected"};
       lk.lock();
       auto o = ragon::advisor::answer_line(j, plan.run, r);
       if (r.end == Answer::End::kFailed) {
@@ -471,7 +476,8 @@ int run(int argc, char** argv, StageOutput& output) {
   static const std::set<std::string> kOptions{
       "--check-render", "--ckpt", "--conversations", "--draft", "--efforts", "--force", "--layers", "--link-key",
       "--link-peers", "--listen", "--max-chunk", "--max-context", "--max-new", "--max-seconds", "--next-link-peers",
-      "--only", "--out", "--peer", "--preflight-only", "--prompts", "--reuse-mb", "--stage", "--stage-cuts",
+      "--only", "--out", "--peer", "--preflight-only", "--prompts", "--question-wait", "--reuse-mb", "--stage",
+      "--stage-cuts",
       "--stage-manifest", "--tokenizer", "--tokens", "--up-wait", "--weights"};
   for (const auto& [k, v] : a) {
     if (kOptions.count(k)) continue;
@@ -522,6 +528,8 @@ int run(int argc, char** argv, StageOutput& output) {
       throw std::invalid_argument("the Spark pair has stages zero and one");
     }
     const auto up_wait = startup_wait(a);
+    const auto question_wait = std::chrono::seconds(a.count("--question-wait")
+        ? ragon::advisor::whole_number("--question-wait", a.at("--question-wait"), INT_MAX) : 30);
     const int max_context = a.count("--max-context")
         ? int(ragon::advisor::whole_number("--max-context", a.at("--max-context"), INT_MAX, 1)) : 0;
     Addresses at = addresses(a, stage != 0, dials);
@@ -589,7 +597,7 @@ int run(int argc, char** argv, StageOutput& output) {
                  last, st.layers(), st.has_embed() ? ", embedding" : "", st.has_head() ? ", head" : "",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
                  st.session_bytes() / 1e9));
-    return stage == 0 ? drive(a, st, plan, settings, at, up_wait, max_seconds, output)
+    return stage == 0 ? drive(a, st, plan, settings, at, question_wait, max_seconds, output)
                       : serve(a, st, stage, sessions, settings, at, up_wait, std::move(next), output);
   } catch (const BadArguments&) {
     output.note(usage_text());

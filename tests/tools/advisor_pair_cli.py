@@ -144,6 +144,8 @@ class PairNumericOptions(unittest.TestCase):
             *(("--max-chunk", v, 64, "--max-chunk takes a whole number") for v in ("512x", "", "0", "-1", "4294967808")),
             *(("--max-context", v, 64, "--max-context takes a whole number") for v in ("2048x", "", "0", "4294969344")),
             *(("--up-wait", v, 64, "--up-wait takes a whole number") for v in ("8x", "0.5", "", "-1", "4294967304")),
+            *(("--question-wait", v, 64, "--question-wait takes a whole number")
+              for v in ("8x", "0.5", "", "-1", "4294967304")),
             *(("--stage-cuts", v, 2, "invalid stage cuts") for v in ("2x", "", "1,", "4294967298")),
         ):
             with self.subTest(option=option, value=value):
@@ -1377,12 +1379,11 @@ class StageCli(unittest.TestCase):
         with ports.held() as port:
             for peer in (f"127.0.0.1:{port}", launch(0).args[-1]):
                 with self.subTest(peer=peer):
-                    code, seconds, said = self.ended(launch(0, "--peer", peer), 40)
+                    code, seconds, said = self.ended(launch(0, "--peer", peer, "--question-wait", "3"), 40)
                     self.assertEqual(code, 3, said)
                     self.assertIn("the link is still down after 3s: ", said)
                     print(f"stage 0 without its stage 1: exit {code} after {seconds:.1f} s of a wait of 3 s")
 
-    @unittest.expectedFailure  # bug #4698
     def test_question_wait_is_independent_of_startup_wait(self):
         # The door stays reserved with no listener for the entire question.
         launch = self.launcher(self.stores(2, "full"), [2], shared=False, up_wait=90)
@@ -1405,7 +1406,8 @@ class StageCli(unittest.TestCase):
         self.assertEqual(code, 2, said)
         self.assertIn(f"port {port}", said)
         begin = time.monotonic()
-        driver = launch(0) if conversations == 1 else launch(0, "--conversations", str(conversations), switches={BATCHING: "1"})
+        driver = launch(0, "--question-wait", "3", "--conversations", str(conversations),
+                        switches={**OFF, **({BATCHING: "1"} if conversations > 1 else {})})
         code, answers, said = self.ends(driver, 20)
         elapsed = time.monotonic() - begin
         self.assertEqual((code, answers), (3, []), said)
@@ -1459,7 +1461,7 @@ class StageCli(unittest.TestCase):
         last = launch(2, "--up-wait", "1", switches={**PAIR_ON, "FIXTURE_SLOW_STEPS": "1"})
         self.assertIn("stage 2 listening on port", self.listening(last))
         self.assertIn("stage 1 listening on port", self.listening(launch(1)))
-        driver = launch(0, switches={**PAIR_ON, STREAM: "1"})
+        driver = launch(0, "--question-wait", "1", switches={**PAIR_ON, STREAM: "1"})
         first = driver.stdout.readline().strip()
         self.assertEqual(first, str(self.expected(1)[0]))
         with self.assertRaises(subprocess.TimeoutExpired, msg="the stage ended while generating"):

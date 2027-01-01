@@ -45,6 +45,8 @@
 /tests/advisor_fixture/windows/backend/hip/runtime.hpp @dreamference/engine
 /tests/advisor_fixture/windows/backend/runtime.hpp @dreamference/engine
 /tests/pair_tests.cpp @dreamference/engine
+/src/advisor/pair.cpp @dreamference/engine
+/src/advisor/pair.hpp @dreamference/engine
 /tools/glm53_pair_memory_host.cpp @dreamference/engine
 /tools/glm53_pair_memory_windows.cpp @dreamference/engine
 /tools/ragon_glm53_pair.cpp @dreamference/engine
@@ -324,3 +326,4 @@
 /src/backend/metal/vision_weights.hpp @dreamference/engine
 /src/backend/metal/vision_weights.cpp @dreamference/engine
 /bench/replay/replay_test.py @dreamference/engine
+/runs/4698.sh @dreamference/engine

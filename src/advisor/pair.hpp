@@ -184,6 +184,9 @@ class OutageWait {
   OutageWait(link::Link& link, link::Ms most) : link_(link), most_(most) {}
   bool gave_up();  // true for the one caller whose wait was in vain: it says so
 
+  enum class QuestionLink { kReady, kDown, kReportDown };
+  QuestionLink wait_for_question();
+
  private:
   link::Link& link_;
   const link::Ms most_;

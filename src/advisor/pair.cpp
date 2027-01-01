@@ -884,6 +884,25 @@ bool StageServer::run(std::optional<Ms> most) {
   return false;
 }
 
+OutageWait::QuestionLink OutageWait::wait_for_question() {
+  uint64_t before = 0;
+  {
+    std::lock_guard lock(mu_);
+    if (link_.wait_up(link::Ms(0), &before)) return QuestionLink::kReady;
+    if (before == given_up_) return QuestionLink::kDown;
+  }
+
+  // Each question waits independently, even if the connection count changes while it waits.
+  if (link_.wait_up(most_)) return QuestionLink::kReady;
+
+  std::lock_guard lock(mu_);
+  uint64_t after = 0;
+  link_.wait_up(link::Ms(0), &after);
+  if (before != after || after == given_up_) return QuestionLink::kDown;
+  given_up_ = after;  // Report a continuous outage once, without charging it to a newer connection.
+  return QuestionLink::kReportDown;
+}
+
 bool OutageWait::gave_up() {
   std::lock_guard one(mu_);
   uint64_t seen = 0, outage;

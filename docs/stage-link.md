@@ -205,7 +205,9 @@ after it has checked its files: a failed check must not count as having come. So
 that check (it reads all of the stage's weights when there is a manifest of a pack) and the time between two setup calls. The
 row's width a middle stage names when it dials is held against the loaded model's, and the stage is refused if they differ.
 Stage 0 waits once for each outage: the questions left when that wait
-ends fail at once with `advisor_peer_lost`, until the link has been up again. The pair tool (section 7) does all of this too.
+ends fail at once with `advisor_peer_lost`, until the link has been up again. In the pair tool (section 7),
+`--question-wait S` (30) bounds how long a question can wait for its own link before starting an answer.
+`--up-wait` still governs stage startup, and a question already being answered uses the usual link rules.
 Every stage listens on its `--listen` port before it loads and is refused at once when the port is taken; until the rest
 of the chain is there it only answers questions (section 1) and closes a `HELLO` without a reply. `HELLO` compares
 the program's sha256 and the two model files that are whole on every Mac, so all three run the same copied binary.
