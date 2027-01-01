@@ -364,6 +364,28 @@ void test_change_while_answering() {
   expect(p.l0->stats().connections == 1, "change: on the same connection");
 }
 
+// Four conversations at once, the most an advisor runs, and more one after the other than the link holds sessions.
+void test_many_conversations() {
+  Pair p;
+  p.front_cfg.chunk_rows = 16;
+  p.start();
+  expect(p.in_use(), "many: the cable is in use");
+  std::vector<std::thread> asking;
+  std::atomic<int> wrong{0};
+  for (uint32_t i = 0; i < 4; ++i)
+    asking.emplace_back([&, i] {
+      const auto prompt = prompt_of(40 + i, i);
+      const auto want = reference(p.m, prompt, 3);
+      for (int k = 0; k < 150; ++k) {
+        const Result r = p.front->generate(prompt, 3);
+        if (r.code != Code::kNone || r.tokens != want) ++wrong;
+      }
+    });
+  for (auto& t : asking) t.join();
+  expect(wrong == 0, "many: " + std::to_string(wrong) + " of 600 answers are wrong");
+  expect(p.in_use() && p.l0->stats().connections == 1, "many: on one connection, by the cable");
+}
+
 // Whoever is not paired gets no card, no key and no address.
 void test_only_after_the_pinned_key() {
   for (const bool listener_knows : {false, true}) {
@@ -774,6 +796,7 @@ int main(int argc, char** argv) {
   } cases[] = {
       {"agreed_over_tls", test_agreed_over_tls},
       {"change_while_answering", test_change_while_answering},
+      {"many_conversations", test_many_conversations},
       {"only_after_the_pinned_key", test_only_after_the_pinned_key},
       {"opens_no_listening_socket", test_opens_no_listening_socket},
       {"only_the_link_buffers_are_open", test_only_the_link_buffers_are_open},

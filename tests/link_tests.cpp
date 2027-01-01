@@ -1391,6 +1391,14 @@ struct SmallPair {
   }
 };
 
+Header of_kind(Kind kind, uint32_t flags = 0, uint32_t rows = 0) {
+  Header h;
+  h.kind = kind;
+  h.flags = flags;
+  h.rows = rows;
+  return h;
+}
+
 Header open_header(uint32_t session) {
   Header h;
   h.kind = Kind::Open;
@@ -1675,22 +1683,18 @@ class RawPeer {
     std::vector<uint8_t> b(kHeaderBytes);
     encode(h, b.data());
     b.insert(b.end(), p.begin(), p.end());
-    const NoPipe quiet;
-    return SSL_write(ssl_, b.data(), int(b.size())) == int(b.size());
+    return write_all(b);
   }
-  // `n` frames without bytes, as fast as TLS takes them.
-  bool put_many(Header h, int n) {
+  // `n` frames of `bytes` zeros, as fast as TLS takes them; `fresh`: each on the session after the one before it.
+  bool put_many(Header h, int n, uint32_t bytes = 0, bool fresh = false) {
     h.epoch = epoch;
-    const NoPipe quiet;
+    h.bytes = bytes;
+    const size_t each = kHeaderBytes + bytes;
     for (std::vector<uint8_t> b; n > 0;) {
       const int now = std::min(n, 4096);
-      b.resize(now * kHeaderBytes);
-      for (int i = 0; i < now; ++i) h.seq = seq_++, encode(h, b.data() + i * kHeaderBytes);
-      for (size_t at = 0; at < b.size();) {  // a write takes one TLS record
-        const int wrote = SSL_write(ssl_, b.data() + at, int(b.size() - at));
-        if (wrote <= 0) return false;
-        at += size_t(wrote);
-      }
+      b.assign(now * each, 0);
+      for (int i = 0; i < now; ++i, h.session += fresh) h.seq = seq_++, encode(h, b.data() + i * each);
+      if (!write_all(b)) return false;
       n -= now;
     }
     return true;
@@ -1737,6 +1741,15 @@ class RawPeer {
     }
     sigset_t pipe_, was_;
   };
+  bool write_all(const std::vector<uint8_t>& b) {
+    const NoPipe quiet;
+    for (size_t at = 0; at < b.size();) {  // a write takes one TLS record
+      const int wrote = SSL_write(ssl_, b.data() + at, int(b.size() - at));
+      if (wrote <= 0) return false;
+      at += size_t(wrote);
+    }
+    return true;
+  }
   void timeouts() {
     timeval tv{3, 0};
     setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -2163,6 +2176,203 @@ void test_pings_without_reading() {
 }
 #endif
 
+#ifdef __linux__
+size_t in_use() {
+  const auto m = mallinfo2();
+  return m.uordblks + m.hblkhd;
+}
+
+// A paired peer that opens ever new sessions. 128 of them are in the link at once in every case, which an honest peer
+// never has; then `frames` more come. Whatever part of the link keeps something for each, the connection ends with the
+// reason and the memory in use stays below `most` MiB.
+struct Flood {
+  const char* name;
+  Header h;
+  uint32_t bytes;
+  bool taken;     // a stage takes the messages, and the peer waits for that: 128 are not yet taken at the most
+  bool answered;  // and refuses each by an ERROR, as the stage server does with one OPEN too many
+  int frames;
+  double most;
+};
+
+void flood(const Flood& f) {
+  const std::string name = std::string("flood, ") + f.name + ": ";
+  Model m;
+  m.row_bytes = 4096;
+  OwnKey k0 = random_key(), k1 = random_key();
+  LinkConfig c1 = config(m, 1, true, k1, {k0.pub}), c0 = config(m, 0, false, k0, {k1.pub});
+  c0.ping_every = c1.ping_every = c0.dead_after = c1.dead_after = Ms(20000);
+  Link l1(c1);
+  c0.port = l1.port();
+  RawPeer p(c0, false);
+  expect(p.up() && l1.wait_up(Ms(3000)), name + "connected");
+  if (!p.up()) return;
+  std::atomic<bool> done{false};
+  std::atomic<int> took{0};
+  std::thread stage;
+  if (f.taken) stage = std::thread([&] {
+    Event e;
+    while (!done) {
+      if (!l1.next(&e, Ms(5)) || e.type != Event::Type::kMessage) continue;
+      Header no;
+      no.kind = Kind::Error;
+      no.session = e.msg.h.session;
+      if (f.answered) l1.send(e.epoch, no, std::vector<uint8_t>(60), Ms(0));
+      ++took;
+    }
+  });
+  const size_t before = in_use();
+  size_t peak = before;
+  Header h = f.h;
+  h.session = 1;
+  int sent = 0;
+  const uint64_t had = l1.stats().frames_received;
+  const auto up = [&] { return l1.epoch() == p.epoch; };
+  const auto put = [&](int n) {
+    const bool went = p.put_many(h, n, f.bytes, true);
+    h.session += uint32_t(n), sent += n;
+    for (const auto t = Clock::now(); went && up() && since_ms(t) < 20000; std::this_thread::yield())
+      if (f.taken ? took >= sent : l1.stats().frames_received >= had + uint64_t(sent)) return true;
+    return false;
+  };
+  expect(put(128), name + "128 sessions are taken (" + l1.stats().last_failure + ")");
+  peak = std::max(peak, in_use());
+  while (sent < f.frames && put(sent < 8192 ? 16 : 128))  // in small steps up to the limit, or its memory is not seen
+    if (sent <= 8192 || sent % 8192 == 0) peak = std::max(peak, in_use());
+  for (const auto t = Clock::now(); up() && sent < f.frames && since_ms(t) < 3000;) std::this_thread::sleep_for(Ms(1));
+  const bool ended = !up();
+  const std::string why = l1.stats().last_failure;
+  done = true;
+  if (stage.joinable()) stage.join();
+  const double grown = double(peak - before) / (1 << 20);
+  std::printf("  %s: %.1f MiB more in use after %d sessions, %s%s\n", f.name, grown, sent,
+              ended ? "the connection ended: " : "the connection lives", ended ? why.c_str() : "");
+  expect(grown < f.most, name + std::to_string(grown) + " MiB more in use");
+  expect(ended && why == "the peer has more than 256 sessions in the link", name + "the connection ends (" + why + ")");
+}
+
+void test_sessions_begun() {
+  flood({"messages begun and never ended", of_kind(Kind::Rows, flag::kMore, 1), 4096, false, false, 1 << 15, 8});
+}
+void test_sessions_refused() { flood({"refused OPENs, unread", of_kind(Kind::Open), 0, true, true, 1 << 18, 8}); }
+void test_sessions_credit() { flood({"unread credit", of_kind(Kind::Cancel), 1, true, false, 1 << 20, 8}); }
+void test_sessions_empty() { flood({"messages without bytes", of_kind(Kind::Close), 0, false, false, 1 << 18, 8}); }
+
+// One session needs no second one to fill the link: a message without bytes is in no window. Each message counts for
+// 1 KiB beside its bytes, and 1 GiB of both is the most. What the stage takes makes room again.
+void test_messages_waiting() {
+  Model m;
+  m.row_bytes = 4096;
+  OwnKey k0 = random_key(), k1 = random_key();
+  LinkConfig c1 = config(m, 1, true, k1, {k0.pub}), c0 = config(m, 0, false, k0, {k1.pub});
+  c0.ping_every = c1.ping_every = c0.dead_after = c1.dead_after = Ms(20000);
+  Link l1(c1);
+  c0.port = l1.port();
+  RawPeer p(c0, false);
+  expect(p.up() && l1.wait_up(Ms(3000)), "waiting: connected");
+  if (!p.up()) return;
+  const auto taken = [&](Header h, int n) {
+    const uint64_t until = l1.stats().frames_received + uint64_t(n);
+    bool on = p.put_many(h, n);
+    for (const auto t = Clock::now(); on && l1.stats().frames_received < until; std::this_thread::sleep_for(Ms(1)))
+      on = l1.epoch() == p.epoch && since_ms(t) < 60000;
+    return on;
+  };
+  const size_t before = in_use();
+  Header rows = of_kind(Kind::Rows, 0, 64);
+  for (rows.session = 1; rows.session <= 2; ++rows.session)
+    for (uint32_t i = 0; i < 128; ++i) {  // one message of 32 MiB each
+      rows.step = i * 64;
+      rows.flags = i < 127 ? uint32_t(flag::kMore) : 0;
+      p.put(rows, std::vector<uint8_t>(256u << 10));
+    }
+  Header close = of_kind(Kind::Close);
+  close.session = 1;
+  constexpr int kFit = (1 << 20) - 2 * (32 << 10) - 2;
+  expect(taken(close, kFit), "waiting: 1 GiB is taken (" + l1.stats().last_failure + ")");
+  Event e;
+  int took = 0;
+  while (took < 1002 && SmallPair::message(l1, &e, Ms(1000))) ++took;  // the two long ones and 1,000 without bytes
+  expect(took == 1002 && taken(close, 1000 + 2 * (32 << 10) + 2),
+         "waiting: what the stage took makes room (" + l1.stats().last_failure + ")");
+  const bool more = taken(close, 1);
+  const double full = double(in_use() - before) / (1 << 20);
+  for (int i = 0; more && i < 2; ++i) taken(close, 1 << 20);
+  const std::string why = l1.stats().last_failure;
+  std::printf("  %.1f MiB more in use at the limit, %.1f MiB at the end (%s)\n", full,
+              (double(in_use()) - double(before)) / (1 << 20), why.c_str());
+  expect(l1.epoch() == 0 && why == "the peer has more than 1 GiB of messages waiting in the link",
+         "waiting: one message more ends the connection (" + why + ")");
+}
+#endif
+
+// The most an honest driver has in the link: four conversations, each with its whole window under way, all given up
+// while the stage is busy, and the four after them. Nothing of it is read before all is sent.
+void test_sessions_honest() {
+  Model m;
+  m.row_bytes = 32768;
+  OwnKey k0 = random_key(), k1 = random_key();
+  LinkConfig c1 = config(m, 1, true, k1, {k0.pub}), c0 = config(m, 0, false, k0, {k1.pub});
+  c0.ping_every = c1.ping_every = c0.dead_after = c1.dead_after = Ms(20000);  // a sanitizer's build is slow
+  Link l1(c1);
+  c0.port = l1.port();
+  Link l0(c0);
+  expect(l0.wait_up(Ms(3000)) && l1.wait_up(Ms(3000)), "honest: connected");
+  const uint32_t epoch = l0.epoch();
+  uint64_t frames = 0;
+  for (int round = 0; round < 2; ++round) {
+    uint32_t ids[4];
+    for (uint32_t& id : ids) {
+      expect(l0.open(epoch, of_kind(Kind::Open), {1}, &id) == Code::kNone, "honest: an OPEN is queued");
+      for (uint32_t i = 0; i < 2; ++i) {
+        Header h = of_kind(Kind::Rows, 0, i ? 1023 : 1024);  // the OPEN's byte is in the window too
+        h.session = id;
+        h.step = i * 1024;
+        expect(l0.send(epoch, h, std::vector<uint8_t>(size_t(h.rows) * m.row_bytes), Ms(0)) == Code::kNone,
+               "honest: a chunk of 32 MiB is queued");
+      }
+    }
+    for (uint32_t id : ids) {
+      Header h = of_kind(Kind::Cancel);
+      h.session = id;
+      expect(l0.send(epoch, h, {}, Ms(0)) == Code::kNone, "honest: a CANCEL is queued");
+    }
+    frames += 4 * (1 + 2 * 128 + 1);
+  }
+  for (const auto t = Clock::now(); l1.stats().frames_received < frames && l1.epoch() && since_ms(t) < 30000;)
+    std::this_thread::sleep_for(Ms(1));
+  expect(l1.stats().frames_received >= frames, "honest: eight conversations wait in the link, nothing of them read");
+  Event e;
+  int got = 0;
+  while (got < 32 && SmallPair::message(l1, &e, Ms(3000))) ++got;
+  expect(got == 32 && l0.epoch() == epoch && l1.epoch() == epoch,
+         "honest: all " + std::to_string(got) + " messages arrive, the connection stays (" + l1.stats().last_failure + ")");
+}
+
+// Four at a time and more one after the other than the link holds: a finished conversation leaves nothing in it.
+void test_sessions_churn() {
+  Model m;
+  m.row_bytes = 4096;
+  FrontConfig fc;
+  fc.chunk_rows = 16;
+  fc.decode_deadline = Ms(20000);
+  Pair p(m, fc, Us(0), false);
+  std::atomic<int> wrong{0};
+  std::vector<std::thread> asking;
+  for (uint32_t i = 0; i < 4; ++i)
+    asking.emplace_back([&, i] {
+      const auto prompt = prompt_of(40 + i, i);
+      const auto want = reference(m, prompt, 3);
+      for (int k = 0; k < 150; ++k) {
+        const Result r = p.front->generate(prompt, 3);
+        if (r.code != Code::kNone || r.tokens != want) ++wrong;
+      }
+    });
+  for (auto& t : asking) t.join();
+  expect(wrong == 0 && p.l1->stats().connections == 1, "churn: " + std::to_string(wrong) + " of 600 answers are wrong, " +
+                                                           std::to_string(p.l1->stats().connections) + " connections");
+}
+
 // A peer that reads again after its socket was full keeps the connection. While it was full up to 8 of its PINGs each get
 // their answer; of more the first 7 and the newest do. The link's own PINGs wait by the same rule.
 void test_times_while_full() {
@@ -2306,7 +2516,14 @@ int main(int argc, char** argv) {
       {"window_overrun", test_window_overrun},
 #ifdef __linux__
       {"pings_unread", test_pings_without_reading},
+      {"sessions_begun", test_sessions_begun},
+      {"sessions_refused", test_sessions_refused},
+      {"sessions_credit", test_sessions_credit},
+      {"sessions_empty", test_sessions_empty},
+      {"messages_waiting", test_messages_waiting},
 #endif
+      {"sessions_honest", test_sessions_honest},
+      {"sessions_churn", test_sessions_churn},
       {"times_while_full", test_times_while_full},
       {"broken_candidate", test_broken_candidate},
       {"io_oom", test_io_oom},
