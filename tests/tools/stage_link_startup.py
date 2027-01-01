@@ -1,4 +1,4 @@
-"""Query the production stage command from inside its first loader call, without weights."""
+"""Query the production stage command from inside its first loader call, before it opens the weights."""
 
 import os
 import subprocess
@@ -8,13 +8,15 @@ from pathlib import Path
 
 import ports
 
+FIXTURES = Path(__file__).resolve().parents[1] / "flash_next"
+
 
 def check(stage, client, keygen, root):
     keys = [root / f"key{i}" for i in range(3)]
     for key in keys:
         subprocess.run([keygen, "-q", "-t", "ed25519", "-N", "", "-C", "fixture", "-f", key], check=True, timeout=5)
-    for name in ("config.json", "model.safetensors.index.json"):
-        (root / name).write_text("{}")
+    # The small checkpoint: a stage reads its row's width from the files' headers before the loader.
+    subprocess.run([stage, "--make", root, FIXTURES, "1,2,3"], check=True, timeout=30)
 
     record = root / "installed"
     for index in (1, 2):

@@ -263,6 +263,15 @@ struct RevealOwners {
 };
 template struct RevealOwners<&Link::owners_>;
 
+// Its count of connections, of one type with owner_count_ where size_t is a uint64_t.
+using LinkConnections = uint64_t Link::*;
+LinkConnections link_connections();
+template <LinkConnections member>
+struct RevealConnections {
+  friend LinkConnections link_connections() { return member; }
+};
+template struct RevealConnections<&Link::connections_>;
+
 // The same for members told apart by their type alone.
 template <typename Member>
 struct Private {
@@ -283,7 +292,6 @@ template struct Reveal<&Link::events_>;
 template struct Reveal<&Link::pending_deadline_>;
 template struct Reveal<&Link::up_waiters_>;
 template struct Reveal<&Link::owner_count_>;
-template struct Reveal<&Link::connections_>;
 template struct Reveal<&Link::cv_>;
 
 namespace {
@@ -1697,7 +1705,7 @@ void test_outage_wait() {
   const auto lost = std::chrono::steady_clock::now();
   {
     std::lock_guard lock(mu);
-    ++(link.*Private<uint64_t Link::*>::get());
+    ++(link.*link_connections());
   }
   (link.*Private<std::condition_variable Link::*>::get()).notify_all();
   expect(end.get() && std::chrono::steady_clock::now() - lost >= most, "outage: a connection lost during the wait starts it again");
