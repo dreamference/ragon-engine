@@ -18,6 +18,7 @@ from tiny_server import CLEAN_ENV, UNTAKEN_PORT, running_server, server_argv
 # deepens the shortage; letting go of the ballast leaves BALLAST_MB - MARGIN_MB for the start and other processes.
 BALLAST_MB, MARGIN_MB = 6144, 2048
 KEEP_FREE_MB = 10240  # the ballast never takes the host below this: other servers refuse requests at 8,192 MB
+STEP_MB, STEPS = 256, 128  # a top-up reads the memory again after each step, and gives up after the last
 CHAT = {"messages": [{"role": "user", "content": "Reply."}], "max_tokens": 8, "temperature": 0,
         "chat_template_kwargs": {"enable_thinking": False}}
 ROUTES = [("/v1/chat/completions", CHAT), ("/v1/chat/completions", {**CHAT, "stream": True}),
@@ -64,6 +65,25 @@ def take(mb):
     return ballast
 
 
+def lost(readings, reserve):
+    """The fixture failed and not the server: no AssertionError, which stands for a gate that does not work."""
+    pytest.fail(f"memory pressure lost: {readings}, not below the reserve of {reserve} MB: another process let memory go, "
+                "this says nothing about the server")
+
+
+def press(ballast, reserve):
+    """Adds ballast until MARGIN_MB below `reserve`, or KEEP_FREE_MB if that is more, is available. Returns the last
+    reading, which is below `reserve`."""
+    target = max(KEEP_FREE_MB, reserve - MARGIN_MB)
+    for _ in range(STEPS):
+        if (spare := available_mb() - target) <= 0:
+            break
+        ballast.append(take(min(spare, STEP_MB)))
+    if (available := available_mb()) >= reserve:
+        lost(f"{available} MB available beside a ballast that keeps {KEEP_FREE_MB} MB free", reserve)
+    return available
+
+
 def test_start_refused(checkpoint):
     argv = server_argv(checkpoint, "--port", UNTAKEN_PORT, "--sessions", "1", "--max-context", "256", "--no-kv-pages",
                        "--prefix-kv-mb", "0", "--host-reserve-mb", str(available_mb() + 1024))
@@ -81,10 +101,12 @@ def test_requests_refused_then_served(checkpoint):
         with running_server(checkpoint, "--sessions", "1", "--max-context", "256", "--no-kv-pages", "--prefix-kv-mb", "0",
                             "--host-reserve-mb", "0", "--admit-reserve-mb", str(reserve)) as server:
             for refused, (path, body) in enumerate(ROUTES, start=1):
-                # Another process may have let memory go (#2595): the ballast takes it, back to what the reserve was set by.
-                if (spare := available_mb() - (reserve - MARGIN_MB)) > 0:
-                    ballast.append(take(spare))
+                # Another process may have let memory go (#2595): the ballast takes it before the request.
+                pressed = press(ballast, reserve)
                 status, headers, raw = post(server, path, body)
+                # It may also do so after that reading, and the server, which reads for itself, is then right to answer.
+                if status == 200 and (available := available_mb()) >= reserve:
+                    lost(f"{pressed} MB available before the request and {available} MB after its answer 200", reserve)
                 assert status == 503, (path, status, raw[:500])
                 assert int(headers["Retry-After"]) > 0
                 error = json.loads(raw)["error"]

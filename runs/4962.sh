@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # est_minutes=10 needs=none
-# runs/4962.sh BUILD: ragon-serve obeys the settings it reads from the environment (#3245, #3045), the refusal test holds
-# when another process lets memory go (#2595), and the build recipe names every library (#3836).
+# runs/4962.sh BUILD: ragon-serve obeys the settings it reads from the environment (#3245, #3045), the refusal test
+# holds when another process lets memory go between two requests and names the lost memory pressure, not the server, when
+# that happens during one (#2595; against stand-in memory), and the build recipe names every library (#3836).
 # BUILD is a CUDA build directory of this checkout whose Python has pytest; no GPU and no model is used. A build that is
 # behind this commit is brought up to it first (JOBS compilers, 4 by default).
 set -u
