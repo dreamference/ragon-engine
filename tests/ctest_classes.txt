@@ -168,6 +168,7 @@ gpu metal_stage metal
 gpu metal_vision metal
 gpu metal_picture_rows metal
 gpu metal_serve_pictures metal
+gpu metal_pictures metal
 host mini_http
 gpu own_memory hip
 host windows_memory
@@ -246,5 +247,6 @@ host vision_input
 gpu w0
 host metal_ports
 host metal_serve_pictures_standin
+host metal_pictures_standin
 host metal_vision_weights
 host serve_ports

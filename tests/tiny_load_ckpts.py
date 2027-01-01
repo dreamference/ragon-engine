@@ -48,4 +48,5 @@ def main(root: Path) -> None:
     (root / "images" / "model.safetensors.index.json").write_text(json.dumps({"weight_map": shards}))
 
 
-main(Path(sys.argv[1]))
+if __name__ == "__main__":
+    main(Path(sys.argv[1]))

@@ -357,3 +357,4 @@
 /tests/made_text_model.hpp @dreamference/engine
 /tests/metal_picture_rows_tests.mm @dreamference/engine
 /tests/metal_serve_pictures_tests.cpp @dreamference/engine
+/tests/metal_pictures_test.py @dreamference/engine

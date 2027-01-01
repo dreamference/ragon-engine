@@ -117,7 +117,7 @@ class Tensors:
             self.header[name] = {"dtype": "BF16", "shape": shape, "data_offsets": [end, end + 2 * math.prod(shape)]}
             end += 2 * math.prod(shape)
         encoded = json.dumps(self.header).encode()
-        encoded += b" " * (-len(encoded) % 8)
+        encoded += b" " * ((8 - len(encoded)) % 16)  # the tensors start on 16 bytes: a Mac reads them in place
         with (directory / "model.safetensors").open("wb") as stream:
             stream.write(struct.pack("<Q", len(encoded)))
             stream.write(encoded)
