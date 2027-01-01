@@ -96,7 +96,8 @@ what the receiver was loaded to draft (`ERROR` `unsupported` above it; a receive
   reach stage 0), a nonzero session, one message's fragments (same kind, flags and, but for ROWS, `step` and `rows`),
   the frame, message and window sizes, and a ROWS chunk's shape (at least one row, `bytes` = `rows x row_bytes`, each
   fragment starting where the last one stopped and ending at a representable position). A violation is a bug: it closes the connection and ends every
-  session on it. The link does not know which sessions are open or where they stand; the stage judges that.
+  session on it. The link does not know which sessions are open or where they stand; the stage judges that. It counts
+  only the sessions it holds something for (section 4).
 - Positions are explicit. After a chunk without `DRAFT` ending at `e`, the next chunk starts at `e`. After a `DRAFT`
   batch `[p, p+M)`, the next chunk starts in `[p+1, p+M]`: every stage drops its state past that start (the rejected
   drafts) without a frame of its own, stage 0 before it runs the next batch and the stage with the head before it
@@ -109,6 +110,12 @@ what the receiver was loaded to draft (`ERROR` `unsupported` above it; a receive
 - Credit per session: a session may have at most `session_window` payload bytes (default 64 MiB, at least the largest
   message) sent but not yet taken by the receiving stage; the receiver returns credit as the stage takes messages.
   A full window blocks only that session's sender (back-pressure); other sessions keep moving.
+- A connection holds at most 256 sessions and 1 GiB of messages that the stage has not taken, each message counted as
+  1 KiB beside its bytes. A session is held while a message of it is begun or waits, or while its credit or an answer to
+  it waits for the peer. One frame more ends the connection as a protocol error, before anything of it is kept. A driver
+  has 4 conversations at a time and waits at least 30 s for an answer, so a stage that takes nothing meets these limits
+  after minutes: 4 full windows a minute reach 1 GiB in the fourth, and small ones 256 sessions after half an hour.
+  Answers that the driver ends itself before their first chunk are not held to that time.
 - `PING` every 500 ms, answered by `PONG` (the round trip is measured all the time). At most 8 of each wait for a
   socket that is full; then the newest takes the place of the last one waiting, so they never pile up for a peer that
   does not read, and the `PING` whose place was taken gets no answer. A connection with nothing received for 3 s is
