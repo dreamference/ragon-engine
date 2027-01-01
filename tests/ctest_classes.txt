@@ -25,6 +25,7 @@ host advisor_tests_named
 host api
 host arrival
 gpu attention_rows
+host build_packages
 host cache_break
 host check_programs
 host checkpoint_plan
@@ -139,6 +140,7 @@ host mac_stage_load
 host mac_stage_model
 host marks
 gpu megakernel
+host memory_gate_ballast
 host memory_guard
 gpu memset_order
 gpu metal_chat_fields metal

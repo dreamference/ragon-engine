@@ -6,6 +6,8 @@
 /tests/server/tiny_context_limit.py @dreamference/engine
 /tests/server/tiny_sessions.py @dreamference/engine
 /tests/server/tiny_memory_gate.py @dreamference/engine
+/tests/server/test_memory_gate_ballast.py @dreamference/engine
+/tests/test_build_packages.py @dreamference/engine
 /tests/server/tiny_serve.py @dreamference/engine
 /tests/server/tiny_recall.py @dreamference/engine
 /tests/server/tiny_kv_pool.py @dreamference/engine
