@@ -14,7 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "core/engine.hpp"
+#include "core/prompt_image.hpp"
 
 namespace ragon::serve {
 

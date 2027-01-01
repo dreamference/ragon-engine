@@ -49,13 +49,6 @@
 
 namespace ragon {
 
-struct PromptImage {
-  int token = 0;              // the image's id in the prompt
-  int grid_h = 0, grid_w = 0; // the patch grid (both even)
-  int tokens() const { return grid_h * grid_w / 4; }
-  std::shared_ptr<const std::vector<uint16_t>> patches;  // BF16 bits [grid_h * grid_w][1536], merge-window order
-};
-
 struct EngineOptions {
   int max_context = 65536;
   int prefill_chunk = 2048;  // measured: 647 tokens/s against 582 at 1024 on a 7.7K-token prompt

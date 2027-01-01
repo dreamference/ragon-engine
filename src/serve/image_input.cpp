@@ -5,13 +5,14 @@
 #include <png.h>
 #include <webp/decode.h>
 
-#include "backend/runtime.hpp"
 #include "serve/api.hpp"
-#if !defined(RAGON_BACKEND_HIP)
+#if !defined(RAGON_BACKEND_HIP) && !defined(RAGON_API_HOST_ONLY)
+#define RAGON_NVJPEG  // the CUDA build; every other one decodes JPEGs on the CPU
 #include <dlfcn.h>
 #include <nvjpeg.h>
 
 #include "backend/device_blocks.hpp"
+#include "backend/runtime.hpp"
 #endif
 
 #include <algorithm>
@@ -163,7 +164,7 @@ struct JpegReader {
   ~JpegReader() { jpeg_destroy_decompress(&cinfo); }
 };
 
-#if !defined(RAGON_BACKEND_HIP)
+#ifdef RAGON_NVJPEG
 // ---- JPEG on the GPU (nvJPEG, as torchvision.io.decode_jpeg(device="cuda") in production). ----
 // nvJPEG is opened at run time (libnvjpeg.so.13), so a deployment without it (the CUDA base image has none) decodes
 // JPEGs on the CPU instead of failing to start; the first failure to open it says so once.
@@ -241,8 +242,8 @@ bool decode_jpeg_gpu(const std::string& bytes, DecodedImage& img, bool pixels) {
   return true;
 }
 #else
-// No nvJPEG on HIP (BACKEND §5.2): every JPEG takes the CPU decoder below (libjpeg), as a CUDA deployment without
-// libnvjpeg does.
+// No nvJPEG on HIP (BACKEND §5.2) nor in a build without the engine (Metal): every JPEG takes the CPU decoder below
+// (libjpeg), as a CUDA deployment without libnvjpeg does.
 bool decode_jpeg_gpu(const std::string&, DecodedImage&, bool) { return false; }
 #endif
 
