@@ -15,24 +15,11 @@
 #include "backend/backend.hpp"  // the interface types; vision_kernels are backend entry points
 // (specs/DREAMFERENCE_RAGON_ENGINE_BACKEND.md §2), VisionTower is host code over them.
 #include "backend/device_blocks.hpp"
+#include "core/vision_config.hpp"
 
 namespace ragon {
 
 class Checkpoint;
-
-struct VisionConfig {
-  int depth = 27;
-  int hidden = 1152;
-  int heads = 16;
-  int head_dim = 72;
-  int inter = 4304;      // the blocks' MLP width
-  int inter_pad = 4352;  // padded to the BF16 GEMM's 64-wide K tiles (fc2's weight padded with zero columns at load)
-  int out = 5120;        // the language model's hidden size
-  int patch = 16, temporal = 2, merge = 2, channels = 3;
-  int pos_side = 48;     // the learned position table is pos_side x pos_side
-  int patch_dim() const { return channels * temporal * patch * patch; }  // 1536
-  int merged() const { return hidden * merge * merge; }                  // 4608
-};
 
 class VisionTower {
  public:

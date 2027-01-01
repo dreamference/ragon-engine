@@ -319,3 +319,6 @@
 /cmake/vision_input_host.cmake @dreamference/engine
 /cmake/metal_vision_weights_test.cmake @dreamference/engine
 /tests/metal_vision_weights_tests.cpp @dreamference/engine
+/src/core/vision_config.hpp @dreamference/engine
+/src/backend/metal/vision_weights.hpp @dreamference/engine
+/src/backend/metal/vision_weights.cpp @dreamference/engine

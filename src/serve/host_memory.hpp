@@ -18,6 +18,7 @@
 
 #include "core/mac_memory.hpp"
 #include "core/meminfo.hpp"
+#include "core/prompt_image.hpp"
 
 namespace ragon::serve {
 
@@ -67,7 +68,9 @@ struct MemoryPlan {
   long kv_pool_pages = 0;
   // P4f: the prefix KV store's arena with the page pool (allocated before the pool, from the same budget); 0 flat.
   size_t store = 0;
-  size_t total() const { return weights + sessions + scratch + kv_pool + store; }
+  // Pictures on a Mac (metal_plan_pictures): what one server holds for them, and the patches that wait for the tower. 0 off.
+  size_t vision = 0, picture_patches = 0;
+  size_t total() const { return weights + sessions + scratch + kv_pool + store + vision + picture_patches; }
 };
 
 // The bytes of the *.safetensors files in a checkpoint directory (what the engine uploads, within a few percent).
@@ -92,12 +95,32 @@ inline std::string refuse_start(const MemoryPlan& p, long avail_mb, long reserve
     << " sessions x " << gb(p.per_session) << ", scratch " << gb(p.scratch);
   if (p.kv_pool) o << ", KV page pool " << gb(p.kv_pool);
   if (p.store) o << ", prefix KV store " << gb(p.store);
+  if (p.vision) o << ", pictures " << gb(p.vision + p.picture_patches);
   o << ") and keep " << reserve_mb
     << " MB free, but only " << avail_mb << " MB of " << memory << " is available: short by "
     << (uint64_t(need_mb) + uint64_t(reserve_mb) - uint64_t(avail_mb))
     << " MB. Use fewer --sessions, a smaller --max-context, or stop what else "
     << "holds the memory (another model server?).";
   return o.str();
+}
+
+// What a Mac that reads pictures holds beyond its weights, once whatever its sessions: pictures pass decoding and the tower
+// one at a time. The tower's workspace is the CUDA one's, measured at the largest picture (65,536 patches), until a Mac's is.
+inline constexpr size_t kPictureTowerBytes = size_t(1098) << 20;
+// Its output for that picture: 16,384 rows of 5,120 BF16 values.
+inline constexpr size_t kPictureRowsBytes = size_t(16384) * 5120 * 2;
+// Decoding the largest file that is accepted, 120 megapixels: 3 bytes a pixel of RGB and, in a progressive JPEG without
+// chroma subsampling, 6 of coefficients. Resizing it takes less: the RGB, 4.5 bytes a pixel of FP32 rows and the result.
+inline constexpr size_t kPictureDecodeBytes = size_t(9) * 120000000;
+inline size_t metal_picture_patches(int context) { return size_t(context) * kImageTokenBytes; }
+
+// Adds pictures to a Mac's plan, for a start that reads them. `copied`: the tower's weights that cannot be read in place
+// (metal::check_vision_weights); the others are in p.weights, which is the size of the checkpoint's files. The patches of
+// all requests share one room as large as one context (serve/image_input.hpp, ImageRoom), so it does not grow with the
+// sessions. No start calls this yet: ragon-serve on a Mac has no option that turns pictures on, and only tests do.
+inline void metal_plan_pictures(MemoryPlan& p, size_t copied, int context) {
+  p.vision = copied + kPictureTowerBytes + kPictureRowsBytes + kPictureDecodeBytes;
+  p.picture_patches = metal_picture_patches(context);
 }
 
 // Release context a session: 262,144 tokens from 128 GB, 131,072 on an entry Mac (64 up to 96 GB: two conversations,
@@ -150,6 +173,7 @@ inline int metal_small_mac_plan(MemoryPlan& p, uint64_t memsize, long avail_mb, 
   int ctx = 0;
   for (const int c : contexts) {
     ctx = c, p.per_session = per_session(c), p.sessions = p.per_session;
+    if (p.vision) p.picture_patches = metal_picture_patches(c);
     if (refuse_start(p, avail_mb, start_reserve_mb, "host memory", true).empty()) break;
   }
   const long plan_mb = long(p.total() >> 20) + bool(p.total() & 0xfffff);

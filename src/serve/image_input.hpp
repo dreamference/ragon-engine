@@ -18,6 +18,8 @@
 
 namespace ragon::serve {
 
+using ragon::kImageTokenBytes;  // core/prompt_image.hpp
+
 // A request error about an image: the handler answers 400 with this message and code.
 struct ImageError : std::invalid_argument {
   std::string code;
@@ -99,10 +101,9 @@ class ImageRegistry {
   int next_ = kFirstId;
 };
 
-// Host memory for prepared pictures, shared by every request that waits or runs. Counted in picture tokens, each 4 patches
-// of 1536 BF16 values. A server's room is its context length: a request whose pictures alone reach that is refused, so the
+// Host memory for prepared pictures, shared by every request that waits or runs. Counted in picture tokens, each
+// kImageTokenBytes. A server's room is its context length: a request whose pictures alone reach that is refused, so the
 // largest one that is served just fits (262,144 tokens: 3 GiB), and requests with more between them take turns.
-constexpr size_t kImageTokenBytes = 4 * 1536 * sizeof(uint16_t);  // 12,288
 class ImageRoom {
   struct State;
 

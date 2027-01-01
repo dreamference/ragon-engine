@@ -19,4 +19,7 @@ struct PromptImage {
   std::shared_ptr<const std::vector<uint16_t>> patches;  // BF16 bits [grid_h * grid_w][1536], merge-window order
 };
 
+// Host memory of a prepared picture, a token of it: 4 patches of 1536 BF16 values.
+constexpr size_t kImageTokenBytes = 4 * 1536 * sizeof(uint16_t);  // 12,288
+
 }  // namespace ragon
