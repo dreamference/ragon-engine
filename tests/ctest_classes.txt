@@ -215,6 +215,7 @@ gpu stream
 gpu stream_gemm_hip hip
 host structured
 gpu tiny_app_server
+gpu tiny_beside
 gpu tiny_chat
 gpu tiny_chat_fields
 gpu tiny_context_limit

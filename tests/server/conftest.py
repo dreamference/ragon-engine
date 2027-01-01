@@ -20,6 +20,7 @@ TIMEOUT = float(os.environ.get("RAGON_SERVE_TIMEOUT", "900"))
 
 
 def pytest_addoption(parser):
+    parser.addoption("--beside-full", action="store_true", help="run every whole-server concurrency comparison")
     parser.addoption("--metal", action="store_true", help="run the server setting checks on the Metal backend")
 
 
