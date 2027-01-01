@@ -25,6 +25,7 @@
 #endif
 #endif
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -260,6 +261,24 @@ void test_smart_resize() {
 void test_urls_and_formats() {
   expect(image_bytes_from_url("data:image/png;base64," + b64("hello")) == "hello", "data: URL");
   expect(image_bytes_from_url(b64("abc")) == "abc", "bare base64");
+  // What a decoded file holds stays within the limit whatever the text around it; 32 bytes are for a string's rounding.
+  const std::string blank(4096, ' ');
+  const std::string spaced = image_bytes_from_url("data:image/png;base64," + blank + b64("abc") + blank, 64);
+  expect(spaced == "abc" && spaced.capacity() <= 64 + 32,
+         "base64 with white space: room for the file's limit, not for the text (got " + std::to_string(spaced.capacity()) + ")");
+  const std::string full(64, 'x');
+  expect(image_bytes_from_url(blank + b64(full), 64) == full, "a file of exactly the limit");
+  for (const auto& [text, want] : {std::pair<std::string, std::string>{b64(full + "x"), "image_too_large"},
+                                   {b64(full + "xyz") + "!", "image_too_large"},
+                                   {"!" + b64(full + "xyz"), "invalid_image"}}) {
+    std::string code;
+    try {
+      image_bytes_from_url(text, 64);
+    } catch (const ImageError& e) {
+      code = e.code;
+    }
+    expect(code == want, "a limit of 64 bytes: " + want + " (got " + code + ")");
+  }
   for (const char* u : {"https://x/y.png", "http://x", "file:///etc/passwd", "/tmp/a.png"}) {
     std::string code;
     try {
@@ -374,11 +393,34 @@ struct Bits {
   void zeros() {  // a code for each of green, red, blue, alpha and distance that holds the one symbol 0: no bits a pixel
     for (int k = 0; k < 5; ++k) put(1, 4);
   }
+  void high_first(uint32_t v, int n) {  // a symbol's code
+    while (n-- > 0) put(v >> n & 1, 1);
+  }
+  // A code whose first counts[0] symbols have 1 bit, the next counts[1] 2 bits, and so on.
+  void code(const std::array<int, 15>& counts) {
+    put(15 << 1, 5);  // all 19 lengths of the code for lengths: 1 bit for "repeat", the ninth of the format's order, 5 for 0 to 15
+    for (int i = 0; i < 19; ++i) put(i < 2 ? 0 : i == 8 ? 1 : 5, 3);
+    put(0, 1);
+    for (int len = 1; len <= 15; ++len) {
+      int n = counts[len - 1];
+      if (n) high_first(16 | len, 5), --n;
+      for (; n >= 3; n -= std::min(n, 6)) put(0, 1), put(std::min(n, 6) - 3, 2);
+      for (; n > 0; --n) high_first(16 | len, 5);
+    }
+  }
+  // Codes for all symbols of green (with a colour cache of 2^11), red, blue, alpha and distance, whose tables are the
+  // largest a complete code can have: 2,704, three of 630 and 410 entries.
+  void largest_codes() {
+    code({0, 0, 0, 0, 0, 0, 0, 0, 477, 5, 1, 17, 33, 1, 1794});
+    for (int k = 0; k < 3; ++k) code({1, 1, 0, 0, 0, 0, 0, 0, 119, 1, 1, 33, 33, 65, 2});
+    code({1, 1, 1, 1, 1, 1, 0, 0, 3, 1, 9, 17, 1, 1, 2});
+  }
 };
 
 // A black lossless WebP in some 300 KB whose decoder holds all that a picture of its size can make it hold: two transforms
 // with a value for every 4 x 4 pixels, and the 65,536 groups of codes a file can have, with the largest colour cache.
-// `alpha`: as the alpha of a lossy picture instead, which takes another alpha plane or two.
+// `alpha`: as the alpha of a lossy picture instead, which takes another alpha plane or two, and in 18 MB with the largest
+// codes in every group: the last one's table reaches the end of the decoder's room for tables, and it takes as much again.
 std::string webp_of_many_codes(uint32_t w, uint32_t h, bool alpha = false) {
   Bits b;
   if (!alpha) b.put(0x2f, 8), b.put(w - 1, 14), b.put(h - 1, 14), b.put(0, 4);
@@ -394,7 +436,14 @@ std::string webp_of_many_codes(uint32_t w, uint32_t h, bool alpha = false) {
   }
   for (int k = 0; k < 3; ++k) b.put(1, 4);
   for (uint32_t i = 0; i < (w + 31) / 32 * ((h + 31) / 32); ++i) b.put(i & 0xffff, 16);
-  for (int k = 0; k < 65536; ++k) b.zeros();
+  for (int k = 0; k < 65536; ++k) alpha ? b.largest_codes() : b.zeros();
+  if (alpha) {
+    const auto black = [&] { b.put(0, 9 + 3); };  // symbol 0 of green, red, blue and alpha
+    black();
+    uint64_t left = uint64_t(w) * h - 1;
+    for (; left >= 4096; left -= 4096) b.high_first(279, 9), b.put(1023, 10), b.high_first(2, 2);  // 4,096 times the last pixel
+    for (; left > 0; --left) black();
+  }
   b.s.append(64, '\0');
   const auto little = [](size_t n, int bytes) {
     std::string s;
@@ -433,13 +482,14 @@ struct Answer {
 
 // One image through the server's path (attach_images), in a process of its own that may take `room` more bytes than it has.
 Answer send_image(const std::string& bytes, bool pixels = true, size_t room = size_t(256) << 20) {
+  const std::vector<std::string> urls = {"data:image/png;base64," + b64(bytes)};  // the request's text is not in `room`
   auto attempt = [&] {
     Answer a;
     try {
       std::vector<int> prompt = {7};
       std::vector<ragon::PromptImage> images;
       ImageRegistry reg;
-      attach_images(prompt, 7, {"data:image/png;base64," + b64(bytes)}, reg, ProcessorConfig{}, images, pixels);
+      attach_images(prompt, 7, urls, reg, ProcessorConfig{}, images, pixels);
     } catch (const ImageError& e) {
       a.code = e.code;
       a.text = e.what();
@@ -545,7 +595,9 @@ void test_decoding_fits_its_room() {
   for (int c = 0; c < 3; ++c) jpeg[at + 11 + 3 * c] = 0x11;  // no chroma subsampling
   for (const auto& [what, bytes] : {std::pair<const char*, std::string>{"a progressive JPEG of 59970 x 2001", jpeg},
                                     {"a lossless WebP of 16383 x 7324 with 65,536 groups of codes", webp_of_many_codes(16383, 7324)},
-                                    {"a lossy WebP of that size with such an alpha", webp_of_many_codes(16383, 7324, true)}}) {
+                                    {"a lossy WebP of that size, its alpha with the largest codes",
+                                     webp_of_many_codes(16383, 7324, true)}}) {
+    expect(bytes.size() <= ragon::kMaxImageFile, std::string(what) + " is within the file limit: " + std::to_string(bytes.size()));
     const Answer a = send_image(bytes, true, kPictureDecodeBytes);
     expect(a.code.empty() && a.rise_mb <= long(kPictureDecodeBytes >> 20),
            std::string(what) + " decodes in the room the plan has for it (got " + a.code + ": " + a.text + "; " +

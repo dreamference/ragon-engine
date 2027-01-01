@@ -56,8 +56,10 @@ Entries tower() {
   return e;
 }
 
-// Writes a shard: the header, then a hole of the tensors' size. The data starts `shift` bytes past a multiple of 16.
-void write(const std::string& dir, const Entries& entries, size_t shift = 0, const std::string& file = "model.safetensors") {
+// Writes a shard: the header, then a hole of the tensors' size. The data starts `shift` bytes past a multiple of 16. The
+// header names the tensor `twice` a second time, with the same value, and `noted` in its metadata.
+void write(const std::string& dir, const Entries& entries, size_t shift = 0, const std::string& file = "model.safetensors",
+           const std::string& twice = "", const std::string& noted = "") {
   nlohmann::json header;
   size_t at = 0;
   for (const auto& [name, t] : entries) {
@@ -66,7 +68,9 @@ void write(const std::string& dir, const Entries& entries, size_t shift = 0, con
     header[name] = {{"dtype", t.dtype}, {"shape", t.shape}, {"data_offsets", {at, at + n}}};
     at += n;
   }
+  if (!noted.empty()) header["__metadata__"] = {{noted, "a note"}};
   std::string text = header.dump();
+  if (!twice.empty()) text.insert(1, "\"" + twice + "\":" + header.at(twice).dump() + ",");
   while ((8 + text.size()) % 16 != shift) text += ' ';
   const std::string path = dir + "/" + file;
   const uint64_t n = text.size();
@@ -78,10 +82,12 @@ void write(const std::string& dir, const Entries& entries, size_t shift = 0, con
 }
 
 // Writes the index as text, so that it can name a tensor twice: every entry of both shards, without `missing`, then `more`.
+// Its metadata is `metadata`.
 const std::string kIndex = "/model.safetensors.index.json";
-void write_index(const std::string& dir, const Entries& a, const Entries& b, const std::string& missing = "", std::string more = "") {
+void write_index(const std::string& dir, const Entries& a, const Entries& b, const std::string& missing = "", std::string more = "",
+                 const std::string& metadata = "") {
   std::ofstream f(dir + kIndex, std::ios::trunc);
-  f << "{\"metadata\":{},\"weight_map\":{\"model.language_model.norm.weight\":\"a.safetensors\"";
+  f << "{\"metadata\":{" << metadata << "},\"weight_map\":{\"model.language_model.norm.weight\":\"a.safetensors\"";
   for (const auto& [shard, entries] : {std::pair{"a", &a}, std::pair{"b", &b}})
     for (const auto& [name, t] : *entries)
       if (name != missing) f << ",\"" << name << "\":\"" << shard << ".safetensors\"";
@@ -144,8 +150,14 @@ int main(int argc, char** argv) {
   write(dir, text);
   expect(refusal(dir).empty(), "the language model's tensors are not the tower's");
 
+  const std::string bias = v + "merger.norm.bias";
+  write(dir, whole, 0, "model.safetensors", "", bias);
+  expect(refusal(dir).empty(), "a name of the tower in a shard's metadata is no tensor: " + refusal(dir));
+  write(dir, whole, 0, "model.safetensors", bias);
+  expect(refusal(dir) == "vision: " + bias + " is listed twice in model.safetensors", "a tensor twice in the one file: " + refusal(dir));
+
   // Two shards and their index, which alone says where a Mac's loader looks for a tensor.
-  const std::string bias = v + "merger.norm.bias", a_file = ":\"a.safetensors\"";
+  const std::string a_file = ":\"a.safetensors\"";
   Entries a = {{"model.language_model.norm.weight", {"F32", {4}}}}, b;
   for (const auto& [name, t] : whole) (name < v + "blocks.14" ? a : b)[name] = t;
   Entries a_tower = a;
@@ -159,6 +171,13 @@ int main(int argc, char** argv) {
   write_index(dir, a_tower, b);
   w = ::access((dir + kIndex).c_str(), R_OK) == 0 ? check_vision_weights(dir) : decltype(w){};
   expect(w.tensors == 333 && w.bytes == 921460192, "two shards and their index: the whole tower");
+  const std::string note = "\"" + bias + "\":\"a note\"";
+  write_index(dir, a_tower, b, "", "", note + ",\"weight_map\":{" + note + "}");
+  indexed("a name of the tower in the index's metadata", "");
+  write_index(dir, a_tower, b);
+  write(dir, b, 0, "b.safetensors", bias);
+  indexed("a tensor twice in its shard", "vision: " + bias + " is listed twice in b.safetensors");
+  write(dir, b, 0, "b.safetensors");
   write_index(dir, a_tower, b, bias);
   indexed("a tensor in its shard that the index does not name",
           "vision: " + bias + " is in b.safetensors, where the index does not list it");
