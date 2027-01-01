@@ -1,8 +1,5 @@
 # Every registered test has its class (host, gpu or model) in tests/ctest_classes.txt, in every backend's build.
-find_package(Python3 COMPONENTS Interpreter)
-if(NOT Python3_EXECUTABLE)
-  set(Python3_EXECUTABLE python3)  # without Python the test fails when it runs, and is not left out
-endif()
+find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
 add_test(NAME ctest_classes COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_ctest_classes.py
          ${CMAKE_CURRENT_BINARY_DIR} ${RAGON_BACKEND})
 set_tests_properties(ctest_classes PROPERTIES LABELS check)
