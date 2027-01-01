@@ -80,7 +80,7 @@ def start_server(server_bin: str, model_dir: Path, draft_dir: Path | None, real_
         argv += ["--draft", str(draft_dir)]
     if not real_model:
         argv += ["--chunk", "64", "--host-reserve-mb", "0", "--admit-reserve-mb", "0"]
-    extra = {"RAGON_METAL_ANE": "0", "RAGON_METAL_PROJ": "q4"} if real_model else {"RAGON_METAL_SERVE_HOST_LOOP": "1"}
+    extra = {"RAGON_METAL_ANE": "0", "RAGON_METAL_PROJ": "q4"} if real_model else {"RAGON_METAL_SERVE_HOST_LOOP": "1", "RAGON_METAL_PROJ": "fp8"}
     if structured is not None:
         extra["RAGON_STRUCTURED"] = structured
     out = log.open("w")
@@ -184,7 +184,7 @@ def main() -> int:
         from tiny_checkpoint import write_checkpoint
         with tempfile.TemporaryDirectory() as d:
             ckpt = Path(d)
-            write_checkpoint(ckpt, context=16384)
+            write_checkpoint(ckpt, context=16384, metal=True)
             rc = run_case(args.server, ckpt, None, real_model=False, grammar=args.grammar)
     if rc == 0:
         print("metal structured: ok")

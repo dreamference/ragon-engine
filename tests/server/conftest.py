@@ -19,6 +19,30 @@ import pytest
 TIMEOUT = float(os.environ.get("RAGON_SERVE_TIMEOUT", "900"))
 
 
+def pytest_addoption(parser):
+    parser.addoption("--metal", action="store_true", help="run the server setting checks on the Metal backend")
+
+
+@pytest.fixture
+def settings_server(pytestconfig):
+    from tiny_server import running_server
+
+    metal = pytestconfig.getoption("--metal")
+
+    def start(model, context, *flags, env, cuda, draft=None):
+        options = ["--sessions", "1", "--max-context", str(context)]
+        if draft is not None:
+            options.extend(["--draft", str(draft)])
+        if metal:
+            options.extend(["--host-reserve-mb", "0", "--admit-reserve-mb", "0", "--reopen", "off"])
+            env = {"RAGON_METAL_PROJ": "fp8", "RAGON_DRAFT_HEAD": "full", **env}
+        else:
+            options.extend(map(str, cuda))
+        return running_server(model, *options, *flags, env=env, metal=metal)
+
+    return start
+
+
 class Server:
     def __init__(self, url):
         self.url = url.rstrip("/")

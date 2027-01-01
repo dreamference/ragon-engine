@@ -42,20 +42,8 @@ JSON_ONE = {"type": "json_schema", "json_schema": {"name": "one", "schema": {
 
 
 def write_models(root, words=None):
-    """The target and its drafter as the Metal loader reads them: the target's names under model.language_model."""
-    add = tiny.Tensors.add
-    tiny.Tensors.add = lambda self, name, *rest: add(self, re.sub(r"^model\.", "model.language_model.", name), *rest)
-    try:
-        # "</think>", which only a budget writes here, is followed by the walk from A. "~" stands in no prompt.
-        tiny.write_target(root, CONTEXT, tag=(ord("~"),), words=words)
-    finally:
-        tiny.Tensors.add = add
-    tiny.write_drafter(root / "drafter", words=words)
-    for directory in (root, root / "drafter"):
-        file = directory / "config.json"
-        config = {"rope_parameters": {"rope_theta": 10000.0}, **json.loads(file.read_text()), "rms_norm_eps": 1e-6}
-        file.write_text(json.dumps(config))
-    return root
+    # "</think>", which only a budget writes here, is followed by the walk from A. "~" stands in no prompt.
+    return tiny.write_metal_models(root, CONTEXT, tag=(ord("~"),), words=words)
 
 
 class Client:

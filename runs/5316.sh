@@ -2,7 +2,7 @@
 # est_minutes=3
 # runs/5316.sh BUILD: with thinking off, a "</think>" the model writes at the start of a line of its answer is text by
 # default, --stray-think-end on (RAGON_STRAY_THINK_END=1) lets it end the answer, and the start log says which. BUILD is a
-# CUDA or HIP build directory of this checkout. The servers run on a generated checkpoint of a few megabytes: a GPU, no
+# CUDA, HIP or Metal build directory of this checkout. The servers run on a generated checkpoint of a few megabytes: a GPU, no
 # model. All of it has to run: a missing part, a skipped test, a build of another checkout or a changed file is a FAIL.
 # A build that is behind this commit is brought up to it first (JOBS compilers, 4 by default).
 set -u
@@ -24,20 +24,29 @@ passes() {
 
 proof() {
     local serve python out
+    local -a checks
     [[ -n $head ]] || fail "not a git checkout" || return
     git diff --quiet HEAD || fail "the checkout has changes that $head does not have" || return
     [[ -f $build/CMakeCache.txt ]] || fail "no build in $build" || return
     # pwd -W: the drive-letter form of Git's shell on Windows, which CMake writes.
     [[ $(cached CMAKE_HOME_DIRECTORY) == "$(pwd -W 2>/dev/null || pwd -P)" ]] ||
         fail "$build was built from $(cached CMAKE_HOME_DIRECTORY)" || return
-    cmake --build "$build" --parallel "${JOBS:-4}" --target ragon-api-tests ragon-serve ||
-        fail "the build has no server with its tests, or does not compile" || return
-    passes api || return
-    # Not through ctest, which has this file in the CUDA build only.
     serve=$build/ragon-serve
     [[ -f $serve.exe ]] && serve=$serve.exe
     python=$(cached _Python3_EXECUTABLE)
-    out=$(RAGON_SERVE_BIN=$serve "${python:-python3}" -m pytest -q -p no:cacheprovider tests/server/tiny_drafter.py 2>&1) ||
+    if [[ $(cached RAGON_BACKEND) == metal ]]; then
+        cmake --build "$build" --parallel "${JOBS:-4}" --target ragon-serve || return
+        checks=(--metal
+                tests/server/tiny_drafter.py::test_the_stray_think_end_setting
+                tests/server/tiny_drafter.py::test_the_usage_names_the_default_of_stray_think_end
+        )
+    else
+        cmake --build "$build" --parallel "${JOBS:-4}" --target ragon-api-tests ragon-serve ||
+            fail "the build has no server with its tests, or does not compile" || return
+        passes api || return
+        checks=(tests/server/tiny_drafter.py)
+    fi
+    out=$(RAGON_SERVE_BIN=$serve "${python:-python3}" -m pytest -q -p no:cacheprovider "${checks[@]}" 2>&1) ||
         { printf '%s\n' "$out"; fail "the server's test did not pass"; return; }
     printf '%s\n' "$out"
     # The last line is "N passed in S" and nothing else: no skipped, deselected or expected failure.

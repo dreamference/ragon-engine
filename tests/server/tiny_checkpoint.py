@@ -10,8 +10,13 @@ TOOL_CALL = ["<tool_call>\n", "<function=lookup>\n<parameter=key>\n",
              "sample\n</parameter>\n</function>\n</tool_call>"]
 
 
+def metal_tensor_names(header):
+    return {("model.language_model." + name[6:] if name.startswith("model.") else name): info
+            for name, info in header.items()}
+
+
 def write_checkpoint(directory: Path, *, tool_call: bool = False, recall: bool = False,
-                     context: int | None = None, pieces: list[str] = TOOL_CALL) -> None:
+                     context: int | None = None, pieces: list[str] = TOOL_CALL, metal: bool = False) -> None:
     """The greedy reply is "OK"; with `tool_call` one call of `lookup`, a token for each of `pieces`; with `recall` the letter, A or B, that the
     whole prompt holds more of, so a reply read from the wrong or a shortened history differs. `context` is the
     model's context length (256, or 2048 with `tool_call`)."""
@@ -30,6 +35,8 @@ def write_checkpoint(directory: Path, *, tool_call: bool = False, recall: bool =
         "layer_types": ["full_attention"], "eos_token_id": end,
         "max_position_embeddings": context or (2048 if tool_call else 256),
     }
+    if metal:
+        config.update(rms_norm_eps=1e-6, rope_parameters={"rope_theta": 10000.0})
     (directory / "config.json").write_text(json.dumps(config))
     # GPT-2 byte alphabet; keep byte values as IDs so ASCII O and K have known rows.
     direct = set(range(33, 127)) | set(range(161, 173)) | set(range(174, 256))
@@ -99,7 +106,7 @@ def write_checkpoint(directory: Path, *, tool_call: bool = False, recall: bool =
         tensor(prefix + ".weight", "F8_E4M3", [rows, cols], contents)
         for suffix in (".weight_scale", ".input_scale"):
             tensor(prefix + suffix, "F32", [1], struct.pack("<f", 1.0))
-    encoded = json.dumps(header).encode()
+    encoded = json.dumps(metal_tensor_names(header) if metal else header).encode()
     encoded += b" " * (-len(encoded) % 8)
     with (directory / "model.safetensors").open("wb") as stream:
         stream.write(struct.pack("<Q", len(encoded)))

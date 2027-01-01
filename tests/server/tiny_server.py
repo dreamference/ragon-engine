@@ -24,10 +24,10 @@ CLEAN_ENV = {name: value for name, value in os.environ.items()
 UNTAKEN_PORT = "1"
 
 
-def server_argv(directory: Path, *flags: str) -> list[str]:
+def server_argv(directory: Path, *flags: str, metal: bool = False) -> list[str]:
     """RAGON_SERVE_BIN names the built server; a missing one is an error, never a skip."""
     return [str(Path(os.environ["RAGON_SERVE_BIN"]).resolve(strict=True)),
-            "--model", str(directory), "--host", "127.0.0.1", "--vision", "off", *flags]
+            "--model", str(directory), "--host", "127.0.0.1", *([] if metal else ["--vision", "off"]), *flags]
 
 
 def is_up(client) -> bool:
@@ -57,7 +57,7 @@ def has_started(client) -> bool:
 
 
 @contextmanager
-def running_server(directory: Path, *flags: str, env: dict[str, str] | None = None):
+def running_server(directory: Path, *flags: str, env: dict[str, str] | None = None, metal: bool = False):
     """Yields a client of a server on `directory`, which is stopped at the end: `client.proc` is its process and
     `client.log()` its output so far. The server sees the RAGON_ variables in `env` and none of the caller's.
     Another process can take the free port before the server binds it: then a new server gets another port."""
@@ -71,7 +71,7 @@ def running_server(directory: Path, *flags: str, env: dict[str, str] | None = No
         client.log = log.read_text
         with log.open("w") as output:
             client.proc = subprocess.Popen(
-                server_argv(directory, "--served-model-name", client.model, "--port", str(port), *flags),
+                server_argv(directory, "--served-model-name", client.model, "--port", str(port), *flags, metal=metal),
                 stdout=output, stderr=subprocess.STDOUT, env={**CLEAN_ENV, **(env or {})})
         try:
             if has_started(client):

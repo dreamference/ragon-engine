@@ -128,12 +128,14 @@ NO_EFFECT_LINE = ("ordinary tool requests: no grammar, structured output is off 
     (["--auto-tool-grammar", "on"], {"RAGON_AUTO_TOOL_GRAMMAR": "0"}, OFF_LINE, 200, 400),
     (["--auto-tool-grammar", "on"], {"RAGON_STRUCTURED": "0"}, NO_EFFECT_LINE, 200, 200),
 ], ids=["default", "option", "environment", "environment-wins", "structured-off"])
-def test_ordinary_tools_request(tmp_path, flags, env, line, ordinary, single):
+def test_ordinary_tools_request(tmp_path, pytestconfig, settings_server, flags, env, line, ordinary, single):
     """An ordinary tools request takes a grammar with --auto-tool-grammar on only, one that asks for a single call takes
     it whatever the setting, and RAGON_STRUCTURED=0 takes both away."""
-    write_checkpoint(tmp_path, context=2048)
-    with running_server(tmp_path, "--sessions", "1", "--max-context", "2048", "--no-kv-pages", "--prefix-kv-mb", "0",
-                        *flags, env=env) as client:
+    metal = pytestconfig.getoption("--metal")
+    write_checkpoint(tmp_path, context=2048, metal=metal)
+    if metal:
+        env = {"RAGON_STRUCTURED": "1", **env}
+    with settings_server(tmp_path, 2048, *flags, env=env, cuda=["--no-kv-pages", "--prefix-kv-mb", 0]) as client:
         assert line in client.log().splitlines()
         for body, want in ((BAD_NAME, ordinary), ({**BAD_NAME, "parallel_tool_calls": False}, single)):
             status, out = client.request("/v1/chat/completions", body)

@@ -128,10 +128,10 @@ def test_tool_call_over_http(tiny_server):
     ((), {}, False), (("--late-reminders", "on"), {}, True), ((), {"RAGON_LATE_REMINDERS": "1"}, True),
     (("--late-reminders", "on"), {"RAGON_LATE_REMINDERS": "0"}, False)],
     ids=["default", "option", "environment", "environment over option"])
-def test_the_late_reminders_setting(tmp_path, flags, env, on):
+def test_the_late_reminders_setting(tmp_path, pytestconfig, settings_server, flags, env, on):
     """By default a prompt with a developer message after the user's is the one with that message in front; with the
     setting on the message stays there as a reminder, which costs its own turn."""
-    write_checkpoint(tmp_path)
+    write_checkpoint(tmp_path, metal=pytestconfig.getoption("--metal"))
 
     def message(role, text):
         return {"type": "message", "role": role, "content": [{"type": "input_text", "text": text}]}
@@ -142,8 +142,7 @@ def test_the_late_reminders_setting(tmp_path, flags, env, on):
         return client.post("/v1/responses", body)["usage"]["input_tokens"]
 
     user, late = message("user", "Go."), message("developer", "Briefly.")
-    with running_server(tmp_path, "--sessions", "1", "--batch", "1", "--max-context", "256", "--no-kv-pages",
-                        "--prefix-kv-mb", "0", *flags, env=env) as client:
+    with settings_server(tmp_path, 256, *flags, env=env, cuda=["--batch", 1, "--no-kv-pages", "--prefix-kv-mb", 0]) as client:
         first, last = prompt_tokens(client, late, user), prompt_tokens(client, user, late)
         log = client.log().splitlines()
     assert last > first if on else last == first

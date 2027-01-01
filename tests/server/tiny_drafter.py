@@ -161,9 +161,13 @@ def write_tagged(path, *after, context=4096, **more):
 
 
 @pytest.fixture(scope="module")
-def tagged(tmp_path_factory):
+def tagged(tmp_path_factory, pytestconfig):
     """Ends its answer with a line's end, writes "</think>" and answers again, without end."""
-    return write_tagged(tmp_path_factory.mktemp("tagged"), LINE)
+    path = tmp_path_factory.mktemp("tagged")
+    if pytestconfig.getoption("--metal"):
+        from tiny_recall import write_metal_models
+        return write_metal_models(path, 4096, tag=(LINE,), draft_tag="K")
+    return write_tagged(path, LINE)
 
 
 TOOLS = {"tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}]}
@@ -245,10 +249,10 @@ def test_a_stray_think_end_ends_the_answer(tagged, flags):
     ([], {"RAGON_STRAY_THINK_END": "1"}, "ends the answer (--stray-think-end on)", (ONCE, "stop", len(ONCE) - 1)),
     (TAG_ENDS, {"RAGON_STRAY_THINK_END": "0"}, "text (--stray-think-end off, the default)", (cut(60), "length", 60)),
 ], ids=["default", "option", "environment", "environment over option"])
-def test_the_stray_think_end_setting(tagged, draft, flags, env, line, answer):
+def test_the_stray_think_end_setting(tagged, settings_server, draft, flags, env, line, answer):
     """By default the tag is text and the answer goes on to its token cap; on, the tag ends it. The start log says which it is."""
-    drafter = ["--draft", tagged / "drafter", *DRAFT] if draft else []
-    with serve(tagged, *FLAGS[:4], "--max-context", 4096, "--prefix-kv-mb", 0, *drafter, *flags, env=env) as client:
+    cuda = ["--batch", 1, "--prefix-kv-mb", 0, *(DRAFT if draft else [])]
+    with settings_server(tagged, 4096, *flags, env=env, cuda=cuda, draft=tagged / "drafter" if draft else None) as client:
         assert f"stray </think> with thinking off: {line}" in client.log().splitlines()
         assert ask_tagged(client, ENDS, 60, temperature=0, **OFF) == ("", *answer)
 

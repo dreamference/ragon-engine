@@ -189,7 +189,7 @@ def word_ids(words: dict) -> dict:
 
 
 def write_target(directory: Path, max_context: int, twins: str = "", trap: str = "", tag: tuple = (), then: str = "A",
-                 words: dict | None = None, blank_around: bool = False) -> None:
+                 words: dict | None = None, blank_around: bool = False, metal: bool = False) -> None:
     """`twins`: for each symbol another character with the same weights, so the two always score the same. `trap`: the
     symbol after which one token that is never written, "!", scores minus infinity. `tag`: the
     tokens that "</think>" follows. The walk then goes on as from `then`, and an answer's end is a token of its own that
@@ -256,6 +256,9 @@ def write_target(directory: Path, max_context: int, twins: str = "", trap: str =
     t.fp8(attention + "v_proj", [HEAD_DIM, HIDDEN], 1.0, {i * HIDDEN + VALUE + i: ONE for i in range(17)})
     t.fp8(attention + "o_proj", [HIDDEN, width], 1 / 64,
           {(ANSWER + i) * width + head * HEAD_DIM + i: ONE for head in range(QUERY_HEADS) for i in range(17)})
+    if metal:
+        from tiny_checkpoint import metal_tensor_names
+        t.header = metal_tensor_names(t.header)
     t.write(directory)
 
 
@@ -308,3 +311,14 @@ def write_drafter(directory: Path, twins: str = "", tag: str = "", then: str = "
     t.bf16("candidate_selector.predecessor_codebook", [VOCAB, rank], before)
     t.bf16("candidate_selector.successor_codebook", [VOCAB, rank], after)
     t.write(directory)
+
+
+def write_metal_models(root, context, *, tag, draft_tag="", words=None):
+    """The target and its drafter with the tensor names and numerical settings the Metal loader reads."""
+    write_target(root, context, tag=tag, words=words, metal=True)
+    write_drafter(root / "drafter", tag=draft_tag, words=words)
+    for directory in (root, root / "drafter"):
+        file = directory / "config.json"
+        config = {"rope_parameters": {"rope_theta": 10000.0}, **json.loads(file.read_text()), "rms_norm_eps": 1e-6}
+        file.write_text(json.dumps(config))
+    return root
