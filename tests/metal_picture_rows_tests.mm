@@ -599,6 +599,28 @@ void test_refusals(const std::string& self, const std::string& dir) {
   }
 }
 
+// A state saved inside a short forward is a saved one, also in a snapshot nothing was saved in before.
+void test_first_snapshot(Made& md) {
+  const Prompt p = Prompt().say(text(40, 61));
+  const int cut = 30, n = p.size();
+  md.m.use_slot(2);
+  start(md, p);
+  go(md, p, 0, {20});
+  md.m.snap_within(cut - 20, 0);
+  go(md, p, 20, {n});
+  const char* lacks = md.m.snap_lacks(2, 0);
+  const bool saved = !lacks || std::string(lacks) == "the snapshot kept no logits";
+  check(saved, "a snapshot first used inside a short forward is saved");
+  if (!saved) return md.m.use_slot(0);  // restoring it would end the process
+  md.m.snap_load(2, 0);
+  go(md, p, cut, {n});
+  const Rows again = logit_bits(md);
+  start(md, p);
+  go(md, p, 0, {20, cut, n});
+  check(logit_bits(md) == again, "  restored: the same logits as read in the same pieces");
+  md.m.use_slot(0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -611,6 +633,7 @@ int main(int argc, char** argv) {
   made::write(dir, kContext);
   {
     Made md(dir);
+    test_first_snapshot(md);  // first: no snapshot has been saved yet
     test_positions(md);
     test_scatter(md);
     test_one_row(md);
