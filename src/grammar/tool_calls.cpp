@@ -9,6 +9,8 @@
 // with calls triggered by "<tool_call>". With a response_format the payload is `json | calls` (vllm#39929).
 #include "grammar/grammar.hpp"
 
+#include <algorithm>
+
 namespace ragon::grammar {
 
 std::string custom_tool_prefix(const std::string& name) {
@@ -102,7 +104,10 @@ std::string tool_calls_tag(const ToolCallSpec& spec) {
     if (custom_only && t.kind != Tool::Kind::kCustom) continue;
     check_name(t.name, "tools[" + std::to_string(i) + "]");
     if (spec.choice == ToolCallSpec::Choice::kNamed && t.name != spec.named) continue;
-    if (custom_only) triggers.push_back(custom_tool_prefix(t.name));
+    // XGrammar refuses a tag that two triggers match, so a name offered twice has one trigger.
+    if (const std::string prefix = custom_tool_prefix(t.name);
+        custom_only && std::find(triggers.begin(), triggers.end(), prefix) == triggers.end())
+      triggers.push_back(prefix);
     found = true;
     tags.push_back(t.kind == Tool::Kind::kCustom ? custom_tag(t, i) : function_tag(t));
   }

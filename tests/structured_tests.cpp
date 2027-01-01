@@ -193,6 +193,24 @@ void test_measurement_arms() {
   }
 }
 
+// A name offered twice (a function beside the custom tool of that name) is served by every value, as by off.
+void test_tool_offered_twice() {
+  json body = responses_body();
+  body["tools"][1]["format"]["definition"] = "start: \"PATCH\"\n";
+  body["tools"].push_back({{"type", "function"}, {"name", "apply_patch"}, {"parameters", {{"type", "object"}}}});
+  const Request r = parse_responses_request(body);
+  const std::string patch = grammar::custom_tool_prefix("apply_patch");
+  for (auto mode : {AutoToolGrammar::Off, AutoToolGrammar::Names, AutoToolGrammar::Custom, AutoToolGrammar::On}) {
+    try {
+      const auto g = request_grammar(*g_comp, r, mode);
+      EXPECT(g && complete(*g, patch + "PATCH" + kCallEnd) && !complete(*g, patch + "wrong" + kCallEnd));
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "value %d: %s\n", static_cast<int>(mode), e.what());
+      EXPECT(false);
+    }
+  }
+}
+
 // Compare the serialized grammars, including their tag order, for each legacy request shape.
 void test_legacy_arms() {
   using Choice = grammar::ToolCallSpec::Choice;
@@ -634,6 +652,7 @@ int main(int argc, char** argv) {
       {"refusals", test_refusals},
       {"ordinary", test_ordinary},
       {"measurement_arms", test_measurement_arms},
+      {"tool_offered_twice", test_tool_offered_twice},
       {"legacy_arms", test_legacy_arms},
       {"routes", test_routes},
       {"auto_open_tool_extra_key", test_auto_open_tool_extra_key},
