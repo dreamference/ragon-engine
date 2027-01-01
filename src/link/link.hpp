@@ -32,6 +32,17 @@ namespace ragon::link {
 
 using Ms = std::chrono::milliseconds;
 
+// The most a link holds for its peer; one frame more ends the connection. A session is in the link while a message of it
+// is begun or waits for the stage, or its credit or an answer to it waits for the peer. An honest driver runs 4
+// conversations. While the stage takes nothing it gives each up after 30 s or more and starts another, so 256 sessions are
+// half an hour of that. Only answers that it ends itself, cancelled or out of memory before their first chunk, follow each
+// other faster, and 250 of them would have to during one run of the stage. Released drivers run no more than 4 either.
+inline constexpr size_t kMostSessions = 256;
+// Every message counts for 1 KiB beside its bytes, because one without bytes is in no session's window. 1 GiB is 16 full
+// windows, four times what 4 conversations send ahead.
+inline constexpr uint64_t kMostWaiting = 1ull << 30;
+inline constexpr uint64_t kMessageCost = 1024;
+
 // What both ends must agree on before a connection carries anything (HELLO / HELLO_ACK).
 struct Identity {
   std::string build;        // the engine build
@@ -309,10 +320,12 @@ class Link {
   struct Received {
     uint64_t held = 0;  // payload bytes received and not yet taken by the stage
     uint64_t due = 0;   // payload bytes the stage took, to return to the sender as CREDIT
+    uint64_t messages = 0;  // begun or complete, and not yet taken by the stage
   };
-  // Per session: made by the I/O thread with the first frame that brings bytes, so next() hands a message over
-  // without allocating; erased once nothing is held or due.
+  // Per session, at most kMostSessions: made by the I/O thread with a message's first frame, so next() hands a message
+  // over without allocating; erased once no message is left and nothing is due.
   std::map<uint32_t, Received> received_;
+  uint64_t waiting_ = 0;  // what all those messages count for, at most kMostWaiting
   std::list<Event> events_, reserved_down_;
   std::shared_ptr<EventSignal> event_signal_;
   uint32_t draining_ = 0;

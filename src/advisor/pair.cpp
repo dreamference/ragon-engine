@@ -558,6 +558,9 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
   }
 }
 
+// The link ends a connection with more sessions than an honest driver can have in it: keep it far above the conversations.
+static_assert(link::kMostSessions >= 16 * StageServer::kMaxSessions);
+
 StageServer::StageServer(StageModel& stage, link::Link& link, size_t max_sessions, PrefixReuse* reuse,
                          link::Link* downstream, Say say)
     : stage_(stage), link_(link), max_sessions_(max_sessions), reuse_(reuse), downstream_(downstream), say_(std::move(say)) {

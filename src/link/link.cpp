@@ -506,10 +506,13 @@ bool Link::next(Event* e, Ms wait, uint32_t expected_epoch) {
     // either still queued or delivered with its credit due, never half accounted.
     const uint64_t n = e->msg.payload.size();
     auto it = received_.find(e->msg.h.session);
-    if (n > 0 && it != received_.end()) {
-      it->second.held -= std::min(it->second.held, n);
+    // None for a message left over from an earlier connection that the peer gave the same number.
+    if (it != received_.end() && it->second.messages > 0 && it->second.held >= n) {
+      it->second.held -= n;
       it->second.due += n;
-      wake();
+      waiting_ -= n + kMessageCost;
+      if (--it->second.messages == 0 && it->second.due == 0) received_.erase(it);
+      if (n > 0) wake();
     }
   }
   return true;
@@ -1040,6 +1043,7 @@ void Link::drop_locked(Code code, const std::string& why) {
   peer_window_ = 0;
   out_.clear();
   received_.clear();
+  waiting_ = 0;
   try {
     e.why = why;
     last_failure_ = why;
@@ -1132,7 +1136,7 @@ bool Link::fill_write_buffer() {
       h.step = due->second.due;
       wbuf_.resize(kHeaderBytes);
       due->second.due = 0;
-      if (due->second.held == 0) received_.erase(due);
+      if (due->second.messages == 0) received_.erase(due);
     } else {
       // The session whose head message has the fewest bytes left goes first: a decode row overtakes a prefill chunk.
       // Except that OPENs go in the order of their numbers, which is the order they were queued in: a later one starts
@@ -1249,16 +1253,23 @@ void Link::handle_frame(const Header& h, const uint8_t* payload) {
       break;
   }
   std::lock_guard lk(mu_);
-  if (h.bytes) {
-    auto& held = received_[h.session].held;
-    if (h.bytes > cfg_.window - held) {
-      drop_locked(Code::kProtocol, "the peer overran its session window");
-      return;
-    }
-    held += h.bytes;
+  // Before anything of the frame is kept. Nothing is refused by an answer: that would wait for the same peer to read.
+  if (!received_.contains(h.session) && std::max(received_.size(), out_.size()) >= kMostSessions) {
+    return drop_locked(Code::kProtocol, "the peer has more than " + std::to_string(kMostSessions) + " sessions in the link");
   }
   auto it = assembling_.find(h.session);
+  const uint64_t more = h.bytes + (it == assembling_.end() ? kMessageCost : 0);
+  if (more > kMostWaiting - waiting_) {
+    return drop_locked(Code::kProtocol, "the peer has more than 1 GiB of messages waiting in the link");
+  }
+  Received& r = received_[h.session];
+  if (h.bytes > cfg_.window - r.held) {
+    return drop_locked(Code::kProtocol, "the peer overran its session window");
+  }
+  r.held += h.bytes;
+  waiting_ += more;
   if (it == assembling_.end()) {
+    ++r.messages;
     Message m;
     m.h = h;
     m.h.bytes = 0;
