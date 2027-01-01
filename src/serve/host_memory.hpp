@@ -116,10 +116,10 @@ constexpr uint64_t padded_pixels(uint64_t pad) {
 // A progressive JPEG: 3 bytes a pixel of RGB and, without chroma subsampling, 6 of coefficients. libjpeg keeps whole blocks
 // of 8 pixels, and up to 3 blocks more a side for the sampling factor.
 inline constexpr uint64_t kJpegDecodeBytes = 3 * kMaxImagePixels + 6 * padded_pixels(31);
-// A lossy WebP with a lossless alpha (libwebp 1.3.2 and 1.6.0): RGB, the alpha plane and the alpha's 4 bytes a pixel; three
-// images of 4 bytes for every 4 x 4 pixels; and the codes, which a file of 300 KB can make the largest: 65,536 groups, each
+// A lossy WebP with a lossless alpha (libwebp 1.3.2 and 1.6.0): RGB, two alpha planes (one is never written) and the
+// alpha's 4 bytes a pixel; three images of 4 bytes for every 4 x 4 pixels; and the codes, which a file of 300 KB can make the largest: 65,536 groups, each
 // of 5,004 table entries of 4 bytes and 568 bytes more.
-inline constexpr uint64_t kWebpDecodeBytes = 8 * kMaxImagePixels + 3 * padded_pixels(3) / 4 + 65536 * (5004 * 4 + 568);
+inline constexpr uint64_t kWebpDecodeBytes = 9 * kMaxImagePixels + 3 * padded_pixels(3) / 4 + 65536 * (5004 * 4 + 568);
 // Decoding the picture that takes the most: one of these, its file, and 16 MiB for the decoder's rows and small tables (8 MB
 // measured). A PNG takes less, and so does resizing: the RGB, 4.5 bytes a pixel of FP32 rows and the result.
 inline constexpr size_t kPictureDecodeBytes = std::max(kJpegDecodeBytes, kWebpDecodeBytes) + kMaxImageFile + (size_t(16) << 20);

@@ -424,11 +424,11 @@ int main() {
       const uint64_t h = std::min<uint64_t>(65536, pixels / w), wb = (w + 7) / 8, hb = (h + 7) / 8;
       // libjpeg rounds the blocks of a side up to the sampling factor, 1 to 4; 64 coefficients of 2 bytes, 3 components.
       for (uint64_t s = 1; s <= 4; ++s) most = std::max(most, 3 * w * h + 3 * 128 * ((wb + s - 1) / s * s) * ((hb + s - 1) / s * s));
-      // libwebp, at most 16,383 a side: RGB, an alpha plane and 4 bytes a pixel for a lossless alpha; three images of 4 bytes
-      // for every 4 x 4 pixels; 65,536 groups of 5,004 table entries of 4 bytes and 568 bytes more.
+      // libwebp, at most 16,383 a side: RGB, two alpha planes and 4 bytes a pixel for a lossless alpha; three images of 4
+      // bytes for every 4 x 4 pixels; 65,536 groups of 5,004 table entries of 4 bytes and 568 bytes more.
       if (w <= 16383) {
         const uint64_t v = std::min<uint64_t>(16383, h);
-        most = std::max(most, 8 * w * v + 3 * 4 * ((w + 3) / 4) * ((v + 3) / 4) + 65536 * (5004 * 4 + 568));
+        most = std::max(most, 9 * w * v + 3 * 4 * ((w + 3) / 4) * ((v + 3) / 4) + 65536 * (5004 * 4 + 568));
       }
     }
     check(kPictureDecodeBytes >= most + file, "decoding: the largest of every width, with the file itself");
@@ -436,7 +436,7 @@ int main() {
   }
 
   {  // Pictures: what they take beyond the weights, whose files the plan has counted with the tower in them. Once a server:
-     // 1,098 MiB of tower scratch, 160 of its output, 2,324 of one picture's decoding, and 12,288 bytes of patches a token
+     // 1,098 MiB of tower scratch, 160 of its output, 2,438 of one picture's decoding, and 12,288 bytes of patches a token
      // of context.
     const auto with = [&](int gib, long avail, int& ctx, std::string& warning, size_t copied = 0) {
       const uint64_t memsize = uint64_t(gib) << 30;
@@ -448,32 +448,32 @@ int main() {
     };
     int ctx = 0;
     std::string warning;
-    // 64 GB: two sessions need 58,620 MB without pictures, one 49,268 and both 5,118 more with them.
-    check(with(64, 63738, ctx, warning).empty() && p.session_count == 2 && p.picture_patches == size_t(1536) << 20,
+    // 64 GB: two sessions need 58,620 MB without pictures, one 49,268 and both some 5,232 more with them.
+    check(with(64, 63852, ctx, warning).empty() && p.session_count == 2 && p.picture_patches == size_t(1536) << 20,
           "pictures, 64 GiB: two sessions at exactly their need");
     const size_t once = p.vision;
-    check(with(64, 63737, ctx, warning).empty() && p.session_count == 1 && ctx == 131072 &&
-              metal_sessions_note(p, 64ull << 30, 63737, 0, 16384).find("started with 1 of the 2 sessions") == 0,
+    check(with(64, 63851, ctx, warning).empty() && p.session_count == 1 && ctx == 131072 &&
+              metal_sessions_note(p, 64ull << 30, 63851, 0, 16384).find("started with 1 of the 2 sessions") == 0,
           "pictures, 64 GiB one MB short: one session, said");
     check(with(64, 61603, ctx, warning).empty() && p.session_count == 1, "pictures, 64 GiB idle M5 Pro: one session");
-    check(with(64, 54386, ctx, warning).empty() && p.session_count == 1, "pictures, 64 GiB: one session at its need");
-    const std::string why = with(64, 54385, ctx, warning);
-    check(why.find("scratch 1.1 GB, pictures 5.4 GB) and keep 16384 MB free") != std::string::npos &&
+    check(with(64, 54501, ctx, warning).empty() && p.session_count == 1, "pictures, 64 GiB: one session at its need");
+    const std::string why = with(64, 54500, ctx, warning);
+    check(why.find("scratch 1.1 GB, pictures 5.5 GB) and keep 16384 MB free") != std::string::npos &&
               why.find("short by 1 MB") != std::string::npos, "pictures, 64 GiB one MB below one session: refused, with their size");
-    // 128 GB: 118,282 MB without, 6,654 more with them: an idle M5 Max (124,518) is 418 short of its four.
-    check(with(128, 124936, ctx, warning).empty() && p.session_count == 4 && p.picture_patches == size_t(3072) << 20,
+    // 128 GB: 118,282 MB without, 6,769 more with them: an idle M5 Max (124,518) is 533 short of its four.
+    check(with(128, 125051, ctx, warning).empty() && p.session_count == 4 && p.picture_patches == size_t(3072) << 20,
           "pictures, 128 GiB: four sessions at exactly their need");
-    check(with(128, 124935, ctx, warning).empty() && p.session_count == 3, "pictures, 128 GiB one MB short: three");
+    check(with(128, 125050, ctx, warning).empty() && p.session_count == 3, "pictures, 128 GiB one MB short: three");
     check(with(128, 124518, ctx, warning).empty() && p.session_count == 3, "pictures, 128 GiB idle M5 Max: three");
-    // 32 GB: one session of 32,768 tokens, 26,740 MB without and 3,966 more with them; the patches follow the context.
+    // 32 GB: one session of 32,768 tokens, 26,740 MB without and 4,081 more with them; the patches follow the context.
     check(with(32, 32768, ctx, warning).empty() && ctx == 32768 && p.picture_patches == size_t(384) << 20 &&
-              warning.find("plan 30706 MB") != std::string::npos,
+              warning.find("plan 30821 MB") != std::string::npos,
           "pictures, 32 GiB with nothing else in memory: the smallest plan still takes some of the reserve, said");
-    check(with(32, 30706, ctx, warning).empty() && ctx == 32768 && !warning.empty(), "pictures, 32 GiB: the plan just fits");
-    check(with(32, 30705, ctx, warning).find("needs 30706 MB and only 30705 MB is available") != std::string::npos,
+    check(with(32, 30821, ctx, warning).empty() && ctx == 32768 && !warning.empty(), "pictures, 32 GiB: the plan just fits");
+    check(with(32, 30820, ctx, warning).find("needs 30821 MB and only 30820 MB is available") != std::string::npos,
           "pictures, 32 GiB one MB below the plan: refused");
     // Tensors that cannot be read in place are copied, which their files' bytes do not hold.
-    check(with(64, 63738, ctx, warning, size_t(1) << 20).empty() && p.session_count == 1 && p.vision == once + (size_t(1) << 20),
+    check(with(64, 63852, ctx, warning, size_t(1) << 20).empty() && p.session_count == 1 && p.vision == once + (size_t(1) << 20),
           "pictures, 1 MiB of copied weights: counted");
     // --sessions with --host-reserve-mb 0 starts unchecked, but not with pictures: 30 GiB of weights and a session of 2.
     MemoryPlan q;

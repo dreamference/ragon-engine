@@ -378,9 +378,10 @@ struct Bits {
 
 // A black lossless WebP in some 300 KB whose decoder holds all that a picture of its size can make it hold: two transforms
 // with a value for every 4 x 4 pixels, and the 65,536 groups of codes a file can have, with the largest colour cache.
-std::string webp_of_many_codes(uint32_t w, uint32_t h) {
+// `alpha`: as the alpha of a lossy picture instead, which takes another alpha plane or two.
+std::string webp_of_many_codes(uint32_t w, uint32_t h, bool alpha = false) {
   Bits b;
-  b.put(0x2f, 8), b.put(w - 1, 14), b.put(h - 1, 14), b.put(0, 4);
+  if (!alpha) b.put(0x2f, 8), b.put(w - 1, 14), b.put(h - 1, 14), b.put(0, 4);
   for (uint32_t transform : {0, 1}) b.put(1 | transform << 1, 7), b.zeros();
   b.put(0, 1);           // no more transforms
   b.put(1 | 11 << 1, 5);  // a colour cache of 2^11
@@ -394,13 +395,35 @@ std::string webp_of_many_codes(uint32_t w, uint32_t h) {
   for (int k = 0; k < 3; ++k) b.put(1, 4);
   for (uint32_t i = 0; i < (w + 31) / 32 * ((h + 31) / 32); ++i) b.put(i & 0xffff, 16);
   for (int k = 0; k < 65536; ++k) b.zeros();
-  b.s.append(64 + b.s.size() % 2, '\0');
-  const auto size = [](size_t n) {
-    std::string s(4, '\0');
-    for (int k = 0; k < 4; ++k) s[k] = static_cast<char>(n >> (8 * k));
+  b.s.append(64, '\0');
+  const auto little = [](size_t n, int bytes) {
+    std::string s;
+    for (int k = 0; k < bytes; ++k) s += static_cast<char>(n >> (8 * k));
     return s;
   };
-  return "RIFF" + size(12 + b.s.size()) + "WEBPVP8L" + size(b.s.size()) + b.s;
+  const auto chunk = [&](const char* type, const std::string& s) { return type + little(s.size(), 4) + s + std::string(s.size() % 2, '\0'); };
+  std::string body = "WEBP";
+  if (!alpha) {
+    body += chunk("VP8L", b.s);
+  } else {
+    WebPConfig config;
+    WebPPicture pic;
+    WebPMemoryWriter out;
+    WebPMemoryWriterInit(&out);
+    expect(WebPConfigInit(&config) && WebPPictureInit(&pic), "libwebp's encoder");
+    config.method = 0;
+    pic.width = int(w), pic.height = int(h), pic.writer = WebPMemoryWrite, pic.custom_ptr = &out;
+    expect(WebPPictureAlloc(&pic), "room for a picture to encode");
+    for (uint32_t y = 0; y < h; ++y) std::memset(pic.y + size_t(y) * pic.y_stride, 90, w);
+    for (uint32_t y = 0; y < (h + 1) / 2; ++y)
+      for (uint8_t* plane : {pic.u, pic.v}) std::memset(plane + size_t(y) * pic.uv_stride, 128, (w + 1) / 2);
+    expect(WebPEncode(&config, &pic), "a lossy WebP is encoded");
+    body += chunk("VP8X", little(0x10, 4) + little(w - 1, 3) + little(h - 1, 3)) + chunk("ALPH", '\1' + b.s);
+    body.append(reinterpret_cast<const char*>(out.mem) + 12, out.size - 12);  // its chunk, without the file's header
+    WebPPictureFree(&pic);
+    WebPMemoryWriterClear(&out);
+  }
+  return "RIFF" + little(body.size(), 4) + body;
 }
 
 struct Answer {
@@ -512,15 +535,17 @@ void test_claimed_sizes() {
          "a 48-megapixel photo is read and scaled to the model's largest image");
 }
 
-// A Mac's plan has room for one picture's decoding (kPictureDecodeBytes). The two files that take the most of each format, in
-// a process that may not take more than that room: on Linux every allocation counts against it, touched or not.
+// A Mac's plan has room for one picture's decoding (kPictureDecodeBytes). The JPEG that takes the most and the two kinds of
+// WebP, in a process that may not take more than that room: on Linux every allocation counts against it, touched or not.
+// macOS sets no such limit; there the memory in use counts.
 void test_decoding_fits_its_room() {
   std::string jpeg = jpeg_claiming(59970, 2001, true);  // its missing rows are grey; neither side is a whole number of blocks
   size_t at = 2;
   while (uint8_t(jpeg[at + 1]) != 0xc2) at += 2 + (uint8_t(jpeg[at + 2]) << 8 | uint8_t(jpeg[at + 3]));
   for (int c = 0; c < 3; ++c) jpeg[at + 11 + 3 * c] = 0x11;  // no chroma subsampling
   for (const auto& [what, bytes] : {std::pair<const char*, std::string>{"a progressive JPEG of 59970 x 2001", jpeg},
-                                    {"a lossless WebP of 16383 x 7324 with 65,536 groups of codes", webp_of_many_codes(16383, 7324)}}) {
+                                    {"a lossless WebP of 16383 x 7324 with 65,536 groups of codes", webp_of_many_codes(16383, 7324)},
+                                    {"a lossy WebP of that size with such an alpha", webp_of_many_codes(16383, 7324, true)}}) {
     const Answer a = send_image(bytes, true, kPictureDecodeBytes);
     expect(a.code.empty() && a.rise_mb <= long(kPictureDecodeBytes >> 20),
            std::string(what) + " decodes in the room the plan has for it (got " + a.code + ": " + a.text + "; " +
