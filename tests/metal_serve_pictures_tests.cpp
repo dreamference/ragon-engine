@@ -357,8 +357,10 @@ void line(Bench& b) {
   const json look = body(json::array({picture(url)}));
   {
     PictureLine::Hold turn = pictures.enter(here);
-    Client counts(S, "/tokenize", look), broken(S, "/v1/chat/completions", body(json::array({picture("data:image/png;base64,iVBORw0KGgoAAAA")}))),
-        gone(S, "/tokenize", look), leaves(S, "/v1/chat/completions", look), text(S, "/v1/chat/completions", body("hello"));
+    // The ones to be answered are broken: this server has no tower, so a picture that got through would end the program.
+    const json bad = body(json::array({picture("data:image/png;base64,iVBORw0KGgoAAAA")}));
+    Client counts(S, "/tokenize", look), broken(S, "/v1/chat/completions", bad), gone(S, "/tokenize", look),
+        leaves(S, "/v1/chat/completions", bad), text(S, "/v1/chat/completions", body("hello"));
     check(text.over(20) && text.status() == 200, "line: a request without a picture passes it");
     check(!counts.over(0.3) && !broken.over(0) && !gone.over(0) && !leaves.over(0), "line: one decodes; to answer and to count both wait");
     gone.leave(), leaves.leave();
