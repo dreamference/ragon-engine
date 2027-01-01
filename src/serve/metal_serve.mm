@@ -1816,9 +1816,9 @@ int main(int argc, char** argv, char** envp) try {
                               [](const std::string& line) { std::fprintf(stderr, "ragon-serve: %s\n", line.c_str()); }};
     // Below 64 GB a default start does not refuse: one session at a context that fits, else with a warning.
     std::string small_mac_warning;
+    const auto slot_bytes = [&](int c) { return ragon::metal::session_bytes(shape, c, snaps); };
     const auto why = metal_start(plan, memsize, avail, requested_sessions.value_or(0), host_reserve_mb, start_wait_s,
-                                 wait_io, max_ctx, context_given,
-                                 [&](int c) { return ragon::metal::session_bytes(shape, c, snaps); }, small_mac_warning);
+                                 wait_io, max_ctx, context_given, slot_bytes, small_mac_warning);
     if (!why.empty()) {
       std::fprintf(stderr, "ragon-serve: refused to start: %d tokens per session: %s\n", max_ctx, why.c_str());
       return 3;
@@ -1896,14 +1896,23 @@ int main(int argc, char** argv, char** envp) try {
     if (vision == "on") try {
       const int pad = tok.token_id("<|image_pad|>");
       if (pad < 0) throw std::runtime_error("the tokenizer has no <|image_pad|>");
-      // What Metal will not read in place must fit as well, but for a Mac that started below its plan, with a warning.
+      // What Metal will not read in place must fit as well, by the start's own rule: only a Mac below 64 GB may take some of
+      // the reserve for it, with the warning. The sessions and their context are settled.
       tower.emplace(q, model_dir, picture_plan, [&](size_t more) {
+        if (!more) return;
         MemoryPlan with = plan;
         with.vision += more;
-        const std::string why = metal_session_plan(with, memsize, avail, sessions, host_reserve_mb);
-        const bool fits = why.empty() && with.session_count == sessions;
-        if (!fits && small_mac_warning.empty())
-          throw std::runtime_error(gb(more) + " of the tower cannot be read in place: no room for " + std::to_string(sessions) + " sessions with them");
+        int context = max_ctx;
+        std::string warning;
+        const std::string why = metal_start(with, memsize, avail, requested_sessions.value_or(0), host_reserve_mb, 0, wait_io,
+                                            context, true, slot_bytes, warning);
+        if (!why.empty() || with.session_count != sessions)
+          throw std::runtime_error(gb(more) + " of the tower cannot be read in place: no room for " + std::to_string(sessions) +
+                                   " sessions with them" + (why.empty() ? "" : ": " + why));
+        if (!warning.empty()) {
+          std::fprintf(stderr, "metal serve: %s\n", warning.c_str());
+          S.sessions_note = warning;
+        }
       });
       pictures.emplace(pad, max_ctx);
       S.tower = &*tower, S.pictures = &*pictures;
