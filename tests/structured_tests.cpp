@@ -211,6 +211,39 @@ void test_tool_offered_twice() {
   }
 }
 
+// Reviewer-added. Under names and custom every function body is free, an open tool's too. names holds a call to whole
+// offered names, one that starts another among them; custom leaves function names alone, even one no grammar can hold.
+void test_measurement_arm_names() {
+  const std::string end = "</function>\n</tool_call>";
+  const std::string body = "<parameter= any <key> >\n& {\"x\": 1}\n</parameter>\n<parameter=\nloose";
+  auto call = [&](const std::string& name) { return "<tool_call>\n<function=" + name + ">\n" + body + end; };
+  auto function = [](const std::string& name, bool open) {
+    return json{{"type", "function"}, {"name", name},
+                {"parameters", {{"type", "object"}, {"properties", {{"path", {{"type", "string"}}}}},
+                                {"additionalProperties", open}}}};
+  };
+  json b = responses_body();
+  b["tools"] = json::array({function("read", false), function("read_file", true), function("a & b", true)});
+  while (b["tools"].size() < 128) b["tools"].push_back(function("tool_" + std::to_string(b["tools"].size()), true));
+  auto g = request_grammar(*g_comp, parse_responses_request(b), AutoToolGrammar::Names);
+  for (const char* name : {"read", "read_file", "a & b", "tool_127"}) EXPECT(g && complete(*g, "Hi.\n" + call(name)));
+  for (const char* name : {"rea", "read_", "read_files", "a &amp; b", "tool_128"}) EXPECT(g && !complete(*g, call(name)));
+
+  b["tools"].push_back(function("a<b", true));
+  b["tools"].push_back({{"type", "custom"}, {"name", "exec"},
+                        {"format", {{"type", "grammar"}, {"syntax", "regex"}, {"definition", "[0-9]+"}}}});
+  const Request r = parse_responses_request(b);
+  EXPECT(refusal(r).rfind("invalid_tools|", 0) == 0);
+  try {
+    g = request_grammar(*g_comp, r, AutoToolGrammar::Custom);
+    const std::string exec = grammar::custom_tool_prefix("exec");
+    EXPECT(g && complete(*g, call("a<b") + "\n" + call("read_file") + "\n" + exec + "42" + kCallEnd));
+    EXPECT(g && !complete(*g, exec + "x" + kCallEnd));
+  } catch (const grammar::Error&) {
+    EXPECT(!"custom checks no function name");
+  }
+}
+
 // Compare the serialized grammars, including their tag order, for each legacy request shape.
 void test_legacy_arms() {
   using Choice = grammar::ToolCallSpec::Choice;
@@ -653,6 +686,7 @@ int main(int argc, char** argv) {
       {"ordinary", test_ordinary},
       {"measurement_arms", test_measurement_arms},
       {"tool_offered_twice", test_tool_offered_twice},
+      {"measurement_arm_names", test_measurement_arm_names},
       {"legacy_arms", test_legacy_arms},
       {"routes", test_routes},
       {"auto_open_tool_extra_key", test_auto_open_tool_extra_key},
