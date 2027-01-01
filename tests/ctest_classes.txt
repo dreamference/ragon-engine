@@ -223,4 +223,5 @@ gpu vision
 host vision_input
 gpu w0
 host metal_ports
+host metal_vision_weights
 host serve_ports

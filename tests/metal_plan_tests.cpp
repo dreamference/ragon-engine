@@ -413,6 +413,48 @@ int main() {
           "64 GiB --sessions 1 --max-context 196608: the split runs beside one session");
   }
 
+  {  // Pictures: what they take beyond the weights, whose files the plan has counted with the tower in them. Once a server:
+     // 1,098 MiB of tower scratch, 160 of its output, 1,029.97 of one picture's decoding, and 12,288 bytes of patches a
+     // token of context.
+    const size_t once = (size_t(1098 + 160) << 20) + 1080000000;
+    const auto with = [&](int gib, long avail, int& ctx, std::string& warning, size_t copied = 0) {
+      const uint64_t memsize = uint64_t(gib) << 30;
+      ctx = metal_default_context(memsize);
+      p.per_session = per_session(ctx);
+      metal_plan_pictures(p, copied, ctx);
+      Fake f({avail});
+      return metal_start(p, memsize, avail, 0, metal_admit_reserve_mb(memsize), 0, f.io(), ctx, false, per_session, warning);
+    };
+    int ctx = 0;
+    std::string warning;
+    // 64 GB: two sessions need 58,620 MB without pictures, one 49,268 and both 3,824 more with them.
+    check(with(64, 62444, ctx, warning).empty() && p.session_count == 2 && p.vision == once &&
+              p.picture_patches == size_t(1536) << 20, "pictures, 64 GiB: two sessions at exactly their need");
+    check(with(64, 62443, ctx, warning).empty() && p.session_count == 1 && ctx == 131072 &&
+              metal_sessions_note(p, 64ull << 30, 62443, 0, 16384).find("started with 1 of the 2 sessions") == 0,
+          "pictures, 64 GiB one MB short: one session, said");
+    check(with(64, 53092, ctx, warning).empty() && p.session_count == 1, "pictures, 64 GiB: one session at its need");
+    const std::string why = with(64, 53091, ctx, warning);
+    check(why.find("scratch 1.1 GB, pictures 4.0 GB) and keep 16384 MB free") != std::string::npos &&
+              why.find("short by 1 MB") != std::string::npos, "pictures, 64 GiB one MB below one session: refused, with their size");
+    // 128 GB: 118,282 MB without, 5,360 more with them; an idle M5 Max (124,518) keeps its four.
+    check(with(128, 123642, ctx, warning).empty() && p.session_count == 4 && p.picture_patches == size_t(3072) << 20,
+          "pictures, 128 GiB: four sessions at exactly their need");
+    check(with(128, 123641, ctx, warning).empty() && p.session_count == 3, "pictures, 128 GiB one MB short: three");
+    // 32 GB: one session of 32,768 tokens, 26,740 MB without and 2,672 more with them; the patches follow the context.
+    check(with(32, 29412 + 6144, ctx, warning).empty() && ctx == 32768 && warning.empty() &&
+              p.picture_patches == size_t(384) << 20, "pictures, 32 GiB: 32,768 tokens with the reserve free");
+    check(with(32, 29412 + 6143, ctx, warning).empty() && ctx == 32768 && warning.find("plan 29412 MB") != std::string::npos,
+          "pictures, 32 GiB one MB into the reserve: started with the warning");
+    check(with(32, 29412, ctx, warning).empty() &&
+              with(32, 29411, ctx, warning).find("needs 29412 MB and only 29411 MB is available") != std::string::npos,
+          "pictures, 32 GiB one MB below the plan: refused");
+    // Tensors that cannot be read in place are copied, which their files' bytes do not hold.
+    check(with(64, 62444, ctx, warning, size_t(1) << 20).empty() && p.session_count == 1 && p.vision == once + (size_t(1) << 20),
+          "pictures, 1 MiB of copied weights: counted");
+    p.vision = p.picture_patches = 0;
+  }
+
   if (failures) return 1;
   std::printf("metal plan tests: all passed\n");
   return 0;

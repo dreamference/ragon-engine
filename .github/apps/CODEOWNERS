@@ -317,3 +317,5 @@
 /runs/5058.sh @dreamference/engine
 /src/core/prompt_image.hpp @dreamference/engine
 /cmake/vision_input_host.cmake @dreamference/engine
+/cmake/metal_vision_weights_test.cmake @dreamference/engine
+/tests/metal_vision_weights_tests.cpp @dreamference/engine

@@ -373,6 +373,7 @@ add_executable(ragon-metal-plan-tests tests/metal_plan_tests.cpp src/serve/host_
 target_compile_features(ragon-metal-plan-tests PRIVATE cxx_std_20)
 target_include_directories(ragon-metal-plan-tests PRIVATE src)
 add_test(NAME metal_plan COMMAND ragon-metal-plan-tests)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/metal_vision_weights_test.cmake)
 # RAGON_SANITIZE: the stack-use-after-return check takes over 60 s on the 40 MB of headers this test parses, 19 s without.
 set_tests_properties(mac_stage PROPERTIES ENVIRONMENT ASAN_OPTIONS=detect_stack_use_after_return=0)
 # host only: the CPU reference of the chain's DeltaNet block and its lookups against the published model code's values;

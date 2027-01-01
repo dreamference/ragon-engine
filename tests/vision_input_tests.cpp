@@ -44,6 +44,7 @@
 #include "core/engine.hpp"
 #endif
 #ifdef RAGON_TEST_PICTURES
+#include "serve/host_memory.hpp"
 #include "serve/image_input.hpp"
 #endif
 
@@ -622,6 +623,8 @@ void test_patches() {
 
 // The smallest picture that is not resized, in the values every backend's tower reads first.
 void test_square() {
+  // The Metal plan's room for one picture's decoding is for the largest picture that is accepted.
+  static_assert(kPictureDecodeBytes == 9 * kMaxImagePixels);
   const int pad = 7;
   for (const auto& [level, bits] : {std::pair<int, uint16_t>{0, 0xbf80}, {255, 0x3f80}}) {  // black is -1, white 1
     const std::string png = encode_png(std::vector<uint8_t>(256 * 256 * 3, uint8_t(level)), 256, 256, PNG_COLOR_TYPE_RGB, 3);
