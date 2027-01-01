@@ -105,9 +105,9 @@ def transcript(root, *flags):
 
 
 def normalize_transcript(text, port):
-    text = text.replace(str(port), "PORT")
     text = re.sub(r"\d+\.\d+(?= s\b| ms\b| tok/s)|\d+(?= tok/s)", "N", text)
     text = re.sub(r"(chatcmpl-|cmpl-|resp_|msg_|rs_|call_)[0-9a-f]+", r"\1ID", text)
+    text = text.replace(str(port), "PORT")
     text = re.sub(r'(created(_at)?": ?)\d+', r"\1T", text)
     return text
 
