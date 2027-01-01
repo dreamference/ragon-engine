@@ -17,6 +17,7 @@
 #ifdef RAGON_TEST_PICTURES
 #include <jpeglib.h>
 #include <png.h>
+#include <webp/decode.h>
 #include <webp/encode.h>
 #if !defined(_WIN32)
 #include <sys/resource.h>
@@ -417,17 +418,18 @@ struct Bits {
   }
 };
 
-// A black lossless WebP in some 300 KB whose decoder holds all that a picture of its size can make it hold: two transforms
-// with a value for every 4 x 4 pixels, and the 65,536 groups of codes a file can have, with the largest colour cache.
-// `alpha`: as the alpha of a lossy picture instead, which takes another alpha plane or two, and in 18 MB with the largest
-// codes in every group: the last one's table reaches the end of the decoder's room for tables, and it takes as much again.
-std::string webp_of_many_codes(uint32_t w, uint32_t h, bool alpha = false) {
+// A black lossless WebP whose decoder holds all that a picture of its size can make it hold: two transforms with a value
+// for every 4 x 4 pixels, and a group of codes, with the largest colour cache, for every block of 2^`bits` x 2^`bits` pixels,
+// 65,536 groups at most. `alpha`: as the alpha of a lossy picture instead, which takes another alpha plane or two, and with the
+// largest codes in every group: the last one's table reaches the end of the decoder's room for tables, and it takes as much again.
+std::string webp_of_many_codes(uint32_t w, uint32_t h, int bits, bool alpha = false) {
+  const uint32_t side = 1u << bits, blocks = (w + side - 1) / side * ((h + side - 1) / side);
   Bits b;
   if (!alpha) b.put(0x2f, 8), b.put(w - 1, 14), b.put(h - 1, 14), b.put(0, 4);
   for (uint32_t transform : {0, 1}) b.put(1 | transform << 1, 7), b.zeros();
   b.put(0, 1);           // no more transforms
   b.put(1 | 11 << 1, 5);  // a colour cache of 2^11
-  b.put(1 | 3 << 1, 4);  // a group of codes for every 32 x 32 pixels, its number in red and green:
+  b.put(1 | uint32_t(bits - 2) << 1, 4);  // the blocks' side; then the number of each one's group, in red and green:
   b.put(0, 1);
   for (int k = 0; k < 2; ++k) {  // 256 symbols of 8 bits each
     b.put(8 << 1, 5);
@@ -435,8 +437,8 @@ std::string webp_of_many_codes(uint32_t w, uint32_t h, bool alpha = false) {
     b.put(1 | 3 << 1 | 254 << 4, 12);
   }
   for (int k = 0; k < 3; ++k) b.put(1, 4);
-  for (uint32_t i = 0; i < (w + 31) / 32 * ((h + 31) / 32); ++i) b.put(i & 0xffff, 16);
-  for (int k = 0; k < 65536; ++k) alpha ? b.largest_codes() : b.zeros();
+  for (uint32_t i = 0; i < blocks; ++i) b.high_first(i & 0xff, 8), b.high_first(i >> 8 & 0xff, 8);
+  for (uint32_t k = 0; k < std::min(blocks, 65536u); ++k) alpha ? b.largest_codes() : b.zeros();
   if (alpha) {
     const auto black = [&] { b.put(0, 9 + 3); };  // symbol 0 of green, red, blue and alpha
     black();
@@ -594,14 +596,183 @@ void test_decoding_fits_its_room() {
   while (uint8_t(jpeg[at + 1]) != 0xc2) at += 2 + (uint8_t(jpeg[at + 2]) << 8 | uint8_t(jpeg[at + 3]));
   for (int c = 0; c < 3; ++c) jpeg[at + 11 + 3 * c] = 0x11;  // no chroma subsampling
   for (const auto& [what, bytes] : {std::pair<const char*, std::string>{"a progressive JPEG of 59970 x 2001", jpeg},
-                                    {"a lossless WebP of 16383 x 7324 with 65,536 groups of codes", webp_of_many_codes(16383, 7324)},
+                                    {"a lossless WebP of 16383 x 7324 with 1,856 groups of codes", webp_of_many_codes(16383, 7324, 8)},
                                     {"a lossy WebP of that size, its alpha with the largest codes",
-                                     webp_of_many_codes(16383, 7324, true)}}) {
+                                     webp_of_many_codes(16383, 7324, 8, true)},
+                                    {"a lossy WebP of 8192 x 8192, its alpha with the largest codes in 4,096 groups",
+                                     webp_of_many_codes(8192, 8192, 7, true)}}) {
     expect(bytes.size() <= ragon::kMaxImageFile, std::string(what) + " is within the file limit: " + std::to_string(bytes.size()));
     const Answer a = send_image(bytes, true, kPictureDecodeBytes);
     expect(a.code.empty() && a.rise_mb <= long(kPictureDecodeBytes >> 20),
            std::string(what) + " decodes in the room the plan has for it (got " + a.code + ": " + a.text + "; " +
                std::to_string(a.rise_mb) + " MB)");
+  }
+}
+
+// What decode_image answers, as text: the refusal, or "" with the pixels in `rgb`.
+std::string decoded(const std::string& bytes, std::vector<uint8_t>& rgb) {
+  rgb.clear();
+  try {
+    rgb = decode_image(bytes).rgb;
+  } catch (const ImageError& e) {
+    return e.code + ": " + e.what();
+  }
+  return "";
+}
+
+// libwebp's own answer, which a WebP with few code tables must get: its pixels, or none for a damaged file.
+std::vector<uint8_t> libwebp_rgb(const std::string& bytes) {
+  int w = 0, h = 0;
+  uint8_t* px = WebPDecodeRGB(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &w, &h);
+  const std::vector<uint8_t> rgb = px ? std::vector<uint8_t>(px, px + size_t(w) * h * 3) : std::vector<uint8_t>();
+  WebPFree(px);
+  return rgb;
+}
+
+// A picture whose 4 x 4 blocks differ in kind, so that the encoder gives them codes of their own. `colours`: 0 for any.
+std::vector<uint8_t> blocky_rgba(int w, int h, int colours, bool alpha) {
+  std::vector<uint8_t> px(size_t(w) * h * 4);
+  uint32_t x = 2463534242u;
+  for (int i = 0; i < w * h; ++i) {
+    x ^= x << 13, x ^= x >> 17, x ^= x << 5;
+    const uint32_t kind = uint32_t(i / w / 4 * 7 + i % w / 4 * 3) % 5, range = kind * kind * 16 + 1;
+    const uint32_t v = colours ? x % range % colours * 37 : x % range;
+    for (int c = 0; c < 3; ++c) px[4 * i + c] = uint8_t(v * (c + 1) + kind * 40);
+    px[4 * i + 3] = alpha ? uint8_t(255 - (x >> 16) % range) : 255;
+  }
+  return px;
+}
+
+std::string encode_webp(const std::vector<uint8_t>& rgba, int w, int h, bool lossless, int method, int quality, int near_lossless, int& block_bits) {
+  WebPConfig config;
+  WebPPicture pic;
+  WebPAuxStats stats{};
+  WebPMemoryWriter out;
+  WebPMemoryWriterInit(&out);
+  expect(WebPConfigInit(&config) && WebPPictureInit(&pic), "libwebp's encoder");
+  config.lossless = lossless, config.method = method, config.quality = float(quality), config.alpha_quality = 100, config.exact = 1;
+  config.near_lossless = near_lossless;
+  pic.use_argb = lossless, pic.width = w, pic.height = h;
+  pic.writer = WebPMemoryWrite, pic.custom_ptr = &out, pic.stats = &stats;
+  expect(WebPPictureImportRGBA(&pic, rgba.data(), w * 4) && WebPEncode(&config, &pic), "a WebP is encoded");
+  const std::string s(reinterpret_cast<const char*>(out.mem), out.size);
+  block_bits = stats.histogram_bits;
+  WebPPictureFree(&pic);
+  WebPMemoryWriterClear(&out);
+  return s;
+}
+
+// A WebP may cut its picture, or its alpha, into at most 4,096 blocks with code tables of their own. libwebp allocates some
+// 40 KB for each block's before it has read one: 300 KB of file could make it take 2.6 GB.
+void test_webp_code_tables() {
+  const std::string refusal =
+      "invalid_image: the WebP image is cut into more than 4096 blocks with code tables of their own, which take too much "
+      "memory to decode: save it again as PNG, JPEG or a plain WebP";
+  std::vector<uint8_t> rgb;
+  for (bool alpha : {false, true}) {
+    const std::string kind = alpha ? "a lossy WebP's alpha" : "a lossless WebP";
+    // 16,383 x 7,324 in blocks of 32 pixels: the files that took the most.
+    const std::string worst = webp_of_many_codes(16383, 7324, 5, alpha);
+    const Answer a = send_image(worst, true);
+    expect(a.code + ": " + a.text == refusal && a.rise_mb < 32, kind + " with 65,536 groups of codes: refused, taking no memory (got " +
+                                                                    a.code + ": " + a.text + "; " + std::to_string(a.rise_mb) + " MB)");
+    struct Case {
+      const char* what;
+      int w, h, bits;
+      bool taken;
+    };
+    for (const Case& c : {Case{"63 x 65 blocks", 252, 260, 2, true}, Case{"64 x 64 blocks", 256, 256, 2, true},
+                          Case{"17 x 241 blocks", 68, 964, 2, false}, Case{"64 x 64 blocks and a column", 257, 256, 2, false},
+                          Case{"64 x 64 blocks of 128 pixels", 8192, 8192, 7, true},
+                          Case{"64 x 64 blocks of 128 pixels and a row", 8192, 8193, 7, false}}) {
+      const std::string file = webp_of_many_codes(c.w, c.h, c.bits, alpha), got = decoded(file, rgb);
+      expect(c.taken ? got.empty() && rgb.size() == size_t(c.w) * c.h * 3 && rgb == libwebp_rgb(file) : got == refusal,
+             kind + " of " + c.what + ": " + (c.taken ? "taken, libwebp's pixels" : "refused") + " (got " + got + ")");
+    }
+  }
+  // The same lossless stream in the containers libwebp takes: cut short by its chunk's size, which libwebp does not heed;
+  // without a chunk's header; after VP8X; and two alphas, of which the last one counts.
+  const auto little = [](size_t n) {
+    std::string s;
+    for (int k = 0; k < 4; ++k) s += static_cast<char>(n >> (8 * k));
+    return s;
+  };
+  const auto riff = [&](const std::string& body) { return "RIFF" + little(4 + body.size()) + "WEBP" + body; };
+  const auto vp8x = [&](int w, int h) {
+    return "VP8X" + little(10) + little(0x10) + little(size_t(w - 1)).substr(0, 3) + little(size_t(h - 1)).substr(0, 3);
+  };
+  const std::string many = webp_of_many_codes(260, 256, 2), stream = many.substr(20);
+  const std::string lossy_many = webp_of_many_codes(260, 256, 2, true), lossy_few = webp_of_many_codes(260, 256, 3, true);
+  const auto alpha_of = [](const std::string& s) { return s.substr(30, 8 + ((uint8_t(s[34]) | uint8_t(s[35]) << 8 | uint8_t(s[36]) << 16) + 1) / 2 * 2); };
+  const std::string am = alpha_of(lossy_many), af = alpha_of(lossy_few), vp8 = lossy_many.substr(30 + am.size());
+  struct File {
+    const char* what;
+    std::string bytes;
+    bool refused;
+  };
+  for (const File& f : {File{"a chunk that claims 8 bytes", riff("VP8L" + little(8) + stream), true},
+                        File{"a stream without a chunk's header", riff(stream), true},
+                        File{"a stream after VP8X and another chunk", riff(vp8x(260, 256) + "ICCP" + little(3) + "abc" + '\0' + many.substr(12)), true},
+                        File{"the last of two alphas with many tables", riff(vp8x(260, 256) + af + am + vp8), true},
+                        File{"the first of two alphas with many tables", riff(vp8x(260, 256) + am + af + vp8), false}}) {
+    expect(!libwebp_rgb(f.bytes).empty(), std::string("libwebp takes ") + f.what);
+    const std::string got = decoded(f.bytes, rgb);
+    expect(f.refused ? got == refusal : got.empty() && rgb == libwebp_rgb(f.bytes),
+           std::string(f.what) + (f.refused ? ": refused" : ": taken") + " (got " + got + ")");
+  }
+
+  // Every file of libwebp's encoder is taken. It makes the blocks larger until there are at most 2,600: 50 x 52 of 4 pixels here.
+  int most = 0;
+  std::vector<std::string> small;
+  for (const auto& [w, h] : {std::pair<int, int>{200, 208}, {1021, 767}, {37, 5}})
+    for (int colours : {0, 2, 4, 16, 200})
+      for (int method = 0; method <= 6; ++method)
+        for (int kind = 0; kind < 3; ++kind) {  // lossless, near-lossless, lossy with an alpha
+          if (w > 1000 && (colours != 16 || method % 3 != 0)) continue;
+          int bits = 0;
+          // The strongest settings take 5 to 13 s on the middle picture, so it has them once.
+          const int quality = w == 37 || (w == 200 && colours == 2 && method == 6 && kind == 0) ? 100 : 90;
+          const std::vector<uint8_t> rgba = blocky_rgba(w, h, colours, kind != 1);
+          const std::string file = encode_webp(rgba, w, h, kind != 2, method, quality, kind == 1 ? 40 : 100, bits), got = decoded(file, rgb);
+          bool same = got.empty() && rgb == libwebp_rgb(file);
+          if (kind == 0)
+            for (size_t i = 0; same && i < rgb.size(); ++i) same = rgb[i] == rgba[i / 3 * 4 + i % 3];
+          expect(same, "libwebp's encoder, " + std::to_string(w) + " x " + std::to_string(h) + ", " + std::to_string(colours) +
+                           " colours, method " + std::to_string(method) + ", kind " + std::to_string(kind) + ": taken (got " + got + ")");
+          if (kind == 0 && bits > 0) most = std::max(most, ((w - 1) / (1 << bits) + 1) * ((h - 1) / (1 << bits) + 1));
+          if (w == 37 && colours % 4 == 0 && colours < 5 && method % 6 == 0) small.push_back(file);
+        }
+  expect(most == 2600, "the encoder's files reach its own limit of 2,600 blocks (got " + std::to_string(most) + ")");
+
+  // Cut off or with one bit wrong, a file gets libwebp's answer.
+  const auto as_libwebp = [&](const std::string& s, const std::string& what) {
+    const std::vector<uint8_t> want = libwebp_rgb(s);
+    const std::string got = decoded(s, rgb);
+    expect(want.empty() ? got == "invalid_image: the WebP image could not be decoded" : got.empty() && rgb == want,
+           what + ": libwebp's answer (got " + got + ")");
+  };
+  small.push_back(webp_of_many_codes(64, 64, 2));
+  small.push_back(webp_of_many_codes(64, 64, 2, true));
+  for (size_t f = 0; f < small.size(); ++f) {
+    const std::string& s = small[f];
+    const std::string name = "small WebP " + std::to_string(f);
+    const size_t step = s.size() / 200 + 1;
+    for (size_t n = 12; n < s.size(); n += step) {
+      as_libwebp(s.substr(0, n), name + " cut to " + std::to_string(n));
+      if (n < 20) continue;
+      std::string whole = s.substr(0, n);  // and with sizes that agree, as a file whose stream ends early
+      if (s.compare(12, 4, "VP8L") == 0) {
+        whole.replace(4, 4, little(n - 8)), whole.replace(16, 4, little(n - 20));
+        as_libwebp(whole, name + " ending at " + std::to_string(n));
+      }
+    }
+    // Not the size: a larger picture may have more blocks than are taken.
+    const size_t from = s.compare(12, 4, "VP8L") == 0 ? 25 : 30;
+    for (size_t n = from; n < s.size(); n += step) {
+      std::string bad = s;
+      bad[n] = static_cast<char>(bad[n] ^ 1 << (n % 8));
+      as_libwebp(bad, name + " with a wrong bit in byte " + std::to_string(n));
+    }
   }
 }
 
@@ -1158,6 +1329,7 @@ int main() {
   test_urls_and_formats();
   test_decoders();
   test_decoding_fits_its_room();
+  test_webp_code_tables();
   test_resize();
   test_patches();
   test_square();
