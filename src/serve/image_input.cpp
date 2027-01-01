@@ -133,6 +133,8 @@ DecodedImage decode_png(const std::string& bytes, bool pixels) {
 }
 
 // ---- WebP (libwebp: its default decoder, fancy upsampling; alpha dropped). ----
+static_assert(WEBP_DECODER_ABI_VERSION >= 0x0209,
+              "libwebp 1.1 or later: before 1.0.1 a file of one block could ask for the code tables of 65,536");
 DecodedImage decode_webp(const std::string& bytes, bool pixels) {
   WebPBitstreamFeatures f;
   const auto* p = reinterpret_cast<const uint8_t*>(bytes.data());

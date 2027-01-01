@@ -1,5 +1,5 @@
 // How many groups of code tables a WebP can make libwebp allocate, read from the file before libwebp is given it.
-// A lossless stream may cut its picture into blocks with codes of their own. libwebp (since 1.0.3) makes room for the tables
+// A lossless stream may cut its picture into blocks with codes of their own. libwebp (since 1.0.1) makes room for the tables
 // of all groups at once: of as many as there are blocks, or of up to 1,000 whatever the blocks. The blocks' size comes after
 // the stream's transforms, whose small images are coded too, so those are read here, symbol by symbol and keeping none.
 // The rule: a stream that libwebp would read up to that allocation is either counted right here or called damaged.
