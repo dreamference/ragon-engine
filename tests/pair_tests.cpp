@@ -7899,14 +7899,22 @@ void test_together_cancel_queued() {
 
 // A long prompt never has more than two chunks waiting for a slower stage 1, where the others' steps queue behind them.
 void test_together_chunks_ahead() {
-  size_t most = 0, sent = 0;
-  Together* self = nullptr;
-  Together t(2, {}, 0, {}, [&] { most = std::max<size_t>(most, ++sent - std::min<size_t>(sent, self->s1.model.rows_run() / 4)); },
-             std::chrono::microseconds(2000));
-  self = &t;
-  const auto p = prompt_of(160, 50);
-  expect(t.ask({p, 1}).get().tokens == standin::reference(kModel, p, 1), "chunks ahead: the answer");
-  expect(most >= 1 && most <= 2, "chunks ahead: at most two unanswered (" + std::to_string(most) + ")");
+  for (uint32_t places : {1u, 2u}) {
+    size_t most = 0, sent = 0;
+    Together* self = nullptr;
+    Together t(places, {}, 0, {}, [&] {
+      const auto finished = self->s1.model.rows_run() / Together::kChunk;
+      ++sent;
+      most = std::max(most, sent - std::min<size_t>(sent, finished));
+    }, std::chrono::microseconds(2000));
+    self = &t;
+    std::atomic<bool> cancel{false};
+    const auto p = prompt_of(160, 50);
+    expect(t.ask({p, 1, 0, places == 1 ? &cancel : nullptr}).get().tokens == standin::reference(kModel, p, 1),
+           "chunks ahead: the answer");
+    expect(most >= 1 && most <= places, "chunks ahead: " + std::to_string(most) + " outstanding for " +
+                                           std::to_string(places) + " places");
+  }
 }
 
 // While a long prompt is read on a stage 0 slower than its next stage, whose answers are always there, another

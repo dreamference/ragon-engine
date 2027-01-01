@@ -105,11 +105,15 @@ ragon-advisor-packed --mode drive --stage 0 --stage-cuts 24 --manifest-sha256 PI
 
 The memory rules are the checks': the box is refused before the load with exit code 75 and the reason on standard error, and a run that would cross a reserve fails its answer. No receipt of the other box is needed, because a stage that starts again meets a loaded one, which has no room to report. The link refuses a peer with another program, pack, chunk or context.
 
-Standard output holds one JSON object a line. `{"state":"loading"}` comes once the box is admitted, `{"state":"loaded"}` after the load, `{"state":"listening","port":N}` from the back once it listens, and `{"state":"up"}` or `{"state":"down","why":...}` when a look at the link every 200 ms finds it changed. The front reads one job a line. An `id` is a text or a number:
+Standard output holds one JSON object a line. `{"state":"loading"}` comes once the box is admitted, `{"state":"loaded"}` after the load, `{"state":"listening","port":N}` from the back once it listens, and `{"state":"up"}` or `{"state":"down","why":...}` when a look at the link every 200 ms finds it changed. The front reads one job a line. An `id` is a string or an integer:
 
 - `{"id":"a","messages":[...],"max_new":N}` for a chat, which needs `--tokenizer` with the model's `tokenizer.json`, or `{"id":"a","tokens":[...],"max_new":N}`.
 - `{"id":"a","ids":[...],"digests":[...],"end":"stop"}` is its answer, with `text` for a chat: what follows the reasoning. `end` is `max_new` when the limit ended it.
 - `{"id":"a","error":...,"why":...}` is an answer that failed. A line that is no such job gets one too, with a null `id` when it names none; so does a line of more than 64 bytes for each token of the context (4 MiB) and a prompt longer than the context. A lost back fails the running answer only; the front stays loaded, and its next job waits up to 30 seconds for the link.
+
+Send `{"cancel":"a"}` on the same input to stop job `"a"`. Once the front reads the line, the running job finishes at most its current prompt chunk (32 tokens) or decode step (one token). Its one answer is `{"id":"a","error":"cancelled","why":"cancelled"}`. Every waiting job with that id gets the same answer without running. A string and an integer are distinct ids. A valid cancel has no reply of its own, including when its id is unknown or already finished. A malformed control gets a `bad_job` error with a null id.
+
+The front runs one job at a time. Waiting jobs share the same 4 MiB budget as one input line, including their ids and queue entries. A job that cannot fit gets an immediate `busy` error with its id, so the reader can still take a cancel. Closing input drains the accepted jobs and writes their answers.
 
 One command per box runs it by hand, stage 1 first. `$Address` is stage 1's address and port on both boxes. A preflight names everything that is missing at once and starts nothing then: a file, another pack, a port in use, a stage 1 that does not answer, or the box's own memory reading with its remedy. `-Check` stops after it.
 

@@ -148,7 +148,9 @@ class Link {
   uint32_t epoch() const;
   // Whether the link is up, waiting at most `wait` for it. `seen` names the connections a caller knows of: the wait also
   // ends once there was another, gone again or not, and *seen is the number at its end, read with the answer.
-  bool wait_up(Ms wait, uint64_t* seen = nullptr);
+  bool wait_up(Ms wait, uint64_t* seen = nullptr, const std::atomic<bool>* cancel = nullptr);
+  // Set a caller's flag and wake its wait, including a cancel just before wait_up enters its condition wait.
+  void cancel_wait_up(std::atomic<bool>& cancel);
   LinkStats stats() const;
   bool stopped() const;
   void stop();

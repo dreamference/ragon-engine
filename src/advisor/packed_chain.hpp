@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <list>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -132,40 +133,150 @@ struct ChainJob {
   }
 };
 
-// Answers each line of `in` by one line until `in` ends: {"id","ids","digests","end",...}, with "text" for a chat, or
-// {"id","error","why"} when the answer failed, with a null id for a line that names none. A lost peer fails its answer only; the next job waits up to `up_wait` for
-// the link. `link` is null when the stage holds the whole model.
+// The reader owns stdin. The calling thread owns the model and takes one request at a time.
+class ChainQueue {
+ public:
+  struct Request {
+    Json id;
+    std::string line;
+    std::atomic<bool> cancelled{false};
+
+    // Include the list node and both strings' storage in the waiting budget.
+    static size_t bytes(const Json& id, const std::string& line) {
+      return sizeof(Request) + 2 * sizeof(void*) + line.capacity() + 1 +
+             (id.is_string() ? sizeof(std::string) + id.get_ref<const std::string&>().capacity() + 1 : 0);
+    }
+  };
+
+  ChainQueue(size_t most, link::Link* link) : most_(most), link_(link) {}
+
+  void read(std::istream& in, ChainLines& lines) {
+    try {
+      while (auto line = next_line(in, most_)) {
+        Json id = nullptr;
+        try {
+          check(line->size() <= most_, "a job line is longer than " + std::to_string(most_) + " bytes");
+          const auto request = nlohmann::ordered_json::parse(*line);
+          if (request.contains("cancel")) {
+            const Json target = request.at("cancel");
+            check(request.size() == 1 && (target.is_string() || target.is_number_integer()),
+                  "a cancel names one text or integer id");
+            cancel(target);
+            continue;
+          }
+          const auto& key = request.at("id");
+          check(key.is_string() || key.is_number_integer(), "an id is a text or a number");
+          id = key;
+          if (submit(id, std::move(*line))) continue;
+          lines.say({{"id", id}, {"error", "busy"}, {"why", "the job queue is full"}});
+        } catch (const std::exception& e) {
+          lines.say({{"id", id}, {"error", "bad_job"}, {"why", e.what()}});
+        }
+      }
+    } catch (...) {
+      read_error_ = std::current_exception();
+    }
+    std::lock_guard lock(mu_);
+    closed_ = true;
+    ready_.notify_one();
+  }
+
+  Request* next() {
+    std::unique_lock lock(mu_);
+    ready_.wait(lock, [&] { return !jobs_.empty() || closed_; });
+    return jobs_.empty() ? nullptr : &jobs_.front();
+  }
+
+  void finish(Json& reply) {
+    std::lock_guard lock(mu_);
+    if (jobs_.front().cancelled) {
+      reply = {{"id", jobs_.front().id}, {"error", "cancelled"}, {"why", "cancelled"}};
+    }
+    jobs_.pop_front();
+    if (!jobs_.empty()) waiting_bytes_ -= Request::bytes(jobs_.front().id, jobs_.front().line);
+  }
+
+  void check_input() const {
+    if (read_error_) std::rethrow_exception(read_error_);
+  }
+
+ private:
+  bool submit(Json& id, std::string&& line) {
+    std::lock_guard lock(mu_);
+    const size_t cost = jobs_.empty() ? 0 : Request::bytes(id, line);
+    if (cost > most_ - waiting_bytes_) return false;
+    jobs_.emplace_back(std::move(id), std::move(line));
+    waiting_bytes_ += cost;
+    ready_.notify_one();
+    return true;
+  }
+
+  void cancel(const Json& id) {
+    // JSON's mixed signed/unsigned comparison can wrap. Keep a negative id distinct from a large unsigned id.
+    auto negative = [](const Json& key) {
+      return key.type() == Json::value_t::number_integer && key.get<int64_t>() < 0;
+    };
+    const bool sign = negative(id);
+    std::lock_guard lock(mu_);
+    for (auto& job : jobs_) {
+      if (job.id != id || negative(job.id) != sign) continue;
+      if (link_ && &job == &jobs_.front()) link_->cancel_wait_up(job.cancelled);
+      else job.cancelled = true;
+    }
+  }
+
+  const size_t most_;
+  link::Link* link_;
+  std::mutex mu_;
+  std::condition_variable ready_;
+  std::list<Request> jobs_;  // the front belongs to the worker, the rest share one input line's byte limit
+  size_t waiting_bytes_ = 0;
+  bool closed_ = false;
+  std::exception_ptr read_error_;
+};
+
+inline Json answer_job(const ChainQueue::Request& request, StageModel& stage, Driver& driver, link::Link* link,
+                       const std::vector<uint32_t>& stop, const ChatText* text, link::Ms up_wait) {
+  Json said{{"id", request.id}};
+  if (request.cancelled) return said;  // finish() writes the cancellation, including one racing the final pick
+  try {
+    ChainJob job(nlohmann::ordered_json::parse(request.line), stage, text, stop);
+    job.config.cancel = &request.cancelled;
+    if (link) link->wait_up(up_wait, nullptr, job.config.cancel);
+    if (request.cancelled) return said;
+    const Answer a = driver.generate(job.tokens, job.config);
+    if (a.end == Answer::End::kFailed) {
+      said["error"] = link::code_name(a.code), said["why"] = a.why;
+    } else {
+      if (job.chat) said["text"] = text->read({a.tokens.begin(), a.tokens.end()});
+      said["ids"] = a.tokens;
+      said["digests"] = Json::array();
+      for (const auto& p : a.picks) said["digests"].push_back(p.digest);
+      said["end"] = a.end == Answer::End::kStop ? "stop" : "max_new";
+      said["prefill_ms"] = a.prefill_ms, said["decode_ms"] = a.decode_ms;
+    }
+  } catch (const std::exception& e) {
+    said = {{"id", request.id}, {"error", "bad_job"}, {"why", e.what()}};
+  }
+  return said;
+}
+
+// A lost peer fails its answer only. The next job waits up to up_wait for the link.
 inline void answer_jobs(StageModel& stage, link::Link* link, const std::vector<uint32_t>& stop, const ChatText* text,
                         std::istream& in, ChainLines& lines, link::Ms up_wait) {
   Driver driver(stage, link);
-  // A line's memory is not part of the stage's admission, so a line is at most 64 bytes for each token of a full context,
-  // 4 MiB at 65,536. A token's number takes at most eight, a chat's text about four.
-  const size_t most = 64 * stage.max_context();
-  for (std::optional<std::string> line; (line = next_line(in, most));) {
-    Json said{{"id", nullptr}};
-    try {
-      check(line->size() <= most, "a job line is longer than " + std::to_string(most) + " bytes");
-      const auto request = nlohmann::ordered_json::parse(*line);
-      const auto& id = request.at("id");
-      check(id.is_string() || id.is_number_integer(), "an id is a text or a number");
-      said["id"] = id;
-      const ChainJob job(request, stage, text, stop);
-      if (link) link->wait_up(up_wait);
-      const Answer a = driver.generate(job.tokens, job.config);
-      if (a.end == Answer::End::kFailed) {
-        said["error"] = link::code_name(a.code), said["why"] = a.why;
-      } else {
-        if (job.chat) said["text"] = text->read({a.tokens.begin(), a.tokens.end()});
-        said["ids"] = a.tokens;
-        said["digests"] = Json::array();
-        for (const auto& p : a.picks) said["digests"].push_back(p.digest);
-        said["end"] = a.end == Answer::End::kStop ? "stop" : "max_new";
-        said["prefill_ms"] = a.prefill_ms, said["decode_ms"] = a.decode_ms;
-      }
-    } catch (const std::exception& e) {
-      said = Json{{"id", said["id"]}, {"error", "bad_job"}, {"why", e.what()}};
+  ChainQueue queue(64 * stage.max_context(), link);
+  std::thread reader([&] { queue.read(in, lines); });
+  try {
+    while (auto* request = queue.next()) {
+      Json said = answer_job(*request, stage, driver, link, stop, text, up_wait);
+      queue.finish(said);
+      lines.say(said);
     }
-    lines.say(said);
+  } catch (const std::exception& e) {
+    last_words(std::string("packed advisor: ") + e.what() + "\n", 1);  // stdin can still be open
   }
+  reader.join();
+  queue.check_input();
 }
 }  // namespace ragon::advisor::packed

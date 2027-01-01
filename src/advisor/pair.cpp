@@ -464,7 +464,8 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
       a.reused = from;
     }
     const uint32_t chunk = stage_.max_rows();
-    const uint32_t ahead = conversations_ > 1 ? kChunksAhead : UINT32_MAX;
+    // A cancellable single answer must also stop the peer within one chunk: no backlog of rows behind its current run.
+    const uint32_t ahead = conversations_ > 1 ? kChunksAhead : (g.cancel ? 1 : UINT32_MAX);
     uint32_t unanswered = 0;
     uint64_t last_pos = from;
     for (uint64_t pos = from; pos < prompt.size(); pos += chunk) {

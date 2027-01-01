@@ -107,8 +107,6 @@ class StepInput final : public std::streambuf {
 // Both halves behind one interface: the run without a link that the chain must equal.
 struct Whole final : StageModel {
   StageModel &front, &back;
-  std::function<void()> before_run;
-  size_t sessions = 0, first_runs = 0;
   Whole(StageModel& f, StageModel& b) : front(f), back(b) {}
   uint32_t row_bytes() const override { return front.row_bytes(); }
   uint32_t max_rows() const override { return front.max_rows(); }
@@ -116,10 +114,7 @@ struct Whole final : StageModel {
   bool has_head() const override { return true; }
   uint64_t max_context() const override { return front.max_context(); }
   uint32_t vocab() const override { return front.vocab(); }
-  void open(uint32_t s) override {
-    ++sessions;
-    front.open(s), back.open(s);
-  }
+  void open(uint32_t s) override { front.open(s), back.open(s); }
   const char* close(uint32_t s) override {
     const char *a = front.close(s), *b = back.close(s);
     return a ? a : b;
@@ -127,8 +122,6 @@ struct Whole final : StageModel {
   bool knows(uint32_t s) const override { return front.knows(s) && back.knows(s); }
   uint64_t position(uint32_t s) const override { return back.position(s); }
   void run_tokens(uint32_t s, const uint32_t* tokens, uint32_t n) override {
-    if (sessions == 1) ++first_runs;
-    if (before_run) before_run();
     front.run_tokens(s, tokens, n);
     std::vector<uint8_t> rows(size_t(n) * row_bytes());
     front.read_rows(rows.data());
@@ -141,24 +134,32 @@ struct Whole final : StageModel {
   void draft(uint32_t, uint32_t, const uint32_t*, uint32_t, uint32_t*) override { throw std::logic_error("no drafts"); }
 };
 
-// Stage 1 that ends its process inside its `left`th run: the peer sees a machine that is gone.
-struct Dying final : StageModel {
+// Hold the front inside one model step, or end the back inside a row run to simulate a lost peer.
+struct Observed final : StageModel {
   StageModel& stage;
   int left;
-  Dying(StageModel& s, int n) : stage(s), left(n) {}
+  StepInput* input = nullptr;
+  size_t step = 0, sessions = 0, first_runs = 0;
+  Observed(StageModel& s, int n = 0) : stage(s), left(n) {}
   uint32_t row_bytes() const override { return stage.row_bytes(); }
   uint32_t max_rows() const override { return stage.max_rows(); }
   bool has_embed() const override { return stage.has_embed(); }
   bool has_head() const override { return stage.has_head(); }
   uint64_t max_context() const override { return stage.max_context(); }
   uint32_t vocab() const override { return stage.vocab(); }
-  void open(uint32_t s) override { stage.open(s); }
+  void open(uint32_t s) override {
+    ++sessions;
+    stage.open(s);
+  }
   const char* close(uint32_t s) override { return stage.close(s); }
   bool knows(uint32_t s) const override { return stage.knows(s); }
   uint64_t position(uint32_t s) const override { return stage.position(s); }
-  void run_tokens(uint32_t s, const uint32_t* t, uint32_t n) override { stage.run_tokens(s, t, n); }
+  void run_tokens(uint32_t s, const uint32_t* t, uint32_t n) override {
+    if (sessions == 1 && ++first_runs == step && input) input->inside_step();
+    stage.run_tokens(s, t, n);
+  }
   void run_rows(uint32_t s, const uint8_t* rows, uint32_t n) override {
-    if (--left == 0) std::_Exit(9);
+    if (left && --left == 0) std::_Exit(9);
     stage.run_rows(s, rows, n);
   }
   void read_rows(uint8_t* rows) override { stage.read_rows(rows); }
@@ -282,6 +283,18 @@ const ChatText kChat{[](const nlohmann::ordered_json& messages) {
                        return tokens;
                      },
                      [](const std::vector<int>& answer) { return std::to_string(answer.size()) + " tokens"; }};
+
+void drive(StageModel& stage, ragon::link::Link* link, const ChatText* text, ChainLines& lines, const char* at) {
+  const ragon::link::Ms wait(30000);
+  if (!at) return answer_jobs(stage, link, {}, text, std::cin, lines, wait);
+  StepInput buffer(std::cin);
+  std::istream input(&buffer);
+  Observed front(stage);
+  front.input = &buffer;
+  front.step = std::stoul(at);
+  answer_jobs(front, link, {}, text, input, lines, wait);
+  std::cerr << "sessions=" << front.sessions << " first_runs=" << front.first_runs << "\n";
+}
 }  // namespace
 
 int main(int argc, char** argv) try {
@@ -294,26 +307,15 @@ int main(int argc, char** argv) try {
   } else if (mode == "single" && (argc == 6 || argc == 7)) {
     Loaded front(argv[2], 0, argv[3]), back(argv[4], 1, argv[5]);
     Whole whole(*front.stage, *back.stage);
-    if (argc == 7) {
-      StepInput buffer(std::cin);
-      std::istream input(&buffer);
-      const size_t step = std::stoul(argv[6]);
-      whole.before_run = [&] {
-        if (whole.sessions == 1 && whole.first_runs == step) buffer.inside_step();
-      };
-      answer_jobs(whole, nullptr, {}, &kChat, input, lines, {});
-      std::cerr << "sessions=" << whole.sessions << " first_runs=" << whole.first_runs << "\n";
-    } else {
-      answer_jobs(whole, nullptr, {}, &kChat, std::cin, lines, {});
-    }
-  } else if (mode == "drive" && argc == 7) {
+    drive(whole, nullptr, &kChat, lines, argc == 7 ? argv[6] : nullptr);
+  } else if (mode == "drive" && (argc == 7 || argc == 8)) {
     Loaded front(argv[2], 0, argv[3]);
     ragon::link::Link link(linked(*front.stage, argv + 4));
     const LinkWatch watch(link, lines);
-    answer_jobs(*front.stage, &link, {}, nullptr, std::cin, lines, ragon::link::Ms(30000));
+    drive(*front.stage, &link, nullptr, lines, argc == 8 ? argv[7] : nullptr);
   } else if (mode == "serve" && (argc == 7 || argc == 8)) {
     Loaded back(argv[2], 1, argv[3]);
-    Dying dying(*back.stage, argc == 8 ? std::stoi(argv[7]) : 0);
+    Observed dying(*back.stage, argc == 8 ? std::stoi(argv[7]) : 0);
     auto config = linked(dying, argv + 4);
     config.listen = true;
     ragon::link::Link link(config);

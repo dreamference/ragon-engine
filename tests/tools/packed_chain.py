@@ -64,7 +64,7 @@ class Chain:
             process.wait()
 
     def run(self, *args, jobs=()):
-        return subprocess.run([self.probe, *args], input=lines(jobs), capture_output=True, text=True, check=False)  # fmt: skip
+        return subprocess.run([self.probe, *args], input=lines(jobs), capture_output=True, text=True, check=False, timeout=30)  # fmt: skip
 
     def single(self, jobs):
         done = self.run("single", self.root / "pack0", self.pins[0], self.root / "pack1", self.pins[1], jobs=jobs)  # fmt: skip
@@ -117,11 +117,26 @@ class Front:
 
 
 def cancellation(chain, case):
-    job = JOBS[2] | {"id": 7}
+    job = JOBS[2] | {"id": -1 if case == "integer" else 7}
     after = JOBS[0]
     queued = JOBS[1] | {"id": "7"}
     args = ["single", chain.root / "pack0", chain.pins[0], chain.root / "pack1", chain.pins[1]]
     want = chain.single([job, after])
+    if case.startswith("link-"):
+        stage, port = chain.serve()
+        try:
+            case = case.removeprefix("link-")
+            args = ["drive", chain.root / "pack0", chain.pins[0], f"127.0.0.1:{port}", chain.root / "a", chain.root / "b.pub"]
+            step = 8 if case == "decode" else 2
+            done = chain.run(*args, str(step), jobs=[job, {"cancel": 7}, after])
+            replies = [a for a in map(json.loads, done.stdout.splitlines()) if "state" not in a]
+            assert done.returncode == 0 and f"sessions=2 first_runs={step}\n" in done.stderr, done
+            assert len(replies) == 2 and replies[0] == {"id": 7, "error": "cancelled", "why": "cancelled"}, replies
+            assert replies[1]["id"] == after["id"] and same(replies[1], want[after["id"]]), replies
+        finally:
+            stage.stdin.close()
+            assert stage.wait(timeout=10) == 0
+        return
     step = 8 if case == "decode" else 2  # 26 prompt tokens in six chunks
     if case == "finished":
         with subprocess.Popen([chain.probe, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as front:
@@ -132,12 +147,24 @@ def cancellation(chain, case):
             replies = list(map(json.loads, tail.splitlines()))
             assert front.returncode == 0 and len(replies) == 1 and same(replies[0], want[7]), replies
         return
+    if case == "pressure":
+        waiting = queued | {"padding": "x" * 256}
+        count = 32
+        done = chain.run(*args, str(step), jobs=[job, *([waiting] * count), {"cancel": "7"}, {"cancel": 7}])
+        assert done.returncode == 0 and f"sessions=1 first_runs={step}\n" in done.stderr, done
+        replies = list(map(json.loads, done.stdout.splitlines()))
+        assert len(replies) == count + 1 and sum(a["id"] == 7 and a["error"] == "cancelled" for a in replies) == 1
+        errors = [a["error"] for a in replies if a["id"] == "7"]
+        assert len(errors) == count and set(errors) == {"busy", "cancelled"}, replies
+        assert errors.count("cancelled") <= 4096 // len(json.dumps(waiting)), replies
+        return
     tail = {
         "prompt": [{"cancel": 7}, after],
         "decode": [{"cancel": 7}, after],
         "queued": [queued, queued, {"cancel": "7"}, {"cancel": "unknown"}, after],
         "malformed": [{"cancel": [7]}, after],
         "oversize": ["x" * 4097, after],
+        "integer": [{"cancel": 2**64 - 1}, after],
         "eof": [],
     }[case]
     done = chain.run(*args, str(step), jobs=[job, *tail])
@@ -148,7 +175,7 @@ def cancellation(chain, case):
     assert [a["id"] for a in stopped] == expected, replies
     assert all(set(a) == {"id", "error", "why"} and a["why"] for a in stopped), stopped
     completed = [a for a in replies if "ids" in a]
-    ids = ([7] if case not in ("prompt", "decode") else []) + ([after["id"]] if tail else [])
+    ids = ([job["id"]] if not expected or case == "queued" else []) + ([after["id"]] if tail else [])
     assert [a["id"] for a in completed] == ids and all(same(a, want[a["id"]]) for a in completed), replies
     bad = [a for a in replies if a.get("error") == "bad_job"]
     assert len(bad) == int(case in ("malformed", "oversize")), replies
@@ -159,7 +186,7 @@ def cancellation(chain, case):
         assert f"first_runs={step}\n" in done.stderr, done.stderr
 
 
-CANCEL_CASES = ("prompt", "decode", "queued", "malformed", "oversize", "eof", "finished")
+CANCEL_CASES = ("prompt", "decode", "queued", "malformed", "oversize", "eof", "finished", "integer", "pressure", "link-prompt", "link-decode")
 
 
 def over_the_link(chain):
