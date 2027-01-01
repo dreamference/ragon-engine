@@ -1207,7 +1207,7 @@ class StageCli(unittest.TestCase):
         self.check_stream(data[junk:].decode().splitlines(), count)
 
     def test_a_reader_that_reads_slowly_gets_every_token(self):
-        """A page at a time, far longer than the program waits for one that reads nothing."""
+        """At most a page at a time, far longer than the program waits for one that reads nothing."""
         count, stall = 600, 3
         launch, _ = self.streaming_pair(count)
         reader, writer, junk = self.full_pipe()
@@ -1217,15 +1217,25 @@ class StageCli(unittest.TestCase):
             os.close(writer)
         limit = threading.Timer(60, driver.kill)
         limit.start()
-        said = self.computed(driver)
-        start, data = time.monotonic(), b""
-        while piece := os.read(reader, 4096):
-            data += piece
-            time.sleep(0.25)
-        driver.wait()
-        limit.cancel()
-        self.assertEqual(driver.returncode, 0, said + driver.stderr.read())
-        self.assertGreater(time.monotonic() - start, 2 * stall)
+        data, answer_reads = bytearray(), 0
+        pause = 0.125
+        try:
+            # Read immediately. Pace the answers themselves, however large the initial pipe or slow the producer.
+            while True:
+                remaining_junk = junk - len(data)
+                size = min(4096, remaining_junk) if remaining_junk > 0 else 256
+                piece = os.read(reader, size)
+                if not piece:
+                    break
+                data.extend(piece)
+                if remaining_junk <= 0:
+                    answer_reads += 1
+                time.sleep(pause)
+            driver.wait()
+        finally:
+            limit.cancel()
+        self.assertEqual(driver.returncode, 0, driver.stderr.read())
+        self.assertGreater((answer_reads - 1) * pause, 2 * stall)
         self.check_stream(data[junk:].decode().splitlines(), count)
 
     def test_a_stopped_stage_0_frees_the_last_stage(self):
