@@ -578,6 +578,63 @@ void test_drafting(Made& md) {
   check(proposed({7, 8, 9}).size() >= 3, "text is proposed whole");
 }
 
+// A tower for pictures of 4 patches, and a picture of 16 that it refuses.
+struct SmallTower {
+  ragon::VisionConfig c;
+  std::optional<VisionTower> tower;
+  Rows patches;
+  explicit SmallTower(const std::string& dir) {
+    c.depth = 1, c.hidden = 144, c.heads = 2, c.inter = 528, c.out = kHidden;
+    std::filesystem::create_directories(dir);
+    vision_reference::write_tower(dir, c);
+    tower.emplace(dir, VisionTower::Options{.max_patches = 4, .config = c});
+    patches = vision_reference::noise(size_t(16) * size_t(c.patch_dim()), 0.5f, 91);
+  }
+  // Rows [10, 24) of p, the state at row 18 to go into snapshot k; whether the tower refused the picture in them.
+  bool refuses(Made& md, const Prompt& p, int k) {
+    start(md, p);
+    read(md, p, 0, 10);
+    md.m.snap_within(8, k);
+    try {
+      md.m.forward(p.ids.data() + 10, 14, 10, false, nullptr, [&](const PictureSpan&) {
+        tower->forward(patches.data(), 4, 4, md.rows);
+        return md.rows;
+      });
+    } catch (const std::runtime_error&) {
+      return true;
+    }
+    return false;
+  }
+};
+Prompt late_picture() { return Prompt().say(text(20, 92)).picture(2, 2, vision_reference::noise(size_t(4) * kHidden, 1, 93)); }
+
+// A short forward that fails leaves no snapshot behind, whatever it held before; the next good one is right.
+void test_failed_snapshot(Made& md, const std::string& dir) {
+  SmallTower small(dir + "/small-tower");
+  const Prompt p = late_picture();
+  const auto never = [&] {
+    const char* why = md.m.snap_lacks(2, 1);
+    return why && std::string(why) == "the snapshot was never taken";
+  };
+  md.m.use_slot(2);
+  start(md, p);
+  go(md, p, 0, {10, 18, 24});
+  const Rows want = logit_bits(md);
+  for (const char* held : {"nothing", "a good state"}) {
+    check(small.refuses(md, p, 1), std::string("the tower refuses a picture in a short forward; its snapshot held ") + held);
+    check(never(), "  the snapshot was never taken");
+    start(md, p);
+    read(md, p, 0, 10);
+    md.m.snap_within(8, 1);
+    read(md, p, 10, 24);
+    check(!never(), "  the same forward with the picture's rows takes it");
+    md.m.snap_load(2, 1);
+    read(md, p, 18, 24);
+    check(logit_bits(md) == want, "  restored: the same logits as read in the same pieces");
+  }
+  md.m.use_slot(0);
+}
+
 // What ends the process with one line: run as a child, `this program dir refuse N`.
 int refuse(Made& md, int which) {
   const Prompt p = fixture(md.embedding(kOne, 6), md.embedding(kOne, 4));
@@ -588,12 +645,17 @@ int refuse(Made& md, int which) {
   if (which == 2) md.m.prefill(p.ids.data(), 18);
   if (which == 3) md.m.forward(p.ids.data(), 18, 0, false, nullptr, [&](const PictureSpan&) { return md.q.alloc(5 * kHidden * 2); });
   if (which == 4) read(md, Prompt().say(kOne, 18), 0, 18);
+  if (which == 5) {
+    if (!SmallTower(md.dir + "/small-tower").refuses(md, late_picture(), 0)) return 3;
+    md.m.snap_load(0, 0);
+  }
   return 0;
 }
 void test_refusals(const std::string& self, const std::string& dir) {
   const char* what[] = {"an id that no picture of the prompt holds", "a picture without its rows", "a picture read layer by layer",
-                        "a buffer shorter than the picture", "text where the prompt has a picture"};
-  for (int i = 0; i < 5; ++i) {
+                        "a buffer shorter than the picture", "text where the prompt has a picture",
+                        "a snapshot whose forward failed"};
+  for (int i = 0; i < 6; ++i) {
     const int rc = std::system(("'" + self + "' '" + dir + "' refuse " + std::to_string(i) + " > /dev/null 2>&1").c_str());
     check(WIFEXITED(rc) && WEXITSTATUS(rc) == 2, std::string("refused: ") + what[i]);
   }
@@ -638,6 +700,7 @@ int main(int argc, char** argv) {
     test_scatter(md);
     test_one_row(md);
     test_tower(md, dir);
+    test_failed_snapshot(md, dir);
     test_cuts(md);
     test_turns(md);
     test_states(md);

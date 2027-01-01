@@ -6,6 +6,7 @@
 #include METAL_SERVE_SOURCE
 #undef main
 
+#include <atomic>
 #include <future>
 
 #include "made_text_model.hpp"
@@ -57,15 +58,19 @@ class Bench {
     sp.im_start = tok_.token_id("<|im_start|>"), sp.im_end = tok_.token_id("<|im_end|>");
     engine_ = std::make_unique<Engine>(m_, tok_, sp, 1024, 128, false, draft ? 8 : 0, true);
   }
-  std::future<Said> ask(const Chat& c, int n = 1, std::vector<std::future<Said>>* others = nullptr) {
+  // on_read: called by the worker each time it asks for a picture's rows. The other choices are the server's own copies.
+  std::future<Said> ask(const Chat& c, int n = 1, std::vector<std::future<Said>>* others = nullptr,
+                        std::function<void()> on_read = nullptr) {
     auto job = std::make_shared<Job>();
-    std::future<Said> said = fill(*job, c);
-    for (int i = 1; i < n; ++i) {
-      auto f = std::make_shared<Job>();
-      others->push_back(fill(*f, c));
-      f->fork = true;
-      job->forks.push_back(f);
-    }
+    job->prompt = c.prompt, job->images = c.images, job->route = "test";
+    job->picture_rows = [this, c, on_read](const ragon::PictureSpan& s) {
+      if (on_read) on_read();
+      return rows(c.images[size_t(s.image)].token, s.len);
+    };
+    Request& r = job->req;
+    r.sampling.temperature = 0, r.max_tokens = 24, r.logprobs = true, r.top_logprobs = 3, r.n = n;
+    std::future<Said> said = listen(*job);
+    for (int i = 1; i < n; ++i) others->push_back(listen(*add_choice(*job, i)));
     engine_->submit(job);
     return said;
   }
@@ -73,10 +78,7 @@ class Bench {
   bool draft = true;
 
  private:
-  std::future<Said> fill(Job& j, const Chat& c) {
-    j.prompt = c.prompt, j.images = c.images, j.route = "test";
-    j.picture_rows = [this, c](const ragon::PictureSpan& s) { return rows(c.images[size_t(s.image)].token, s.len); };
-    j.req.sampling.temperature = 0, j.req.max_tokens = 24, j.req.logprobs = true, j.req.top_logprobs = 3;
+  std::future<Said> listen(Job& j) {
     auto said = std::make_shared<Said>();
     auto done = std::make_shared<std::promise<Said>>();
     j.sink.text = [](const std::string&) {};
@@ -199,6 +201,34 @@ void run(Bench& b, const std::string& how) {
   same(b.ask(with).get(), w, 0, how + "and the picture is still right");
 }
 
+// One slot: a text that came while the first choice read its picture takes the slot before the second choice starts, which
+// then reads the whole prompt again, the picture's rows too, and gives the same tokens and log-probabilities.
+void run_evicted(Bench& b, const std::string& how) {
+  const Chat with = Chat().say(text(90, 3)).picture(6, 8, 1).say(text(60, 2)), other = Chat().say(text(90, 20));
+  std::atomic<int> reads{0};
+  std::future<Said> between;
+  b.start();
+  (void)b.ask(with, 1, nullptr, [&] { ++reads; }).get();
+  const int once = reads.exchange(0);  // as often as one answer asks for the rows
+  b.start();
+  std::vector<std::future<Said>> others;
+  auto asked = b.ask(with, 2, &others, [&] {
+    if (reads++ == 0) between = b.ask(other);  // queued in front of the second choice
+  });
+  const Said first = asked.get();
+  const Said second = others.at(0).get(), text_said = between.get();
+  check(first.error.empty() && text_said.error.empty() && !first.ids.empty(),
+        how + "two answers, one slot: the first, and the text that takes its slot " + first.error + text_said.error);
+  check(second.error.empty() && second.cached == 0, how + "  the second starts from nothing: " + std::to_string(second.cached) +
+                                                        " reused " + second.error);
+  check(once > 0 && reads == 2 * once, how + "  and asks for the picture's rows again: " + std::to_string(reads) + " times, one answer alone " +
+                                           std::to_string(once));
+  const auto equal = [](const TokenLogprob& x, const TokenLogprob& y) { return x.token == y.token && x.logprob == y.logprob; };
+  check(second.ids == first.ids && std::equal(first.likely.begin(), first.likely.end(), second.likely.begin(), second.likely.end(),
+                                              [&](const auto& x, const auto& y) { return std::equal(x.begin(), x.end(), y.begin(), y.end(), equal); }),
+        how + "  the same " + std::to_string(first.ids.size()) + " tokens and log-probabilities");
+}
+
 }  // namespace
 
 int main() {
@@ -208,18 +238,19 @@ int main() {
   const std::string dir = make_temp_dir("metal-serve-pictures");
   made::write(dir, 1024);
   made::write_tokenizer(dir);
-  for (const bool draft : {false, true}) {
-    Queue q;
-    q.open();
-    Model m;
-    m.load(q, dir, 1024, 128);
-    if (draft) m.draft_load(dir + "/draft"), m.sparse_head_load(dir + "/sparse-head");
-    m.slots_init(3, 4, false);
-    const Tokenizer tok(dir + "/tokenizer.json");
-    Bench b(m, tok, q);
-    b.draft = draft;
-    run(b, draft ? "drafted: " : "");
-  }
+  for (const int slots : {3, 1})
+    for (const bool draft : {false, true}) {
+      Queue q;
+      q.open();
+      Model m;
+      m.load(q, dir, 1024, 128);
+      if (draft) m.draft_load(dir + "/draft"), m.sparse_head_load(dir + "/sparse-head");
+      m.slots_init(slots, 4, false);
+      const Tokenizer tok(dir + "/tokenizer.json");
+      Bench b(m, tok, q);
+      b.draft = draft;
+      (slots > 1 ? run : run_evicted)(b, draft ? "drafted: " : "");
+    }
   std::filesystem::remove_all(dir);
   std::printf("%d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;
