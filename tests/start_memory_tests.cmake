@@ -16,16 +16,23 @@ file(WRITE "${WORK}/config.json" "{\"text_config\": {\"hidden_size\": 5120, \"in
 file(WRITE "${WORK}/tokenizer.json" "{\"model\": {\"type\": \"BPE\", \"vocab\": {\"a\": 0}, \"merges\": []},
   \"added_tokens\": [], \"normalizer\": null,
   \"pre_tokenizer\": {\"type\": \"Split\", \"pattern\": {\"Regex\": \"a\"}}}")
-foreach(v RAGON_HOST_RESERVE_MB RAGON_AUTO_SIZE RAGON_KV_PAGES RAGON_PREFIX_KV_MB)  # they would change the plan
+set(integers RAGON_HOST_RESERVE_MB RAGON_ADMIT_RESERVE_MB RAGON_AUTO_SIZE RAGON_FAIR_PAIRING RAGON_FANOUT_PLAIN_ABOVE
+             RAGON_FANOUT_GANG_ABOVE RAGON_FANOUT_DEFAULT RAGON_FANOUT_DRAFT_BLOCK)
+foreach(v ${integers} RAGON_KV_PAGES RAGON_PREFIX_KV_MB RAGON_DECODE_FLOOR)  # the caller's would change the start
   unset(ENV{${v}})
 endforeach()
 
 set(bad 0)
-# start(NAME GPU HOST EXIT [ARGS ...] [HAS TEXT ...] [NOT TEXT ...]): HAS and NOT are looked for in stderr and stdout.
+# start(NAME GPU HOST EXIT [SIZED] [ENV NAME=VALUE ...] [ARGS ...] [HAS TEXT ...] [NOT TEXT ...]): HAS and NOT are
+# looked for in stderr and stdout. SIZED leaves the sessions and the context to the start.
 function(start name gpu host want)
-  cmake_parse_arguments(PARSE_ARGV 4 c "" "" "ARGS;HAS;NOT")
-  execute_process(COMMAND "${CMAKE_COMMAND}" -E env "TEST_GPU_MEMORY=${gpu}" "TEST_HOST_MEMORY=${host}" "${prog}"
-                          --model "${WORK}" --vision off --sessions 1 --max-context 16384 --plan-only ${c_ARGS}
+  cmake_parse_arguments(PARSE_ARGV 4 c "SIZED" "" "ENV;ARGS;HAS;NOT")
+  set(size --sessions 1 --max-context 16384)
+  if(c_SIZED)
+    set(size "")
+  endif()
+  execute_process(COMMAND "${CMAKE_COMMAND}" -E env "TEST_GPU_MEMORY=${gpu}" "TEST_HOST_MEMORY=${host}" ${c_ENV} "${prog}"
+                          --model "${WORK}" --vision off ${size} --plan-only ${c_ARGS}
                   RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 60)
   set(why "")
   if(NOT rc STREQUAL want)
@@ -93,6 +100,37 @@ endforeach()
 foreach(gpu "20000 98304" "-1 98128" "-1 -1")
   start("no reserve, ${gpu}" "${gpu}" "1000 32406" 0 ARGS --host-reserve-mb 0 HAS "kept free none" NOT "${unread}")
 endforeach()
+
+# The settings that come from the environment.
+set(roomy "0 0" "110000 127139")
+start("RAGON_HOST_RESERVE_MB, none" "0 0" "1000 127139" 0 ENV RAGON_HOST_RESERVE_MB=0 HAS "kept free none")
+start("RAGON_HOST_RESERVE_MB, too much" ${roomy} 3 ENV RAGON_HOST_RESERVE_MB=105000
+      HAS "${refused}" "105000 MB of it is kept free")
+start("RAGON_ADMIT_RESERVE_MB" ${roomy} 0 ENV RAGON_ADMIT_RESERVE_MB=12345 HAS "requests refused below 12345 MB")
+start("sized" ${roomy} 0 SIZED HAS " sessions (auto)" NOT "--auto-size 0")
+start("RAGON_AUTO_SIZE=0" ${roomy} 0 SIZED ENV RAGON_AUTO_SIZE=0
+      HAS "size: 2 sessions (default, --auto-size 0)" "context 65536 (default, --auto-size 0)")
+start("RAGON_KV_PAGES=1" ${roomy} 0 ENV RAGON_KV_PAGES=1 HAS "KV: paged (the default)" NOT "flat slots")
+start("RAGON_KV_PAGES=0" ${roomy} 0 ENV RAGON_KV_PAGES=0
+      HAS "KV: flat slots (RAGON_KV_PAGES=0), 1 x 16384 positions" NOT "KV: paged")
+start("RAGON_KV_PAGES=0 with a pool" ${roomy} 2 ENV RAGON_KV_PAGES=0 ARGS --kv-pool-mb 2048
+      HAS "--kv-pool-mb needs the page pool")
+start("RAGON_PREFIX_KV_MB" ${roomy} 0 ENV RAGON_PREFIX_KV_MB=3072 HAS ", prefix KV store 3.2 GB")
+start("RAGON_PREFIX_KV_MB=0" ${roomy} 0 ENV RAGON_PREFIX_KV_MB=0 HAS "KV: paged" NOT "prefix KV store")
+foreach(v ${integers})
+  start("${v}, no number" ${roomy} 2 ENV ${v}=many HAS "${v} must be an integer")
+endforeach()
+start("RAGON_DECODE_FLOOR, no number" ${roomy} 2 ENV RAGON_DECODE_FLOOR=high
+      HAS "RAGON_DECODE_FLOOR must be a number, on or off")
+foreach(v on off 12.5)
+  start("RAGON_DECODE_FLOOR=${v}" ${roomy} 0 ENV RAGON_DECODE_FLOOR=${v} NOT "RAGON_DECODE_FLOOR")
+endforeach()
+# And the options beside them that no plan shows.
+start("RAGON_DECODE_FLOOR, negative" ${roomy} 2 ENV RAGON_DECODE_FLOOR=-1 HAS "must not be negative")
+foreach(option --decode-floor --prefill-max-hold --floor-side-chunk)
+  start("${option}, negative" ${roomy} 2 ARGS ${option} -1 HAS "must not be negative")
+endforeach()
+start("--api-key-file, no such file" ${roomy} 2 ARGS --api-key-file "${WORK}/none" HAS "none: no key in it")
 
 file(REMOVE_RECURSE "${WORK}")
 if(bad GREATER 0)
