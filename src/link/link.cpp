@@ -1204,15 +1204,24 @@ bool Link::fill_write_buffer() {
   return true;
 }
 
+// A PING or PONG. A peer that does not read must not make them pile up, so above kTimesWaiting of a kind the newest
+// takes the place of the last one waiting. The ones before it stay: each is a round trip of its own, the longest ones.
+void Link::queue_time(Kind kind, uint64_t sent_ns) {
+  const auto same = [&](const Control& c) { return c.h.kind == kind; };
+  if (std::count_if(ctrl_.begin(), ctrl_.end(), same) >= kTimesWaiting) {
+    std::find_if(ctrl_.rbegin(), ctrl_.rend(), same)->h.step = sent_ns;
+    return;
+  }
+  Header h;
+  h.kind = kind;
+  h.step = sent_ns;
+  ctrl_.push_back({h, {}});
+}
+
 void Link::handle_frame(const Header& h, const uint8_t* payload) {
   switch (h.kind) {
-    case Kind::Ping: {
-      Header pong;
-      pong.kind = Kind::Pong;
-      pong.step = h.step;
-      ctrl_.push_back({pong, {}});
-      return;
-    }
+    case Kind::Ping:
+      return queue_time(Kind::Pong, h.step);
     case Kind::Pong: {
       double ms = double(now_ns() - h.step) / 1e6;
       std::lock_guard lk(mu_);
@@ -1367,7 +1376,8 @@ void Link::cable_begin_locked() {
 }
 
 // Ends the keys, and whatever the cable's thread still does for this connection is for nobody. A lane that is in its
-// join() is that thread's, and its key ends when join() returns: nothing may take the queue from under the call.
+// open() or join() is that thread's, at the dialer as at the listener, and its key ends when the thread's work for this
+// connection returns: nothing may take the queue from under the call.
 void Link::cable_end_locked(std::string why) {
   if (!cfg_.cable) return;
   ++cable_turn_;
@@ -1606,10 +1616,7 @@ void Link::io_loop() {
         continue;
       }
       if (now >= next_ping_) {
-        Header ping;
-        ping.kind = Kind::Ping;
-        ping.step = now_ns();
-        ctrl_.push_back({ping, {}});
+        queue_time(Kind::Ping, now_ns());
         next_ping_ = now + cfg_.ping_every;
         continue;
       }

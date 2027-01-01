@@ -257,6 +257,7 @@ class Link {
   Code number_locked(uint32_t epoch, uint32_t* session);
   Code enqueue_locked(Header h, std::vector<uint8_t> payload);  // kOom: nothing queued or charged
   bool fill_write_buffer();
+  void queue_time(Kind kind, uint64_t sent_ns);
   void handle_frame(const Header& h, const uint8_t* payload);
   void wake();
   static void close_conn(Conn& c);
@@ -335,7 +336,8 @@ class Link {
   // The I/O thread's own state.
   Conn conn_;
   std::unique_ptr<Checker> checker_;
-  std::deque<Control> ctrl_;  // PONGs and what is said about the cable
+  static constexpr int kTimesWaiting = 8;  // 4 s of PINGs at the default 500 ms, longer than dead_after
+  std::deque<Control> ctrl_;  // PINGs, PONGs and what is said about the cable
   std::vector<uint8_t> wbuf_;
   size_t woff_ = 0;
   uint32_t send_seq_ = 1;
