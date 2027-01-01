@@ -216,6 +216,7 @@ def every_route_reads_pictures(server):
     assert server.request("/model_info")[1].get("has_image_understanding") is True, server.request("/model_info")
     log = server.log()
     assert re.search(r"memory plan .*pictures 2\.9 GB", log) and log.index("pictures on") < log.index("listening on"), log
+    assert "memory not locked" not in log, log  # the tower reads the text model's files too; only some Macs refuse to start then
     plain = ok(server, "/tokenize", chat(words("what?")))
     marks = ok(server, "/tokenize", {"prompt": "<|vision_start|><|vision_end|>"})["count"]
     seen = {}
