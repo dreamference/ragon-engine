@@ -57,6 +57,9 @@ void add_pos(Queue& q, View x, View table, View idx, View wt, uint32_t n, uint32
   [e dispatchThreads:MTLSizeMake(hidden, n, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
 }
 
+void rotary(Queue&, View, View, View, uint32_t, uint32_t) {}
+void attention(Queue&, View, View, uint32_t, uint32_t) {}
+
 }  // namespace vision_kernels
 
 id<MTLBuffer> wrap_pages(id<MTLDevice> dev, void* pages, size_t bytes) {
@@ -80,7 +83,8 @@ VisionTower::VisionTower(const std::string& dir, Options o)
     return v;
   };
   x_ = alloc(P * c_.hidden * 2);
-  patches_ = alloc(P * c_.patch_dim() * 2);
+  qkv_ = alloc(P * c_.patch_dim() * 2);
+  attn_ = alloc(P * c_.hidden * 2);
   pos_idx_ = alloc(4 * P * 4);
   pos_wt_ = alloc(4 * P * 2);
 }
@@ -124,16 +128,18 @@ View VisionTower::embed(const uint16_t* patches, int gh, int gw) {
   if (n > max_patches_)
     throw std::runtime_error("vision: " + std::to_string(n) + " patches, more than the " + std::to_string(max_patches_) +
                              " the tower was sized for");
-  std::memcpy(patches_.host<uint16_t>(), patches, n * c_.patch_dim() * 2);
+  std::memcpy(qkv_.host<uint16_t>(), patches, n * c_.patch_dim() * 2);
   std::vector<int> idx, rowcol;
   std::vector<float> wt;
   vision_positions(gh, gw, c_.merge, c_.pos_side, idx, wt, rowcol);
   std::memcpy(pos_idx_.host<int>(), idx.data(), idx.size() * 4);
   for (size_t i = 0; i < wt.size(); ++i) pos_wt_.host<uint16_t>()[i] = to_bf16(wt[i]);
-  vision_kernels::linear(q_, patches_, uint32_t(n), linear("patch_embed.proj", c_.hidden, c_.patch_dim()), x_);
+  vision_kernels::linear(q_, qkv_, uint32_t(n), linear("patch_embed.proj", c_.hidden, c_.patch_dim()), x_);
   vision_kernels::add_pos(q_, x_, t_.at("pos_embed.weight"), pos_idx_, pos_wt_, uint32_t(n), uint32_t(c_.hidden));
   q_.sync();
   return x_;
 }
+
+View VisionTower::attend(int) { return attn_; }
 
 }  // namespace ragon::metal

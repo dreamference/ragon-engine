@@ -166,6 +166,78 @@ inline Row add_positions(const Row& x, const Row& table, int gh, int gw, int sid
   return out;
 }
 
+// Turns each head's q and k by the patch's row (dimensions 0-17 with 36-53) and column (18-35 with 54-71). The angle is an
+// FP32 value.
+inline Row rotate(Row qkv, int heads, int gw) {
+  const size_t H = size_t(heads) * 72;
+  for (size_t p = 0; p < qkv.size() / (3 * H); ++p) {
+    int at[2];
+    place(int(p), gw, at[0], at[1]);
+    for (size_t h = 0; h < 2 * size_t(heads); ++h)
+      for (size_t d = 0; d < 36; ++d) {
+        const float turn = float(at[d / 18]) * (1.f / std::pow(10000.f, float(2 * (d % 18)) / 36.f));
+        uint16_t* v = &qkv[p * 3 * H + h * 72 + d];
+        const double a = f32(v[0]), b = f32(v[36]), c = std::cos(double(turn)), s = std::sin(double(turn));
+        v[0] = bf16(float(a * c - b * s));
+        v[36] = bf16(float(b * c + a * s));
+      }
+  }
+  return qkv;
+}
+
+// Every patch sees every patch: the softmax of q . k / sqrt(72), 64 keys at a time with the largest so far as its base; a
+// weight is rounded to BF16 where it multiplies v, not where the weights are summed. Of the patches `rows`. `exact`: the
+// results before their rounding; `allowed`: how far from these a rounded one may be, half a step and 2^-9 of the sum of
+// |weight x v| for a weight that rounds the other way.
+inline Row attend(const Row& qkv, int heads, const std::vector<size_t>& rows, std::vector<double>* exact = nullptr,
+                  std::vector<double>* allowed = nullptr) {
+  const size_t H = size_t(heads) * 72, n = qkv.size() / (3 * H);
+  std::vector<float> f(qkv.size());
+  for (size_t i = 0; i < f.size(); ++i) f[i] = f32(qkv[i]);
+  Row out(rows.size() * H);
+  if (exact) exact->resize(out.size()), allowed->resize(out.size());
+  const double scale = 1 / std::sqrt(72.0) / std::log(2.0);
+  for (size_t i = 0; i < rows.size(); ++i)
+    for (size_t h = 0; h < H; h += 72) {
+      const float* q = &f[rows[i] * 3 * H + h];
+      double base = -INFINITY, l = 0, o[72] = {}, size[72] = {}, s[64];
+      for (size_t j0 = 0; j0 < n; j0 += 64) {
+        const size_t m = std::min<size_t>(64, n - j0);
+        double most = base;
+        for (size_t j = 0; j < m; ++j) {
+          const float* k = &f[(j0 + j) * 3 * H + H + h];
+          s[j] = 0;
+          for (size_t d = 0; d < 72; ++d) s[j] += double(q[d]) * k[d];
+          s[j] *= scale;
+          most = std::max(most, s[j]);
+        }
+        const double c = std::exp2(base - most);
+        base = most;
+        l *= c;
+        for (size_t d = 0; d < 72; ++d) o[d] *= c, size[d] *= c;
+        for (size_t j = 0; j < m; ++j) {
+          const float* v = &f[(j0 + j) * 3 * H + 2 * H + h];
+          const double p = std::exp2(s[j] - base);
+          const float pb = rb(p);
+          l += p;
+          for (size_t d = 0; d < 72; ++d) o[d] += double(pb) * v[d], size[d] += std::fabs(double(pb) * v[d]);
+        }
+      }
+      for (size_t d = 0; d < 72; ++d) {
+        out[i * H + h + d] = bf16(float(o[d] / l));
+        if (exact) (*exact)[i * H + h + d] = o[d] / l;
+        if (exact) (*allowed)[i * H + h + d] = std::ldexp(1.0, std::ilogb(std::max(std::fabs(o[d] / l), 1e-30)) - 8) + std::ldexp(size[d] / l, -9);
+      }
+    }
+  return out;
+}
+
+inline std::vector<size_t> all(size_t n) {
+  std::vector<size_t> v(n);
+  for (size_t i = 0; i < n; ++i) v[i] = i;
+  return v;
+}
+
 class Tower {
  public:
   Tower(const std::string& dir, const ragon::VisionConfig& c) : c(c), ck_(dir) {}
@@ -179,6 +251,17 @@ class Tower {
   // `patches`: all of them, or the rows from `first` on.
   Row embed(const Row& patches, int gh, int gw, int first = 0) const {
     return add_positions(affine(patches, "patch_embed.proj"), get("pos_embed.weight"), gh, gw, c.pos_side, first);
+  }
+  // Block i's attention of the residual stream x, before its projection: of all patches, or of `rows` of a stream that
+  // repeats x up to n patches.
+  Row attention(const Row& x, int i, int gw, const std::vector<size_t>& rows = {}, size_t n = 0) const {
+    const std::string b = "blocks." + std::to_string(i) + ".";
+    Row qkv = affine(norm(x, get(b + "norm1.weight"), get(b + "norm1.bias")), b + "attn.qkv");
+    const size_t once = qkv.size();
+    if (n) qkv.resize(n * 3 * size_t(c.hidden));
+    for (size_t j = once; j < qkv.size(); ++j) qkv[j] = qkv[j - once];
+    qkv = rotate(std::move(qkv), c.heads, gw);
+    return attend(qkv, c.heads, rows.empty() ? all(qkv.size() / (3 * size_t(c.hidden))) : rows);
   }
   const ragon::VisionConfig c;
 

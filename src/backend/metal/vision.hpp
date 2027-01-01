@@ -28,6 +28,13 @@ void linear(Queue& q, View x, uint32_t M, const Linear& l, View out);
 void norm(Queue& q, View x, View w, View b, View out, uint32_t rows, uint32_t cols);
 // x[p] = bf16(x[p] + bf16(sum_i bf16(table[idx[i][p]] * wt[i][p]))), the interpolated position embedding.
 void add_pos(Queue& q, View x, View table, View idx, View wt, uint32_t n, uint32_t hidden);
+// q and k of qkv [n][3][heads][72] turned in place: dimensions d and d + 36 by the turn of the patch's row (d < 18) or column
+// at frequency d mod 18. `at` [n][row, col]; `turns` [position][18][cos, sin] (core/vision_positions.hpp).
+void rotary(Queue& q, View qkv, View at, View turns, uint32_t n, uint32_t heads);
+// out [n][heads * 72] = softmax(q k^T / sqrt(72)) v over all n patches, in tiles of 64 queries and 64 keys. Both buffers hold
+// whole tiles of 64 rows, and the last one of qkv is 0 past n; so is `out` then. Commits what it encodes in parts of about a
+// tenth of a second, so that the GPU also serves others during a large picture.
+void attention(Queue& q, View qkv, View out, uint32_t n, uint32_t heads);
 }  // namespace vision_kernels
 
 // Makes a buffer over whole pages that someone else owns; nil when Metal refuses.
@@ -51,6 +58,9 @@ class VisionTower {
   // processor's). Returns the residual stream [gh * gw][hidden], complete, valid until the next picture.
   View embed(const uint16_t* patches, int gh, int gw);
 
+  // Block i's attention over the residual stream, [gh * gw][hidden], before its projection.
+  View attend(int i);
+
   size_t workspace_bytes() const { return workspace_; }
   size_t wrapped_bytes() const { return wrapped_; }  // of the weights, in pages
   size_t copied_bytes() const { return copied_; }
@@ -66,7 +76,11 @@ class VisionTower {
   Queue q_;
   std::map<std::string, View> t_;  // by the name after model.visual.
   size_t wrapped_ = 0, copied_ = 0, workspace_ = 0;
-  View x_, patches_, pos_idx_, pos_wt_;
+  uint32_t n_ = 0;  // the present picture's patches
+  View x_;          // the residual stream
+  View xn_;         // a norm's output
+  View qkv_;        // the patches, then each block's q, k and v
+  View attn_, pos_idx_, pos_wt_, rot_pos_, turns_;
 };
 
 }  // namespace ragon::metal

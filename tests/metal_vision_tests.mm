@@ -10,6 +10,7 @@
 #include <libproc.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -52,6 +53,27 @@ void same(const uint16_t* got, const Row& want, const std::string& what, bool su
   std::snprintf(line, sizeof line, "%s: %zu of %zu values differ (%.3f %%), the most by %.4f", what.c_str(), other, want.size(),
                 100.0 * double(other) / double(want.size()), worst);
   check(double(other) <= 0.01 * double(want.size()) && worst <= (sum ? 0.04 : 0.008), line);
+}
+
+// The relative L2 distance of got[0 .. want.size()); what is not finite is infinitely far.
+double distance(const uint16_t* got, const Row& want) {
+  double e = 0, s = 0;
+  for (size_t i = 0; i < want.size(); ++i) {
+    const double w = ref::f32(want[i]), d = ref::f32(got[i]) - w;
+    e += d * d;
+    s += w * w;
+  }
+  const double r = std::sqrt(e / s);
+  return std::isfinite(r) ? r : INFINITY;
+}
+
+// A stage of several operations on the reference's input: 0.002, as if nothing but its last rounding, 2^-9 / sqrt(3) a side,
+// were independent.
+void near(const uint16_t* got, const Row& want, const std::string& what, double most = 0.002) {
+  const double d = distance(got, want);
+  char line[240];
+  std::snprintf(line, sizeof line, "%s: relative L2 %.6f (at most %.3f)", what.c_str(), d, most);
+  check(d <= most, line);
 }
 
 std::string refusal(const std::function<void()>& f) {
@@ -120,6 +142,58 @@ void test_norm(Queue& q) {
   check(!std::memcmp(out.host<uint16_t>() + 5 * cols, b.data(), cols * 2), "norm of a constant row: the bias exactly");
 }
 
+// ---- step 5: the rotary embedding and the attention ----
+
+void test_rotary(Queue& q) {
+  const int gh = 10, gw = 228, n = gh * gw, heads = 2;
+  const Row x = ref::noise(size_t(n) * 3 * heads * 72, 1, 11);
+  std::vector<int> idx, rc;
+  std::vector<float> wt;
+  ragon::vision_positions(gh, gw, 2, 48, idx, wt, rc);
+  const std::vector<float> turns = ragon::vision_turns(gw);
+  const View qkv = upload(q, x), at = q.alloc(rc.size() * 4), t = q.alloc(turns.size() * 4);
+  std::memcpy(at.host<int>(), rc.data(), rc.size() * 4);
+  std::memcpy(t.host<float>(), turns.data(), turns.size() * 4);
+  vision_kernels::rotary(q, qkv, at, t, n, heads);
+  q.sync();
+  same(qkv.host<uint16_t>(), ref::rotate(x, heads, gw), "rotary on a 10 x 228 grid (v as it was)");
+}
+
+void test_attention(Queue& q) {
+  for (const uint32_t n : {1u, 63u, 64u, 65u, 200u, 257u, 1000u}) {
+    const uint32_t heads = 2, H = heads * 72;
+    Row x = ref::noise(size_t(n) * 3 * H, 1.5f, 20 + n);
+    if (n == 257)  // a later key far above the others: what is summed before it must shrink
+      for (uint32_t c = 0; c < H; ++c) x[size_t(130) * 3 * H + H + c] = ref::bf16(8 * ref::f32(x[size_t(130) * 3 * H + H + c]));
+    const View in = upload(q, x, n, 3 * H), out = q.alloc(size_t(n + 63) / 64 * 64 * H * 2);
+    std::memset(out.host<char>(), 0x7f, [out.buf length]);
+    vision_kernels::attention(q, in, out, n, heads);
+    q.sync();
+    std::vector<double> exact, allowed;
+    const Row want = ref::attend(x, heads, ref::all(n), &exact, &allowed);
+    double worst = 0;
+    for (size_t i = 0; i < want.size(); ++i) {
+      const double e = std::fabs(ref::f32(out.host<uint16_t>()[i]) - exact[i]) / allowed[i];
+      worst = std::isfinite(e) ? std::max(worst, e) : INFINITY;
+    }
+    const std::string name = "attention over " + std::to_string(n) + " patches";
+    check(worst <= 1, name + ": error / allowance " + std::to_string(worst));
+    near(out.host<uint16_t>(), want, name);
+    bool zero = true;
+    for (size_t i = want.size(); i < size_t(n + 63) / 64 * 64 * H; ++i) zero &= out.host<uint16_t>()[i] == 0;
+    check(zero, name + ": the last tile's other rows are 0");
+  }
+  {  // equal scores: the mean
+    Row x(2 * 3 * 72, 0);
+    x[3 * 72 + 2 * 72 + 5] = ref::bf16(2);
+    const View in = upload(q, x, 2, 3 * 72), out = q.alloc(64 * 72 * 2);
+    vision_kernels::attention(q, in, out, 2, 1);
+    q.sync();
+    const uint16_t* o = out.host<uint16_t>();
+    check(ref::f32(o[5]) == 1 && ref::f32(o[72 + 5]) == 1 && o[4] == 0, "scores of 0 and values 0 and 2: 1 for both patches");
+  }
+}
+
 const int kGrids[][2] = {{2, 2}, {2, 34}, {34, 2}, {10, 14}, {48, 48}, {62, 36}, {8, 250}};
 
 void test_embed(const std::string& dir) {
@@ -142,6 +216,35 @@ void test_embed(const std::string& dir) {
           "a grid of " + std::to_string(gh) + " x " + std::to_string(gw) + " is refused");
   check(refusal([&] { tower.embed(p.data(), 2, 1154); }) == "vision: 2308 patches, more than the 2304 the tower was sized for",
         "a picture larger than the tower's room is refused");
+}
+
+// Puts the reference's residual stream in the tower's place, so that the next stage starts from it.
+void put(View stream, const Row& x) { std::memcpy(stream.host<uint16_t>(), x.data(), x.size() * 2); }
+
+void test_attend(const std::string& dir) {
+  VisionTower tower(dir, {.max_patches = 2304, .config = small()});
+  const ref::Tower want(dir, small());
+  const auto run = [&](VisionTower& t, const Row& p, int gh, int gw) {
+    t.embed(p.data(), gh, gw);
+    const uint16_t* o = t.attend(0).host<uint16_t>();
+    return Row(o, o + size_t(gh * gw) * 144);
+  };
+  for (const auto& [gh, gw] : kGrids) {
+    const Row p = pixels(size_t(gh * gw), uint32_t(gh * 1000 + gw)), x = want.embed(p, gh, gw);
+    for (int i = 0; i < 2; ++i) {
+      put(tower.embed(p.data(), gh, gw), x);
+      near(tower.attend(i).host<uint16_t>(), want.attention(x, i, gw),
+           "block " + std::to_string(i) + ", norm to attention, " + std::to_string(gh) + " x " + std::to_string(gw));
+    }
+  }
+  // Two pictures do not see each other: one of infinities fills every buffer with what would spread if it were read.
+  const Row a = pixels(140, 31), b = pixels(36, 32);
+  VisionTower alone(dir, {.max_patches = 256, .config = small()});
+  const Row wa = run(alone, a, 10, 14), wb = run(alone, b, 6, 6);
+  run(tower, Row(size_t(2304) * 1536, 0x7f80), 48, 48);
+  check(run(tower, a, 10, 14) == wa && run(tower, b, 6, 6) == wb && run(tower, a, 10, 14) == wa,
+        "after a picture of infinities, two pictures in turn: the bits each has alone");
+  check(wa != Row(wa.size(), 0), "and they are not 0");
 }
 
 // The weights' buffers: in place where they can be; else counted, charged to the plan, and only then copied.
@@ -208,11 +311,25 @@ void test_largest(const std::string& dir) {
   for (int i = 0; i < n; ++i) p[size_t(i) * 1536] = ref::bf16(float(i % 251) / 64);
   const ref::Tower want(dir, one_block());
   const long pixels_mb = long(p.size() * 2 >> 20);
-  const uint16_t* got = t.embed(p.data(), side, side).host<uint16_t>();
-  const long most = footprint_mb(true);
+  const View x = t.embed(p.data(), side, side);
+  const uint16_t* got = x.host<uint16_t>();
   for (const int first : {0, 8188, 40000, n - 8}) {
     const Row some(p.begin() + long(first) * 1536, p.begin() + long(first + 8) * 1536);
     same(got + size_t(first) * 1152, want.embed(some, side, side, first), "256 x 256 patches, rows from " + std::to_string(first), true);
+  }
+  // A stream that repeats after 1,021 rows, a prime: no two tiles hold the same rows, and the reference projects only these.
+  const size_t once = size_t(1021) * 1152;
+  const Row stream(got, got + once);
+  for (size_t i = once; i < size_t(n) * 1152; ++i) x.host<uint16_t>()[i] = stream[i % once];
+  const auto start = std::chrono::steady_clock::now();
+  const uint16_t* attended = t.attend(0).host<uint16_t>();
+  const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  const long most = footprint_mb(true);
+  {  // four patches, each over all 65,536
+    const std::vector<size_t> rows{0, 8191, 8192, size_t(n) - 1};
+    Row some;
+    for (const size_t r : rows) some.insert(some.end(), attended + r * 1152, attended + (r + 1) * 1152);
+    near(some.data(), want.attention(stream, 0, side, rows, size_t(n)), "attention over 256 x 256 patches, in " + std::to_string(seconds) + " s");
   }
   // The wrapped weights are the file's pages; `p` and its first 12 MB are this test's, and 64 MB are for Metal and the rest.
   check(before >= 0 && most - before - pixels_mb <= long(ragon::serve::kPictureTowerBytes >> 20) + 64,
@@ -236,8 +353,11 @@ int main() {
     vision_kernels::open(q);
     test_projection(q);
     test_norm(q);
+    test_rotary(q);
+    test_attention(q);
   }
   test_embed(dir);
+  test_attend(dir);
   test_weights(dir);
   test_largest(wide);
   std::filesystem::remove_all(dir);

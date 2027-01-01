@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <vector>
 
@@ -50,6 +51,21 @@ inline void vision_positions(int gh, int gw, int merge, int side, std::vector<in
           rowcol[2 * size_t(p)] = r;
           rowcol[2 * size_t(p) + 1] = c;
         }
+}
+
+// The vision rotary's turn of each position 0 .. n - 1 at each of its 18 frequencies 10000^(-2j / 36), [n][18][cos, sin], in
+// FP32 as the CUDA tower's kernel computes them.
+inline std::vector<float> vision_turns(int n) {
+  std::vector<float> t(size_t(n) * 36);
+  for (int j = 0; j < 18; ++j) {
+    const float inv = 1.f / std::pow(10000.f, static_cast<float>(2 * j) / 36.f);
+    for (int i = 0; i < n; ++i) {
+      const float angle = static_cast<float>(i) * inv;
+      t[size_t(i) * 36 + 2 * j] = std::cos(angle);
+      t[size_t(i) * 36 + 2 * j + 1] = std::sin(angle);
+    }
+  }
+  return t;
 }
 
 }  // namespace ragon
