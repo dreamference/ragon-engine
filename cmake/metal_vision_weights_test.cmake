@@ -1,5 +1,5 @@
 # host only: the check of the vision tower's weights that a Mac would load (src/backend/metal/vision_weights.cpp). Included by
-# the Metal build and by the CUDA one. No server links the check yet: it has no option that turns pictures on.
+# the Metal build and by the CUDA one.
 add_executable(ragon-metal-vision-weights-tests tests/metal_vision_weights_tests.cpp src/backend/metal/vision_weights.cpp
                src/core/safetensors.cpp)
 target_compile_features(ragon-metal-vision-weights-tests PRIVATE cxx_std_20)

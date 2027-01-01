@@ -120,7 +120,7 @@ inline std::string refuse_start(const MemoryPlan& p, long avail_mb, long reserve
 // one at a time. The tower's workspace is the CUDA one's, measured at the largest picture (65,536 patches), until a Mac's is.
 inline constexpr size_t kPictureTowerBytes = size_t(1098) << 20;
 // Its output for that picture: 16,384 rows of 5,120 BF16 values.
-inline constexpr size_t kPictureRowsBytes = size_t(16384) * 5120 * 2;
+inline constexpr size_t kPictureRows = 16384, kPictureRowsBytes = kPictureRows * 5120 * 2;
 // The pixels of the largest picture with `pad` more on both sides: of all shapes within the limits, the longest side adds most.
 constexpr uint64_t padded_pixels(uint64_t pad) {
   return kMaxImagePixels + pad * (kMaxImageSide + kMaxImagePixels / kMaxImageSide + 1) + pad * pad;
@@ -144,8 +144,7 @@ inline size_t metal_picture_patches(int context) { return size_t(context) * kIma
 // Adds pictures to a Mac's plan, for a start that reads them. `copied`: the tower's weights that cannot be read in place, as
 // far as their headers tell (metal::check_vision_weights); the others are in p.weights, which is the size of the checkpoint's files. The patches of
 // all requests share one room as large as one context (serve/image_input.hpp, ImageRoom), so it does not grow with the
-// sessions. `freed_returned`: mac_returns_freed_blocks; without it no room holds, and this throws. No start calls this yet:
-// ragon-serve on a Mac has no option that turns pictures on, and only tests do.
+// sessions. `freed_returned`: mac_returns_freed_blocks; without it no room holds, and this throws.
 inline void metal_plan_pictures(MemoryPlan& p, size_t copied, int context, bool freed_returned) {
   if (!freed_returned)
     throw std::runtime_error("pictures are not read: the server could not verify that macOS releases the memory "

@@ -1,6 +1,6 @@
 // The Mac server's engine (src/serve/metal_serve.mm) with pictures in its prompts: the same answer whether a conversation is
-// read cold, goes on, is restored, forked, evicted or takes turns with another. The source is compiled into this test, since
-// no route of the server brings a picture yet. On Linux it runs over the stand-in model, which refuses a row whose id or
+// read cold, goes on, is restored, forked, evicted or takes turns with another; and the line in which requests wait to read
+// theirs. The source is compiled into this test. On Linux it runs over the stand-in model, which refuses a row whose id or
 // positions are not where the prompt's pictures put it; on a Mac over the real one on made weights.
 #define main serve_main
 #include METAL_SERVE_SOURCE
@@ -8,6 +8,8 @@
 
 #include <atomic>
 #include <future>
+
+#include <png.h>
 
 #include "made_text_model.hpp"
 #include "temp_dir.hpp"
@@ -61,6 +63,39 @@ class Bench {
   // on_read: called by the worker each time it asks for a picture's rows. The other choices are the server's own copies.
   std::future<Said> ask(const Chat& c, int n = 1, std::vector<std::future<Said>>* others = nullptr,
                         std::function<void()> on_read = nullptr) {
+    auto job = job_of(c, std::move(on_read));
+    job->req.n = n;
+    std::future<Said> said = listen(*job);
+    for (int i = 1; i < n; ++i) others->push_back(listen(*add_choice(*job, i)));
+    engine_->submit(job);
+    return said;
+  }
+  Said cold(const Chat& c) { return start(), ask(c).get(); }
+  // One whose pictures hold `patches`, and whether they still do when the answer's first token comes.
+  std::pair<Said, bool> holds(Chat c, std::shared_ptr<const std::vector<uint16_t>> patches) {
+    for (ragon::PromptImage& im : c.images) im.patches = patches;
+    auto job = job_of(c);
+    std::future<Said> said = listen(*job);
+    c = {};
+    const std::weak_ptr<const std::vector<uint16_t>> there = patches;
+    patches.reset();
+    auto held = std::make_shared<std::optional<bool>>();
+    job->sink.logprobs = [there, held, next = job->sink.logprobs](const std::vector<TokenLogprob>& e) {
+      if (!*held) *held = !there.expired();
+      next(e);
+    };
+    engine_->submit(job);
+    const Said s = said.get();
+    return {s, held->value_or(true)};
+  }
+  Engine& engine() { return *engine_; }
+  const Tokenizer& tokenizer() const { return tok_; }
+  bool draft = true;
+  std::atomic<int> read{0}, last{0};  // how often the one buffer got another picture's rows, and whose they are
+  std::atomic<int> fails{0};          // the next so many of those fail
+
+ private:
+  std::shared_ptr<Job> job_of(const Chat& c, std::function<void()> on_read = nullptr) {
     auto job = std::make_shared<Job>();
     job->prompt = c.prompt, job->images = c.images, job->route = "test";
     job->picture_rows = [this, c, on_read](const ragon::PictureSpan& s) {
@@ -68,16 +103,9 @@ class Bench {
       return rows(c.images[size_t(s.image)].token, s.len);
     };
     Request& r = job->req;
-    r.sampling.temperature = 0, r.max_tokens = 24, r.logprobs = true, r.top_logprobs = 3, r.n = n;
-    std::future<Said> said = listen(*job);
-    for (int i = 1; i < n; ++i) others->push_back(listen(*add_choice(*job, i)));
-    engine_->submit(job);
-    return said;
+    r.sampling.temperature = 0, r.max_tokens = 24, r.logprobs = true, r.top_logprobs = 3;
+    return job;
   }
-  Said cold(const Chat& c) { return start(), ask(c).get(); }
-  bool draft = true;
-
- private:
   std::future<Said> listen(Job& j) {
     auto said = std::make_shared<Said>();
     auto done = std::make_shared<std::promise<Said>>();
@@ -94,6 +122,11 @@ class Bench {
     return done->get_future();
   }
   ragon::metal::View rows(int id, int len) {  // a picture's are its id's noise, in one buffer for all
+    if (fails > 0) {
+      --fails;
+      throw std::runtime_error("the tower failed");
+    }
+    if (last.exchange(id) != id) ++read;
 #ifdef RAGON_BACKEND_METAL  // not the stand-in
     if (buffer_.empty()) buffer_ = q_.alloc(size_t(256) * made::kHidden * 2);
     const auto r = vision_reference::noise(size_t(len) * made::kHidden, 1, uint32_t(id));
@@ -128,6 +161,20 @@ void same(const Said& got, const Said& want, int cached, const std::string& what
   if (why.empty() && got.cached < cached) why = "only " + std::to_string(got.cached) + " tokens reused";
   check(why.empty() && !got.ids.empty(), what + ": " + std::to_string(got.ids.size()) + " tokens, " + std::to_string(got.cached) +
                                              " reused" + note + (why.empty() ? "" : "; " + why));
+}
+
+void whole(Bench& b) {
+  // Two pictures of three chunks each, whose forwards hold the model longer than a turn on the stand-in (byte 2): a request
+  // that let the other one in between two chunks would find the buffer with the other's rows, and read its own again.
+  const auto slow = [](int name) { return Chat().say({2, 40, 41, 42}).picture(18, 18, name).say({50, 51, name % 2 ? 52 : 53}); };
+  const Chat left = slow(31), right = slow(32);
+  const Said l = b.cold(left), g = b.cold(right);
+  b.start();
+  b.read = 0, b.last = 0;
+  auto one = b.ask(left), other = b.ask(right);
+  same(one.get(), l, 0, "a large picture beside another");
+  same(other.get(), g, 0, "the other one");
+  check(b.read == 2, "each of the two was read once: " + std::to_string(b.read));
 }
 
 void run(Bench& b, const std::string& how) {
@@ -195,6 +242,18 @@ void run(Bench& b, const std::string& how) {
   same(b.ask(with, 3, &others).get(), w, 0, how + "three answers to one picture, the first");
   for (auto& o : others) same(o.get(), w, int(with.prompt.size()), how + "  another");
 
+  if (!b.draft) whole(b);
+
+  b.start();
+  const auto [there, held] = b.holds(with, std::make_shared<const std::vector<uint16_t>>(48 * 4 * 1536));
+  same(there, w, 0, how + "a picture with its patches");
+  check(!held, how + "  which are gone once the prompt is read");
+
+  b.start();
+  b.fails = 1;
+  check(b.ask(with).get().error == "the tower failed", how + "a tower that fails ends the request");
+  same(b.ask(with).get(), w, 0, how + "and the next one reads the picture");
+
   Chat broken = with;
   broken.images.clear();
   check(b.ask(broken).get().error.find("no image") != std::string::npos, how + "an id without its picture is refused");
@@ -229,6 +288,112 @@ void run_evicted(Bench& b, const std::string& how) {
         how + "  the same " + std::to_string(first.ids.size()) + " tokens and log-probabilities");
 }
 
+std::string png(int side) {  // as a data: URL
+  const std::vector<uint8_t> rgb(size_t(side) * side * 3, 200);
+  png_image im{};
+  im.version = PNG_IMAGE_VERSION, im.width = im.height = uint32_t(side), im.format = PNG_FORMAT_RGB;
+  png_alloc_size_t n = 0;
+  png_image_write_to_memory(&im, nullptr, &n, 0, rgb.data(), 0, nullptr);
+  std::vector<uint8_t> file(n);
+  png_image_write_to_memory(&im, file.data(), &n, 0, rgb.data(), 0, nullptr);
+  static const char* k = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out = "data:image/png;base64,";
+  for (size_t i = 0; i < n; i += 3) {
+    const uint32_t v = uint32_t(file[i]) << 16 | (i + 1 < n ? uint32_t(file[i + 1]) << 8 : 0) | (i + 2 < n ? file[i + 2] : 0);
+    for (int c = 0; c < 4; ++c) out += size_t(c) <= n - i ? k[v >> (18 - 6 * c) & 63] : '=';
+  }
+  return out;
+}
+
+// A client with its request on a thread of its own, as the server gives it one.
+class Client {
+ public:
+  Client(Server& S, std::string path, const json& body) {
+    if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fd_)) throw std::runtime_error("socketpair");
+    HttpRequest hr;
+    hr.method = "POST", hr.path = std::move(path), hr.body = body.dump();
+    thread_ = std::thread([this, &S, hr = std::move(hr)] {
+      if (hr.path == "/tokenize") tokenize(S, fd_[1], hr);
+      else handle_generate(S, fd_[1], hr, generation_route(hr), nullptr);
+      ::close(fd_[1]);
+      over_ = true;
+    });
+  }
+  ~Client() {
+    leave();
+    thread_.join();
+  }
+  void leave() {
+    if (fd_[0] >= 0) ::close(std::exchange(fd_[0], -1));
+  }
+  bool over(double seconds) const {
+    for (const double end = now_s() + seconds; !over_ && now_s() < end;) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    return over_;
+  }
+  int status() const {
+    char b[16]{};
+    return ::read(fd_[0], b, 15) < 12 ? 0 : std::atoi(b + 9);
+  }
+
+ private:
+  int fd_[2];
+  std::atomic<bool> over_{false};
+  std::thread thread_;
+};
+
+// Requests for a server whose line to decode is held: none of them is answered or refused meanwhile, for the plan counts one.
+void line(Bench& b) {
+  b.start();
+  PictureLine pictures(b.tokenizer().token_id("<|image_pad|>"), 1024);
+  Server S;
+  S.engine = &b.engine(), S.tok = &b.tokenizer(), S.model_name = "m", S.pictures = &pictures;
+  const auto here = [] { return false; };
+  const auto body = [](const json& content, int answer = 4) {
+    return json{{"messages", json::array({{{"role", "user"}, {"content", content}}})}, {"max_tokens", answer}, {"temperature", 0}};
+  };
+  const auto picture = [](const std::string& url) { return json{{"type", "image_url"}, {"image_url", {{"url", url}}}}; };
+  const std::string url = png(256);
+  const json look = body(json::array({picture(url)}));
+  {
+    PictureLine::Hold turn = pictures.enter(here);
+    Client counts(S, "/tokenize", look), broken(S, "/v1/chat/completions", body(json::array({picture("data:image/png;base64,iVBORw0KGgoAAAA")}))),
+        gone(S, "/tokenize", look), leaves(S, "/v1/chat/completions", look), text(S, "/v1/chat/completions", body("hello"));
+    check(text.over(20) && text.status() == 200, "line: a request without a picture passes it");
+    check(!counts.over(0.3) && !broken.over(0) && !gone.over(0) && !leaves.over(0), "line: one decodes; to answer and to count both wait");
+    gone.leave(), leaves.leave();
+    check(gone.over(2) && leaves.over(2), "line: a client that leaves ends its wait");
+    check(!counts.over(0) && !broken.over(0), "line:   and no other one's");
+    turn.reset();
+    check(counts.over(20) && counts.status() == 200 && broken.over(20) && broken.status() == 400, "line: the next ones are answered");
+  }
+  {  // the room: 1,024 tokens, of which the first has 900
+    const int pad = b.tokenizer().token_id("<|image_pad|>");
+    std::vector<int> prompt{pad}, second{pad}, third{pad}, fourth{pad};
+    std::vector<ragon::PromptImage> first, other;
+    check(pictures.attach(prompt, {png(960)}, &first, here) && prompt.size() == 900, "room: a picture of 900 tokens");
+    std::atomic<bool> leave{false}, done{false}, waiting{false};
+    std::thread waits([&] {
+      const bool served = pictures.attach(second, {png(512)}, &other, [&] {  // asked only while it waits
+        waiting = true;
+        return leave.load();
+      });
+      done = true;
+      check(served == !leave, "room: a request that waits for it goes on when there is some, or ends when its client leaves");
+    });
+    while (!waiting && !done) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    Client counts(S, "/tokenize", look);
+    check(counts.over(5) && counts.status() == 200 && !done, "room: one that waits for it leaves the line to others");
+    first.clear();
+    waits.join();
+    check(second.size() == 256 && other.size() == 1, "room: and has its picture then");
+    std::vector<ragon::PromptImage> big, small;
+    leave = true;
+    check(!pictures.attach(third, {png(960)}, &big, [&] { return leave.load(); }), "room: a client that leaves it");
+    other.clear();
+    check(pictures.attach(fourth, {png(960)}, &small, here) && small.size() == 1, "room:   left its place to the next one");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -250,6 +415,7 @@ int main() {
       Bench b(m, tok, q);
       b.draft = draft;
       (slots > 1 ? run : run_evicted)(b, draft ? "drafted: " : "");
+      if (slots > 1 && !draft) line(b);
     }
   std::filesystem::remove_all(dir);
   std::printf("%d checks, %d failures\n", checks, failures);

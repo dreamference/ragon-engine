@@ -2,7 +2,7 @@
 // in, in BF16. Every operation accumulates in FP32 and rounds to BF16 where the CUDA tower does (core/vision.cu).
 //
 // The kernels (vision.metal) are compiled when a tower is made, on a command queue of its own: a server without
-// pictures compiles none of them. Only tests make a tower yet: ragon-serve on a Mac has no option that turns pictures on.
+// pictures (--vision off) makes no tower and compiles none of them.
 // Objective-C++ only: include it from .mm files.
 #pragma once
 

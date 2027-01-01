@@ -5,6 +5,11 @@
 //               [--chunk C] [--keepalive-seconds N] [--repetition-detection P,p,R,K|off]
 //               [--repetition-report incomplete|completed] [--api-key KEY] [--pretokenizer production|checkpoint]
 //               [--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--start-wait-seconds S] [--telemetry ENDPOINT]
+//               [--vision on|off]
+//
+// --vision on reads pictures (off without it: nothing of the checkpoint's tower is looked at, and a request with one is
+// refused). The start then plans the tower, its output and one decoding before the conversations, and is refused where
+// they do not fit, the tower is not the published one, or macOS would not take the decoders' memory back.
 //
 // --telemetry ENDPOINT (off without it) sends one record per generation request, its span, to the local telemetry
 // writer that listens on ENDPOINT (serve/request_span.hpp; API §6).
@@ -43,7 +48,7 @@
 //   They run in other session slots when free, else after it; a slot a choice takes is one kept conversation fewer.
 // - logprobs (chat and completions): from the raw logits row each token was chosen from (before the grammar's mask
 //   and the ban): the host row, or the speculative verify's row; the GPU pick loop (no host row) is off for them.
-// - images and adapters are refused (see the checks).
+// - adapters are refused, and images without --vision on.
 // RAGON_METAL_IGNORE_EOS=1 bans the end tokens (benchmarks only: the decode-speed recipe runs 400 tokens).
 
 #import <Foundation/Foundation.h>
@@ -82,6 +87,7 @@
 #include <vector>
 
 #include "backend/metal/model.hpp"
+#include "backend/metal/pictures.hpp"
 #include "core/constraint.hpp"
 #include "core/mac_memory.hpp"
 #include "core/picture_rope.hpp"
@@ -93,6 +99,7 @@
 #include "serve/cache_break.hpp"
 #include "serve/choices.hpp"
 #include "serve/left.hpp"
+#include "serve/picture_line.hpp"
 #include "serve/request_span.hpp"
 #include "serve/session_store.hpp"
 #include "serve/host_memory.hpp"
@@ -601,6 +608,7 @@ class Engine {
     if (m_.snaps() > 0 && size_t(P) > reuse) save_snap(P, reopen_ || !j.forks.empty());
     for (std::shared_ptr<Job>& f : j.forks) submit(std::move(f));  // after the snapshot they start from
     j.forks.clear();
+    j.images.clear(), j.picture_rows = nullptr;  // their room is the next request's while this one answers
     const double prefill_s = now_s() - tp;
 
     const int ctx_left = max_ctx_ - P;
@@ -866,7 +874,8 @@ class Engine {
   // forward (the model runs its 8-row GEMV over each group of 8 rows in it). at (from < at < to): a snapshot of the
   // state at position at, taken inside the forward that crosses it.
   // A feed of 64 rows or more lets a waiting request take a step once it has held the model kFeedHold seconds (a
-  // fork's short instruction runs to its first token at once).
+  // fork's short instruction runs to its first token at once), but never inside a picture: the other request's would take
+  // the tower's one buffer, and this one be read again for every chunk of it.
   // read_to follows the forwards that finished.
   void feed(const uint32_t* ids, int from, int to, int& read_to, int at = 0, const Model::PictureRows& rows = nullptr) {
     const int me = cs_;
@@ -877,7 +886,8 @@ class Engine {
         if (const int k = snap_for(at); k >= 0) mark_snap(k, at, false), m_.snap_within(at - s, k);
       m_.forward(ids + s, n, s, false, nullptr, rows);
       read_to = s += n;
-      if (s < to && to - from >= 64 && contended() && now_s() - held_since_ > kFeedHold) yield(me);
+      const bool inside = s < to && ids[s] >= uint32_t(ragon::kImageTokenBase) && ids[s] == ids[s - 1];
+      if (s < to && !inside && to - from >= 64 && contended() && now_s() - held_since_ > kFeedHold) yield(me);
     }
   }
   static constexpr double kFeedHold = 0.5;
@@ -1135,6 +1145,8 @@ struct Server {
 #endif
   ragon::serve::AutoToolGrammar auto_tool_grammar = ragon::serve::AutoToolGrammar::Off;
   bool late_reminders = false;     // --late-reminders: a late developer message stays in its place
+  PictureLine* pictures = nullptr;  // --vision on; null: pictures are refused
+  ragon::metal::PictureRowsBuffer* tower = nullptr;
 };
 
 // Drains the job's outbox to the socket until the engine closes it; keep-alives while the engine has not written.
@@ -1168,18 +1180,28 @@ bool pump(int fd, Outbox& box, Job& job, int keepalive_ms, const std::function<v
   }
 }
 
+struct ClientLeft {};  // while its request waited to read its pictures: nobody to answer
+
 // The request of a body and its prompt's token ids, for the route that serves it and for /tokenize, which only counts
-// them. Throws ModelNotFound (a 404); any other error is a 400.
-Request parse_body(const Server& S, const std::string& text, const std::string& route, std::vector<int>& prompt) {
-  const json body = json::parse(text);
-  // No vision tower on Metal: image parts are refused (400) before the text-only parser would drop them.
-  Request q = route == "responses" ? parse_responses_request(body, false, true, "Metal", S.late_reminders)
-                                   : parse_request(body, route.empty() ? body.contains("messages") : route == "chat", false, "Metal");
+// them (`images` null). Throws ModelNotFound (a 404) and ClientLeft; any other error is a 400.
+Request parse_body(const Server& S, int fd, const std::string& text, const std::string& route, std::vector<int>& prompt,
+                   std::vector<ragon::PromptImage>* images) {
+  const bool vision = S.pictures != nullptr;
+  const char* refuses = vision ? nullptr : "Metal";  // a 400 for image parts, which the text-only parser would drop
+  Request q = [&] {
+    const json body = json::parse(text);
+    return route == "responses" ? parse_responses_request(body, vision, true, refuses, S.late_reminders)
+                                : parse_request(body, route.empty() ? body.contains("messages") : route == "chat", vision, refuses);
+  }();
   q.model = base_model_of(q.model, S.model_name);
   prompt = q.prompt_ids.empty() ? S.tok->encode(q.prompt_text) : q.prompt_ids;
   for (int t : prompt)
     if (t < 0 || t >= S.tok->vocab_size())
       throw std::invalid_argument("prompt token " + std::to_string(t) + " is outside the vocabulary");
+  if (vision && S.pictures->reads(prompt, q.image_urls)) {
+    if (!S.pictures->attach(prompt, q.image_urls, images, [fd] { return client_left(fd); })) throw ClientLeft{};
+    q.image_urls.clear();  // up to 64 MB, of which every choice would keep a copy
+  }
   return q;
 }
 
@@ -1188,9 +1210,14 @@ Request parse_body(const Server& S, const std::string& text, const std::string& 
 void tokenize(const Server& S, int fd, const HttpRequest& hr) {
   std::vector<int> prompt;
   try {
-    parse_body(S, hr.body, "", prompt);
+    parse_body(S, fd, hr.body, "", prompt, nullptr);
+  } catch (const ClientLeft&) {
+    return;
   } catch (const ModelNotFound& e) {
     write_all(fd, json_response(404, error_body(e.what(), "invalid_request_error", "model_not_found")));
+    return;
+  } catch (const ImageError& e) {
+    write_all(fd, json_response(400, error_body(e.what(), "invalid_request_error", e.code)));
     return;
   } catch (const std::exception& e) {
     write_all(fd, json_response(400, error_body(e.what(), "invalid_request_error")));
@@ -1222,7 +1249,9 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
   std::optional<ragon::grammar::Grammar> grammar;  // the request's; every choice its own matcher of it
 #endif
   try {
-    job->req = parse_body(S, hr.body, route, job->prompt);
+    job->req = parse_body(S, fd, hr.body, route, job->prompt, &job->images);
+    if (!job->images.empty())
+      job->picture_rows = [tower = S.tower, images = job->images](const ragon::PictureSpan& s) { return tower->rows(images[size_t(s.image)]); };
     Request& q = job->req;
     identify(q, identity_of([&](std::string name) {
       for (char& ch : name) ch = char(std::tolower(static_cast<unsigned char>(ch)));
@@ -1256,8 +1285,14 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
     write_all(fd, json_response(400, error_body(e.what(), "invalid_request_error", e.code)));
     return;
 #endif
+  } catch (const ClientLeft&) {
+    if (span) span->close(false);
+    return;
   } catch (const ModelNotFound& e) {
     write_all(fd, json_response(404, error_body(e.what(), "invalid_request_error", "model_not_found")));
+    return;
+  } catch (const ImageError& e) {
+    write_all(fd, json_response(400, error_body(e.what(), "invalid_request_error", e.code)));
     return;
   } catch (const std::exception& e) {
     write_all(fd, json_response(400, error_body(e.what(), "invalid_request_error")));
@@ -1293,9 +1328,11 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
     st->parser.emplace(req.reasoning, req.tools);
     st->items.emplace(req.custom_tools, [st](const std::string& type, json payload) { st->emit(type, std::move(payload)); });
     st->items->set_namespaces(req.tool_namespaces);
-    auto response_obj = [st, created, model](const std::string& status) {
-      return json{{"id", st->id}, {"object", "response"}, {"created_at", created}, {"status", status},
-                  {"model", model}, {"output", st->items->output()}, {"tools", json::array()}};
+    auto response_obj = [st, created, model, notice = req.image_notice](const std::string& status) {
+      json r = {{"id", st->id}, {"object", "response"}, {"created_at", created}, {"status", status},
+                {"model", model}, {"output", st->items->output()}, {"tools", json::array()}};
+      if (!notice.empty()) r["warning"] = notice;  // not in the output, which clients send back on later turns
+      return r;
     };
     auto fail = [=](const std::string& msg, const std::string& code) {
       std::lock_guard<std::mutex> l(st->mu);
@@ -1386,6 +1423,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
         else choice["text"] = delta.is_string() ? delta : json("");
         if (!logprobs.is_null()) choice["logprobs"] = std::move(logprobs);
         choice["finish_reason"] = std::move(finish);
+        if (chat && index == 0 && !req.image_notice.empty() && choice["delta"].contains("role")) c["warning"] = req.image_notice;
         c["choices"] = json::array({choice});
         return c;
       };
@@ -1500,9 +1538,10 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
         if (st->logprobs) choice["logprobs"] = st->logprobs->take();
         fan.choices[size_t(index)] = std::move(choice);
         if (!last) return;
-        box->put(json_response(200, {{"id", id}, {"object", chat ? "chat.completion" : "text_completion"},
-                                     {"created", created}, {"model", model}, {"choices", fan.choices},
-                                     {"usage", usage}}));
+        json body = {{"id", id}, {"object", chat ? "chat.completion" : "text_completion"}, {"created", created},
+                     {"model", model}, {"choices", fan.choices}, {"usage", usage}};
+        if (!req.image_notice.empty()) body["warning"] = req.image_notice;
+        box->put(json_response(200, body));
         box->close();
       };
       return sink;
@@ -1575,10 +1614,12 @@ void answer(Server& S, int fd, const HttpRequest& hr, int refused, const std::sh
     return;
   }
   if (hr.method == "GET" && hr.path == "/model_info") {
-    write_all(fd, json_response(200, {{"model_path", S.model_name}, {"backend", "metal"}, {"max_model_len", max_ctx},
-                                      {"context_length", max_ctx}, {"sessions", S.sessions},
-                                      {"sessions_planned", S.sessions_planned}, {"sessions_note", S.sessions_note},
-                                      {"neural_engine_channels", S.ane_channels}, {"neural_engine_note", S.ane_note}}));
+    json info = {{"model_path", S.model_name}, {"backend", "metal"}, {"max_model_len", max_ctx},
+                 {"context_length", max_ctx}, {"sessions", S.sessions},
+                 {"sessions_planned", S.sessions_planned}, {"sessions_note", S.sessions_note},
+                 {"neural_engine_channels", S.ane_channels}, {"neural_engine_note", S.ane_note}};
+    if (S.pictures) info["has_image_understanding"] = true;
+    write_all(fd, json_response(200, info));
     return;
   }
   if (hr.method == "POST" && hr.path == "/tokenize") return tokenize(S, fd, hr);
@@ -1615,7 +1656,8 @@ int usage() {
                "[--repetition-report incomplete|completed] [--api-key KEY] [--pretokenizer production|checkpoint] "
                "[--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--sessions N] [--reopen memory|off|DIR (default memory)] "
                "[--host-reserve-mb MB] [--admit-reserve-mb MB] [--start-wait-seconds S (default 120)] [--telemetry ENDPOINT] "
-               "[--auto-tool-grammar off|names|custom|on] [--stray-think-end on|off (default off)] [--late-reminders on|off (default off)]\n");
+               "[--auto-tool-grammar off|names|custom|on] [--stray-think-end on|off (default off)] [--late-reminders on|off (default off)] "
+               "[--vision on|off (default off)]\n");
   std::fputs(ragon::serve::kAutoToolGrammarHelp, stderr);
   return 2;
 }
@@ -1679,6 +1721,7 @@ int main(int argc, char** argv, char** envp) try {
     long start_wait_s = kMetalStartWaitSeconds;
     ragon::serve::AutoToolGrammar auto_tool_grammar = ragon::serve::AutoToolGrammar::Off;
     bool stray_think_end = false, late_reminders = false;
+    std::string vision = "off";
     const ragon::serve::Switch switches[] = {
         {"--auto-tool-grammar", "RAGON_AUTO_TOOL_GRAMMAR", &auto_tool_grammar},
         {"--stray-think-end", "RAGON_STRAY_THINK_END", &stray_think_end},
@@ -1716,6 +1759,7 @@ int main(int argc, char** argv, char** envp) try {
       else if (a == "--host-reserve-mb") requested_host_reserve_mb = std::atol(next().c_str());
       else if (a == "--admit-reserve-mb") admit_reserve_mb = std::atol(next().c_str());
       else if (a == "--telemetry") telemetry = next();
+      else if (a == "--vision") vision = next();
       else if (a == "--start-wait-seconds") start_wait_s = std::atol(next().c_str());
       else if (const ragon::serve::Switch* s = ragon::serve::find_switch(switches, a)) {
         if (!s->set(next())) return usage();
@@ -1724,7 +1768,7 @@ int main(int argc, char** argv, char** envp) try {
     }
     if (model_dir.empty() || max_ctx < 2 || chunk < 1 || (requested_sessions && (*requested_sessions < 1 || *requested_sessions > 16)) ||
         requested_host_reserve_mb.value_or(0) < 0 || admit_reserve_mb < 0 ||
-        (report != "incomplete" && report != "completed") ||
+        (report != "incomplete" && report != "completed") || (vision != "on" && vision != "off") ||
         (pretokenizer != "production" && pretokenizer != "checkpoint") || reopen.empty())
       return usage();
     while (model_dir.size() > 1 && model_dir.back() == '/') model_dir.pop_back();
@@ -1751,6 +1795,16 @@ int main(int argc, char** argv, char** envp) try {
     plan.weights = checkpoint_bytes(model_dir) + checkpoint_bytes(draft_dir) + checkpoint_bytes(head_dir);
     plan.per_session = ragon::metal::session_bytes(shape, max_ctx, snaps);
     plan.scratch = kMetalScratchBytes;
+    const auto no_pictures = [](const std::exception& e) {
+      std::fprintf(stderr, "ragon-serve: refused to start: pictures: %s\n", e.what());
+      return 3;
+    };
+    ragon::metal::PicturePlan picture_plan;
+    if (vision == "on") try {
+      picture_plan = ragon::metal::plan_pictures(model_dir, plan, max_ctx, freed_returned);
+    } catch (const std::exception& e) {
+      return no_pictures(e);
+    }
     if (in_addr v4{}; inet_pton(AF_INET, host.c_str(), &v4) != 1) {
       std::fprintf(stderr, "--host %s: not an IPv4 address\n", host.c_str());
       return 2;
@@ -1779,9 +1833,10 @@ int main(int argc, char** argv, char** envp) try {
     const bool saves = drive && snaps > 0;
     if (saves || telemetry) pthread_sigmask(SIG_BLOCK, &stop_sigs, nullptr);
     const int sessions = plan.session_count;
-    std::fprintf(stderr, "metal serve: memory plan %s (weights %s, %d sessions x %s, scratch %s), %ld MB available, "
+    const std::string pictures_plan = plan.vision ? ", pictures " + gb(plan.vision + plan.picture_patches) : "";
+    std::fprintf(stderr, "metal serve: memory plan %s (weights %s, %d sessions x %s, scratch %s%s), %ld MB available, "
                  "kept free %ld MB; requests refused below %ld MB\n", gb(plan.total()).c_str(), gb(plan.weights).c_str(),
-                 sessions, gb(plan.per_session).c_str(), gb(plan.scratch).c_str(), avail, host_reserve_mb, admit_reserve_mb);
+                 sessions, gb(plan.per_session).c_str(), gb(plan.scratch).c_str(), pictures_plan.c_str(), avail, host_reserve_mb, admit_reserve_mb);
     const std::string sessions_note =
         !small_mac_warning.empty() ? small_mac_warning
                                    : metal_sessions_note(plan, memsize, avail, requested_sessions.value_or(0), host_reserve_mb);
@@ -1836,6 +1891,29 @@ int main(int argc, char** argv, char** envp) try {
 
     Queue q;
     q.open();
+    std::optional<PictureLine> pictures;
+    std::optional<ragon::metal::PictureRowsBuffer> tower;
+    if (vision == "on") try {
+      const int pad = tok.token_id("<|image_pad|>");
+      if (pad < 0) throw std::runtime_error("the tokenizer has no <|image_pad|>");
+      // What Metal will not read in place must fit as well, but for a Mac that started below its plan, with a warning.
+      tower.emplace(q, model_dir, picture_plan, [&](size_t more) {
+        MemoryPlan with = plan;
+        with.vision += more;
+        const std::string why = metal_session_plan(with, memsize, avail, sessions, host_reserve_mb);
+        const bool fits = why.empty() && with.session_count == sessions;
+        if (!fits && small_mac_warning.empty())
+          throw std::runtime_error(gb(more) + " of the tower cannot be read in place: no room for " + std::to_string(sessions) + " sessions with them");
+      });
+      pictures.emplace(pad, max_ctx);
+      S.tower = &*tower, S.pictures = &*pictures;
+      std::fprintf(stderr, "metal serve: pictures on (--vision on): a tower of %d tensors, %s; at most %s of prepared pictures in "
+                   "all requests\n", picture_plan.weights.tensors, gb(picture_plan.weights.bytes).c_str(), gb(plan.picture_patches).c_str());
+    } catch (const std::exception& e) {
+      return no_pictures(e);
+    } else {
+      std::fprintf(stderr, "metal serve: pictures off (--vision off, the default)\n");
+    }
     Model m;
     const double t0 = now_s();
     // The Neural Engine split runs only in the memory the plan leaves (metal_ane_room_mb) unless RAGON_METAL_ANE is set.

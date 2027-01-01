@@ -74,10 +74,11 @@ target_compile_definitions(ragon_api_host PUBLIC RAGON_API_HOST_ONLY)
 target_include_directories(ragon_api_host PUBLIC src)
 target_link_libraries(ragon_api_host PUBLIC PkgConfig::PCRE2 ICU::uc nlohmann_json::nlohmann_json)
 
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/images.cmake)
 add_executable(ragon-serve src/serve/metal_serve.mm src/serve/session_store.cpp src/serve/host_memory.cpp
                src/serve/request_span.cpp src/link/port.cpp)
 target_compile_options(ragon-serve PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
-target_link_libraries(ragon-serve PRIVATE ragon_metal ragon_api_host)
+target_link_libraries(ragon-serve PRIVATE ragon_metal ragon_api_host ragon_images)
 
 # Structured output (cmake/grammar.cmake, included after this file): ON here, because the Mac build has no image
 # script to pass it; -DRAGON_GRAMMAR=OFF builds without it. ragon_api_host is this build's tokenizer and API
@@ -180,7 +181,7 @@ add_executable(ragon-metal-serve-pictures-tests tests/metal_serve_pictures_tests
 target_compile_definitions(ragon-metal-serve-pictures-tests PRIVATE
   METAL_SERVE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/serve/metal_serve.mm")
 target_compile_options(ragon-metal-serve-pictures-tests PRIVATE -xobjective-c++ -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
-target_link_libraries(ragon-metal-serve-pictures-tests PRIVATE ragon_metal ragon_api_host)
+target_link_libraries(ragon-metal-serve-pictures-tests PRIVATE ragon_metal ragon_api_host ragon_images)
 add_test(NAME metal_serve_pictures COMMAND ragon-metal-serve-pictures-tests)
 # Whether a stage of the three-Mac advisor chain may load, from the shard headers: host only, no GPU.
 add_executable(ragon-mac-stage-tests tests/mac_stage_tests.cpp src/advisor/mac_stage.cpp)

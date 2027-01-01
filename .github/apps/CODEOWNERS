@@ -240,6 +240,8 @@
 /tests/glm53_w8_tests.cu @dreamference/engine
 /src/serve/json_stream.hpp @dreamference/engine
 /src/serve/switches.hpp @dreamference/engine
+/src/serve/picture_line.hpp @dreamference/engine
+/src/backend/metal/pictures.hpp @dreamference/engine
 /src/serve/thinking_budget.hpp @dreamference/engine
 /src/serve/exchange.hpp @dreamference/engine
 /src/serve/replies.hpp @dreamference/engine
@@ -334,6 +336,7 @@
 /runs/5058.sh @dreamference/engine
 /src/core/prompt_image.hpp @dreamference/engine
 /cmake/vision_input_host.cmake @dreamference/engine
+/cmake/images.cmake @dreamference/engine
 /cmake/metal_vision_weights_test.cmake @dreamference/engine
 /tests/metal_vision_weights_tests.cpp @dreamference/engine
 /src/core/vision_config.hpp @dreamference/engine

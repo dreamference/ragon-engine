@@ -9,6 +9,8 @@ server of the host builds (tests/metal_standin) has no such model: it always say
 import json
 import os
 import re
+import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -24,9 +26,9 @@ from test_vision import BLUE, RED, claiming, png  # noqa: E402
 from tiny_checkpoint import write_checkpoint  # noqa: E402
 from tiny_recall import Tensors  # noqa: E402
 from tiny_load_ckpts import vision_shapes  # noqa: E402
-from tiny_server import CLEAN_ENV, UNTAKEN_PORT, running_server, server_argv  # noqa: E402
+from tiny_server import CLEAN_ENV, running_server, server_argv  # noqa: E402
 
-WIDTH, CONTEXT, FIRST_ID, ROWS = 1024, 4096, 1000000, 64  # a picture of 256 x 256 is 64 rows
+WIDTH, CONTEXT, FIRST_ID, ROWS = 1024, 8192, 1000000, 64  # a picture of 256 x 256 is 64 rows
 REFUSAL = "images are not supported on the Metal backend"
 OMITTED = "[image omitted: this build has no image input]"
 # The stand-in reads the host's memory too, which the plan with pictures must fit whatever the reserve.
@@ -112,9 +114,15 @@ def refused(server, path, body, code, *texts):
     return reply["error"]["message"]
 
 
-def start_fails(root, *flags, code=3):
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return str(s.getsockname()[1])
+
+
+def start_fails(root, *flags, code=3, env={}):
     """A start that must be refused: its output, in which the server was never ready."""
-    done = subprocess.run(server_argv(root, "--port", UNTAKEN_PORT, *FLAGS, *flags, metal=True), env={**CLEAN_ENV, **ENV},
+    done = subprocess.run(server_argv(root, "--port", free_port(), *FLAGS, *flags, metal=True), env={**CLEAN_ENV, **ENV, **env},
                           capture_output=True, text=True, timeout=120)
     log = done.stdout + done.stderr
     assert done.returncode == code and "listening on" not in log, f"exit {done.returncode}: {log[-2000:]}"
@@ -127,8 +135,8 @@ def off_reads_no_tower_and_answers_as_before(root):
     write_tower(root, **{bad: None})
     for flags in ([], ["--vision", "off"]):
         with running_server(root, *FLAGS, *flags, env=ENV, metal=True) as server:
-            assert server.request("/model_info")[1].get("has_image_understanding") is False, server.request("/model_info")
-            assert "metal serve: pictures off" in server.log() and "tower" not in server.log(), server.log()
+            assert "has_image_understanding" not in server.request("/model_info")[1], server.request("/model_info")
+            assert "metal serve: pictures off" in server.log() and "GB)" in server.log() and "pictures 2" not in server.log(), server.log()
             look = chat(words("look"), part(RED))
             for path, body in (("/v1/chat/completions", look), ("/v1/chat/completions", {**look, "stream": True}), ("/tokenize", look),
                                ("/v1/responses", responses(user(part(RED, True))))):
@@ -146,13 +154,63 @@ def off_reads_no_tower_and_answers_as_before(root):
 def on_needs_a_plan_with_room(root):
     start_fails(root, "--vision", "maybe", code=2)
     log = start_fails(root, "--vision", "on", "--host-reserve-mb", str(1 << 40))
-    assert re.search(r"refused to start: .*pictures 2\.8 GB", log), log  # tower, its rows, one decoding, 48 MiB of patches
+    assert re.search(r"refused to start: .*pictures 2\.9 GB", log), log  # tower, its rows, one decoding, 96 MiB of patches
+
+
+def on_needs_memory_that_comes_back(root):
+    """A Mac program that cannot start itself again keeps the allocator's large blocks, for which the plan has no number."""
+    import metal_freed_memory_test as freed  # it reads the server's path from the same argument
+
+    program = root / "once"
+    shutil.copy2(sys.argv[1], program)
+    argv = server_argv(root, "--port", free_port(), *FLAGS, "--vision", "on", metal=True)
+    log = root / "once.log"
+    pid = freed.start_changed([str(program), *argv[1:]], {**CLEAN_ENV, **ENV}, log, lambda: program.chmod(0o644))
+    code, log = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), log.read_text()  # a server that serves: the test's time limit
+    assert code == 3 and "refused to start: pictures: " in log and "could not verify that macOS releases the memory" in log, (code, log)
+
+
+def weights_that_metal_copies_are_planned(root):
+    """Only the stand-in can be told how many: 300 GB fit no host, 1 GB fits beside this model."""
+    log = start_fails(root, "--vision", "on", env={"RAGON_STANDIN_TOWER_COPIES": "300000000000"})
+    assert "refused to start: pictures: 300.0 GB of the tower cannot be read in place: no room for 1 sessions" in log, log
+    with running_server(root, *FLAGS, "--vision", "on", env={**ENV, "RAGON_STANDIN_TOWER_COPIES": "1000000000"}, metal=True) as server:
+        says(ok(server, "/v1/chat/completions", chat(part(RED))), "A")
+
+
+def a_picture_the_tower_failed_on(root):
+    """It ends its request only, and leaves the rows of no picture: the one before it is read again."""
+    with running_server(root, *FLAGS, "--vision", "on", env={**ENV, "RAGON_STANDIN_TOWER_FAILS": "2"}, metal=True) as server:
+        says(ok(server, "/v1/chat/completions", chat(part(RED))), "A")
+        status, reply = server.request("/v1/chat/completions", chat(part(BLUE)))
+        assert status == 500 and "a failed tower" in reply["error"]["message"], (status, reply)
+        says(ok(server, "/v1/chat/completions", chat(part(RED))), "A")
+        says(ok(server, "/v1/chat/completions", chat(part(BLUE))), "B")
+        assert re.findall("stand-in tower: 16 x 16, (.*)", server.log()) == ["red", "red", "blue"], server.log()
+
+
+def a_restart_gives_a_picture_another_id(root):
+    """With --reopen DIR: what is saved is the text in front of the first picture, since the next process may give the picture's id
+    to another one. The same text with no picture is read from the drive."""
+    lead = "".join(chr(97 + i * 7 % 26) for i in range(300))
+    flags = [*FLAGS, "--vision", "on", "--reopen", str(root / "drive")]
+    asks = [(RED, "A"), (BLUE, "B")]
+    text = chat(words(lead + "!"))
+    with running_server(root, *flags, env=ENV, metal=True) as server:
+        ok(server, "/v1/chat/completions", text)
+        for url, letter in asks:
+            says(ok(server, "/v1/chat/completions", chat(words(lead), part(url))), letter)
+    with running_server(root, *flags, env=ENV, metal=True) as server:
+        for url, letter in reversed(asks):
+            reply = ok(server, "/v1/chat/completions", chat(words(lead), part(url)))
+            says(reply, letter)
+            assert reply["usage"]["prompt_tokens_details"]["cached_tokens"] < reply["usage"]["prompt_tokens"] - ROWS, reply["usage"]
 
 
 def every_route_reads_pictures(server):
     assert server.request("/model_info")[1].get("has_image_understanding") is True, server.request("/model_info")
     log = server.log()
-    assert re.search(r"memory plan .*pictures 2\.8 GB", log) and log.index("pictures on") < log.index("listening on"), log
+    assert re.search(r"memory plan .*pictures 2\.9 GB", log) and log.index("pictures on") < log.index("listening on"), log
     plain = ok(server, "/tokenize", chat(words("what?")))
     marks = ok(server, "/tokenize", {"prompt": "<|vision_start|><|vision_end|>"})["count"]
     seen = {}
@@ -210,10 +268,11 @@ def refusals_are_those_of_cuda(server):
                            ("/v1/responses", responses(user(part(url, True)))),
                            ("/v1/responses", responses(user(words("x", True)), CALL, {"type": "function_call_output", "call_id": "c1", "output": [part(url, True)]}))):
             refused(server, path, body, code)
-    refused(server, "/v1/chat/completions", chat(words("<|image_pad|>")), "invalid_image", "1 image placeholders for 0 images")
+    refused(server, "/v1/completions", {"prompt": "<|image_pad|>"}, "invalid_image", "1 image placeholders for 0 images")
+    ok(server, "/v1/chat/completions", chat(words("<|image_pad|>")))  # typed by a person, it is text
     refused(server, "/v1/completions", {"prompt": [65, FIRST_ID]}, None, "outside the vocabulary")
     # Only the headers of these are there: a server that decoded one would say invalid_image.
-    status, reply = server.request("/v1/chat/completions", chat(*[part(claiming(1024, 1024))] * 5))
+    status, reply = server.request("/v1/chat/completions", chat(*[part(claiming(1024, 1024))] * 9))
     assert status == 400 and reply["error"]["code"] == "context_length_exceeded", reply
     says(ok(server, "/v1/chat/completions", chat(part(RED))), "A")
 
@@ -235,6 +294,10 @@ def main():
                 print(f"{test.__name__}: FAIL {type(e).__name__} {str(e)[:1500]}", flush=True)
         run(off_reads_no_tower_and_answers_as_before, root)
         run(on_needs_a_plan_with_room, root)
+        run(on_needs_memory_that_comes_back if METAL else weights_that_metal_copies_are_planned, root)
+        if not METAL:
+            run(a_picture_the_tower_failed_on, root)
+        run(a_restart_gives_a_picture_another_id, root)
         try:
             with running_server(root, *FLAGS, "--vision", "on", env=ENV, metal=True) as server:
                 for test in (every_route_reads_pictures, more_than_64_pictures, refusals_are_those_of_cuda):

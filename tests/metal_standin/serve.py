@@ -4,7 +4,7 @@ only that server has, so those tests run unchanged on the Metal server's source.
 import os
 import sys
 
-CUDA_ONLY = {"--no-kv-pages": 1, "--batch": 2, "--prefix-kv-mb": 2, "--vision": 2}  # words each takes
+CUDA_ONLY = {"--no-kv-pages": 1, "--batch": 2, "--prefix-kv-mb": 2}  # words each takes
 args, given = [], sys.argv[1:]
 while given:
     words = CUDA_ONLY.get(given[0])

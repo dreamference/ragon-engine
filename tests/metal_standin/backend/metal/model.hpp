@@ -46,12 +46,13 @@ inline MacMemory read_mac_memory() {
 
 namespace ragon::metal {
 
+struct View {};
+
 struct Queue {
   void open() {}
+  View alloc(size_t) { return {}; }
   static inline size_t wire_refused_bytes = 0;
 };
-
-struct View {};
 
 class RowMasks {
  public:

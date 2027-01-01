@@ -4,17 +4,12 @@
 // template's placeholders and URL order on both routes, the room for the pictures of all requests, and the M-RoPE table
 // against get_rope_index's rule. No GPU and no model; the comparisons with production's own pixels need its image
 // (ragon-run --vision-check).
-// A server without a vision tower (Metal today) follows the no-image rule: an image in the current user turn is a 400 (a
+// A server without a vision tower (HIP, and a Mac with --vision off) follows the no-image rule: an image in the current user turn is a 400 (a
 // dropped image is a made-up answer); one in an earlier turn or a tool output becomes the placeholder text, so a session
-// that once held an image goes on. A build without the engine (RAGON_API_HOST_ONLY: Metal, or no CUDA compiler) has the
-// pictures' tests where the decoders' libraries are (RAGON_IMAGE_HOST), and never the M-RoPE table, which is the engine's.
+// that once held an image goes on.
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
-#if !defined(RAGON_API_HOST_ONLY) || defined(RAGON_IMAGE_HOST)
-#define RAGON_TEST_PICTURES
-#endif
-#ifdef RAGON_TEST_PICTURES
 #include <jpeglib.h>
 #include <png.h>
 #include <webp/decode.h>
@@ -26,7 +21,6 @@
 #endif
 #ifdef __APPLE__
 #include <libproc.h>
-#endif
 #endif
 
 #include <array>
@@ -46,10 +40,8 @@
 
 #include "serve/api.hpp"
 #include "core/picture_rope.hpp"
-#ifdef RAGON_TEST_PICTURES
 #include "serve/host_memory.hpp"
 #include "serve/image_input.hpp"
-#endif
 
 using json = nlohmann::ordered_json;
 using namespace ragon::serve;
@@ -167,7 +159,6 @@ void test_backend_without_vision(const char* backend) {
          "no-image build keeps a text-only agent turn's prompt");
 }
 
-#ifdef RAGON_TEST_PICTURES
 std::string b64(const std::string& bytes) {
   static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   std::string out;
@@ -1568,7 +1559,6 @@ void test_a_crowd_enters_and_leaves() {
   expect(whole_room_is_free(room), "the crowd gave the whole room back, once");
 }
 
-#endif  // RAGON_TEST_PICTURES
 
 void test_rope_rows() {
   // [a, b, <vs>, image 2 x 3 merged (6), <ve>, c, <vs>, image 4 x 1 (4), <ve>, d]: transformers' get_rope_index gives
@@ -1623,8 +1613,7 @@ void test_rope_rows() {
 
 }  // namespace
 
-int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
-#ifdef RAGON_TEST_PICTURES
+int main(int argc, char** argv) {
   // May start the program again with the same arguments, so it comes before they are read.
   expect(mac_returns_freed_blocks(argv), "macOS takes back what this program frees");
   if (argc == 2 && (std::strcmp(argv[1], "--decoder-controls") == 0 || std::strcmp(argv[1], "--decoders") == 0)) {
@@ -1636,7 +1625,6 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
     }
     return failures ? 1 : 0;
   }
-#endif
   if (argc != 1) {
     std::fprintf(stderr, "vision_input: unknown test selection\n");
     return 1;
@@ -1646,7 +1634,6 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
   return 1;
 #else
   for (const char* backend : {"HIP", "Metal"}) test_backend_without_vision(backend);
-#ifdef RAGON_TEST_PICTURES
   test_nvjpeg_takes();
   test_claimed_sizes();
   test_png_text();
@@ -1666,7 +1653,6 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
   test_pictures_of_all_requests();
   test_room_made_as_a_request_enters();
   test_a_crowd_enters_and_leaves();
-#endif
   test_rope_rows();
   std::printf(failures ? "VISION INPUT TESTS FAILED (%d)\n" : "all vision input tests passed\n", failures);
   return failures ? 1 : 0;

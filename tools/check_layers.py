@@ -54,6 +54,8 @@ LAYERS: dict[str, tuple[str, ...]] = {
         # The scheduler's policies live beside the server but decide scheduling and memory.
         "src/serve/admission.hpp", "src/serve/floor.hpp", "src/serve/kv_policy.hpp", "src/serve/pairing.hpp",
         "src/serve/step_trace.hpp", "src/serve/host_memory.hpp",
+        # What a Mac plans for pictures, and the rows its text model takes for one.
+        "src/backend/metal/pictures.hpp",
         # Where a joint prefill chunk ends and where a request starts (a resumed session or a fresh one).
         "src/core/joint_cut.hpp", "src/core/session_start.hpp", "src/core/checkpoint_plan.hpp",
         # The advisor engine's stage link and its stand-in stage (docs/stage-link.md).

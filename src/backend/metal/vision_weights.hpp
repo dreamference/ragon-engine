@@ -1,6 +1,7 @@
 // The check of the checkpoint's vision tower before a Mac reads pictures (specs/DREAMFERENCE_RAGON_ENGINE_VISION.md §20.1,
 // §20.9): from the shard headers alone, no weight is read and no buffer made. Host code, tested without a Mac.
-// The tower (vision.hpp) checks its weights with it, and only tests make one yet: ragon-serve on a Mac has no option that turns pictures on, and off it must not look at the tower.
+// A start with --vision on calls it before it plans its memory, and the tower (vision.hpp) before it reads; one with pictures
+// off does not look at the tower.
 #pragma once
 
 #include <cstddef>

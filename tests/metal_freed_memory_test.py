@@ -170,14 +170,11 @@ def a_stop_signal_still_saves(root):
         assert "saving the kept conversations" in log.read_text(), log.read_text()[-2000:]
 
 
-def serves_without_a_second_start(root, change):
-    """`change` is made to the program's file after the program was started and before it runs: it cannot start itself
-    again, says so in its log and serves as the version it is."""
-    program, log, port = root / "once", root / "once.log", free_port()
-    shutil.copy2(SERVER, program)
-    words = [str(program), *arguments(root, port)]
+def start_changed(words, env, log, change):
+    """The process id of a program started with its output in `log`, to which `change` is made after it was started and before it
+    runs: it cannot start itself again."""
     argv = (ctypes.c_char_p * (len(words) + 1))(*map(os.fsencode, words), None)
-    given = [os.fsencode(f"{k}={v}") for k, v in environment().items()]
+    given = [os.fsencode(f"{k}={v}") for k, v in env.items()]
     envp = (ctypes.c_char_p * (len(given) + 1))(*given, None)
     actions, attributes, pid = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_int()
     with open(log, "w") as out:
@@ -188,23 +185,32 @@ def serves_without_a_second_start(root, change):
         LIBC.posix_spawnattr_setflags(ctypes.byref(attributes), ctypes.c_short(0x80))  # POSIX_SPAWN_START_SUSPENDED
         error = LIBC.posix_spawn(ctypes.byref(pid), words[0].encode(), ctypes.byref(actions), ctypes.byref(attributes), argv, envp)
     assert error == 0, os.strerror(error)
+    change()
+    os.kill(pid.value, signal.SIGCONT)
+    return pid.value
+
+
+def serves_without_a_second_start(root, change):
+    """`change` is made to the program's file after the program was started and before it runs: it cannot start itself
+    again, says so in its log and serves as the version it is."""
+    program, log, port = root / "once", root / "once.log", free_port()
+    shutil.copy2(SERVER, program)
+    pid = start_changed([str(program), *arguments(root, port)], environment(), log, lambda: change(program))
     ended = []
 
     def running():
-        if not ended and os.waitpid(pid.value, os.WNOHANG)[0]:
+        if not ended and os.waitpid(pid, os.WNOHANG)[0]:
             ended.append(True)
         return not ended
     try:
-        change(program)
-        os.kill(pid.value, signal.SIGCONT)
         wait_ready(log, running)
         complete(port)
         assert "macOS may keep charging this server" in log.read_text(), log.read_text()
-        assert f"{SETTING}=0" not in started_with(pid.value)[1], "it was started again"
+        assert f"{SETTING}=0" not in started_with(pid)[1], "it was started again"
     finally:
         if running():
-            os.kill(pid.value, signal.SIGKILL)
-            os.waitpid(pid.value, 0)
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
         program.unlink()
 
 
