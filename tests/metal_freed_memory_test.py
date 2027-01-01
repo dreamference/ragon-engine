@@ -105,6 +105,29 @@ def complete(port, size=0, key=None):
     assert answer == tiny.walk(RECORDS, 3), answer
 
 
+def same_environment(got, want):
+    """`got`: the lines of a started process; `want`: the variables it should have. macOS adds its own __CF ones."""
+    lines = {f"{k}={v}" for k, v in want.items()}
+    extra = {v for v in set(got) ^ lines if not v.startswith("__CF")}
+    assert not extra and len(got) == len(set(got)), f"the environment differs in {extra}"
+
+
+def the_environment_check_names_variables_only(_root):
+    """Its message goes to a log, and the values are those of whoever runs the test."""
+    want = {"SAME": "v-same", "CHANGED": "v-old", "MISSING": "v-missing"}
+    same_environment(["__CF_X=v-cf", "SAME=v-same", "CHANGED=v-old", "MISSING=v-missing"], want)
+    for got, names in ((["SAME=v-same", "CHANGED=v-new", "ADDED=v-added"], ["ADDED", "CHANGED", "MISSING"]),
+                       (["SAME=v-same", "SAME=v-same", "CHANGED=v-old", "MISSING=v-missing"], ["SAME"])):
+        try:
+            same_environment(got, want)
+        except AssertionError as e:
+            message = str(e)
+        else:
+            raise AssertionError(f"no difference seen in {names}")
+        assert "v-" not in message, "the message shows a value"
+        assert all(n in message for n in names), message
+
+
 def gives_back_the_memory_of_large_requests(root):
     with serve(root) as (proc, port, _):
         complete(port)
@@ -129,9 +152,7 @@ def the_second_start_keeps_what_the_first_was_given(root):
         complete(port, key="a key")  # the process started here is the one that answers
         argv, got = started_with(proc.pid)
         assert argv == [str(SERVER), *arguments(".", port, "--served-model-name", name)], argv
-        want = {f"{k}={v}" for k, v in {**env, SETTING: "0"}.items()}
-        extra = {v for v in set(got) ^ want if not v.startswith("__CF")}
-        assert not extra and len(got) == len(set(got)), f"the environment differs in {extra}"
+        same_environment(got, {**env, SETTING: "0"})
         assert log.read_text().count("listening on") == 1, log.read_text()
         os.kill(proc.pid, signal.SIGHUP)
         time.sleep(0.2)
@@ -205,7 +226,7 @@ def main():
     failed = 0
     with tempfile.TemporaryDirectory() as folder:
         root = tiny.write_metal_models(Path(folder).resolve(), CONTEXT, tag=(ord("~"),))
-        for test in (gives_back_the_memory_of_large_requests, the_second_start_keeps_what_the_first_was_given,
+        for test in (the_environment_check_names_variables_only, gives_back_the_memory_of_large_requests, the_second_start_keeps_what_the_first_was_given,
                      a_stop_signal_still_saves, a_file_that_may_not_run_is_not_started, another_version_is_not_started):
             start = time.monotonic()
             try:
