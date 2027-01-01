@@ -19,6 +19,9 @@ from functools import partial
 from pathlib import Path
 from unittest import mock
 
+if sys.version_info < (3, 11):
+    sys.exit("advisor_pair_cli requires Python 3.11 or newer")
+
 import ports
 
 BINARY, KEYGEN, WINDOWS_BINARY = sys.argv[1:4]

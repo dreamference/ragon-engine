@@ -19,6 +19,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
+if sys.version_info < (3, 11):
+    sys.exit("metal_chat_fields_test requires Python 3.11 or newer")
+
 sys.path.insert(0, str(Path(__file__).resolve().parent / "server"))
 sys.dont_write_bytecode = True
 

@@ -115,6 +115,9 @@ def main() -> int:
     ap.add_argument("--draft", type=Path)
     args = ap.parse_args()
 
+    if args.metal and sys.version_info < (3, 11):
+        ap.exit(1, "metal_start_plan_native requires Python 3.11 or newer\n")
+
     if args.model is not None:
         run_case(args.server, args.model, args.draft, real_model=True)
     else:
