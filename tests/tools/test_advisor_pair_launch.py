@@ -137,6 +137,7 @@ class PairLaunchTest(unittest.TestCase):
             root = Path(directory)
             calls = root / "calls"
             config = root / "config.toml"
+            (root / "python3").symlink_to(sys.executable)
             ssh = root / "ssh"
             ssh.write_text(
                 '#!/bin/sh\nprintf "%s\\0" "$1" "$2" >> "$CALLS"\n'
