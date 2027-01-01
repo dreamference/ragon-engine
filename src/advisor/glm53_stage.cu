@@ -208,6 +208,7 @@ std::vector<Pick> Glm53StageModel::picks(uint32_t n) {
   if (n > uint32_t(draft_ + 1)) throw std::logic_error("glm53 stage: picks of more rows than a drafted batch");
   const auto* first = static_cast<const gpu::bf16*>(streams_) + size_t(last_n_ - n) * (row_bytes_ / 2);
   m_->head(first, int(n), logits_, nullptr);
+  check(gpu::last_error(), "head");  // a refused launch leaves the step before's logits, and their copy succeeds
   const size_t V = size_t(vocab_);
   check(gpu::memcpy_sync(host_logits_.data(), logits_, n * V * 4, gpu::kD2H), "logits");
   std::vector<Pick> p;
