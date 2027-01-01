@@ -1466,6 +1466,7 @@ void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const
       Snap& P = snap_buf(ck);
       snap_host(P);
       P.logits.clear();  // only the last row's logits are computed
+      P.saved = true;
       sh_observe(ids + cut, T - cut, pos0 + cut);
     }
   }
