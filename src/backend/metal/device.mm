@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -9,6 +10,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "backend/metal/memory_error.hpp"
@@ -153,7 +155,14 @@ void Queue::flush() {
 void Queue::abandon() {
   end_encoding();
   cb = nil;
-  for (id<MTLCommandBuffer> b : flushed) [b waitUntilCompleted];
+  for (id<MTLCommandBuffer> b : flushed) {
+    if ([b status] < MTLCommandBufferStatusCommitted) continue;  // its commit raised: Metal never took it, a wait would not end
+    try {
+      [b waitUntilCompleted];
+    } catch (...) {  // the caller is told of the first failure, not of this one, and the GPU may still be at work
+      while ([b status] < MTLCommandBufferStatusCompleted) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
   flushed.clear();
 }
 

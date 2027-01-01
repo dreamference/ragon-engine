@@ -112,8 +112,9 @@ struct Queue {
   // Ends the encoder, commits and waits; returns the GPU time of the buffer in seconds (with flushed buffers before
   // it: from the first one's start to the last one's end).
   double sync();
-  // After an exception: drops what is encoded and waits for what was committed, whatever its end, so that its buffers can be
-  // used again or go. For an owner that lives on (the vision tower); no other queue calls it.
+  // After an exception: drops what is encoded and what Metal did not take, and waits for what it took, whatever its
+  // end, so that its buffers can be used again or go; a wait that raises is not passed on. For an owner that lives on
+  // (the vision tower); no other queue calls it.
   void abandon();
   // Encodes a GPU copy of bytes from src to dst into the current command buffer (a blit pass between the compute
   // encoders, ordered with them; multiples of 4 bytes). Nothing runs before the next flush() or sync().
