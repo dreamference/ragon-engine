@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -442,7 +443,7 @@ int main() {
       const uint64_t memsize = uint64_t(gib) << 30;
       ctx = metal_default_context(memsize);
       p.per_session = per_session(ctx);
-      metal_plan_pictures(p, copied, ctx);
+      metal_plan_pictures(p, copied, ctx, true);
       Fake f({avail});
       return metal_start(p, memsize, avail, 0, metal_admit_reserve_mb(memsize), 0, f.io(), ctx, false, per_session, warning);
     };
@@ -481,10 +482,19 @@ int main() {
     q.weights = size_t(30) << 30, q.per_session = size_t(2) << 30;
     const uint64_t mac32 = 32ull << 30;
     check(metal_session_plan(q, mac32, 32768, 2, 0).empty() && q.session_count == 2, "no pictures, no reserve: unchecked");
-    metal_plan_pictures(q, 0, 32768);
+    metal_plan_pictures(q, 0, 32768, true);
     check(!metal_session_plan(q, mac32, 32768, 1, 0).empty(), "pictures, no reserve: a plan above the memory is refused");
     const long need = metal_need_mb(q, 1, 0);
     check(metal_session_plan(q, mac32, need, 2, 0).empty() && q.session_count == 1, "pictures, no reserve: what fits starts");
+    // Where macOS keeps what the decoders free, the room for them has no bound: no plan with pictures.
+    std::string refused;
+    const size_t total = q.total();
+    try {
+      metal_plan_pictures(q, 0, 32768, false);
+    } catch (const std::runtime_error& e) {
+      refused = e.what();
+    }
+    check(refused.find("macOS keeps the memory") != std::string::npos && q.total() == total, "pictures, freed memory kept: refused");
     p.vision = p.picture_patches = 0;
   }
 

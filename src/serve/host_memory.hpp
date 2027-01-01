@@ -12,6 +12,7 @@
 #include <fstream>
 #include <functional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -51,6 +52,14 @@ long host_total_mb();
 // unified-memory box takes as well; on macOS level_available_mb of the kernel's level. -1 when it cannot be read
 // (src/serve/host_memory.cpp), and then nothing is judged.
 long host_available_mb();
+
+// Whether macOS takes back what this program frees, which a program that decodes pictures on a Mac needs: called first in
+// main, before any thread. By default the allocator keeps large freed blocks without a limit, and macOS goes on charging them: 1,766
+// MiB for a picture whose decoding never held more than 1,162, 24 GiB after 24 blocks of growing size. No call gives them
+// back (malloc_zone_pressure_relief does nothing); only MallocLargeCache=0 in the environment a program starts with does,
+// so this starts the program again with it, once. Apple does not document that setting, so the answer is measured on a
+// block of 64 MiB. Always true on other systems.
+bool mac_returns_freed_blocks(char** argv);
 
 inline std::string gb(size_t bytes) {
   char b[32];
@@ -130,8 +139,12 @@ inline size_t metal_picture_patches(int context) { return size_t(context) * kIma
 // Adds pictures to a Mac's plan, for a start that reads them. `copied`: the tower's weights that cannot be read in place, as
 // far as their headers tell (metal::check_vision_weights); the others are in p.weights, which is the size of the checkpoint's files. The patches of
 // all requests share one room as large as one context (serve/image_input.hpp, ImageRoom), so it does not grow with the
-// sessions. No start calls this yet: ragon-serve on a Mac has no option that turns pictures on, and only tests do.
-inline void metal_plan_pictures(MemoryPlan& p, size_t copied, int context) {
+// sessions. `freed_returned`: mac_returns_freed_blocks; without it no room holds, and this throws. No start calls this yet:
+// ragon-serve on a Mac has no option that turns pictures on, and only tests do.
+inline void metal_plan_pictures(MemoryPlan& p, size_t copied, int context, bool freed_returned) {
+  if (!freed_returned)
+    throw std::runtime_error("pictures are not read: macOS keeps the memory their decoding frees charged to this server "
+                             "(MallocLargeCache=0 has no effect), so its memory plan would not hold");
   p.vision = copied + kPictureTowerBytes + kPictureRowsBytes + kPictureDecodeBytes;
   p.picture_patches = metal_picture_patches(context);
 }

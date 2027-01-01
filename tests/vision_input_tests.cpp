@@ -1337,7 +1337,10 @@ void test_rope_rows() {
 
 }  // namespace
 
-int main() {
+int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
+#ifdef RAGON_TEST_PICTURES
+  expect(mac_returns_freed_blocks(argv), "macOS takes back what this program frees");  // may start the program again
+#endif
   for (const char* backend : {"HIP", "Metal"}) test_backend_without_vision(backend);
 #ifdef RAGON_TEST_PICTURES
   test_nvjpeg_takes();

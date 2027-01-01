@@ -7,7 +7,12 @@
 #include <unistd.h>
 #endif
 #ifdef __APPLE__
+#include <libproc.h>
+#include <mach-o/dyld.h>
 #include <sys/sysctl.h>
+
+#include <cstdlib>
+#include <cstring>
 #endif
 
 #include "serve/host_memory.hpp"
@@ -43,6 +48,33 @@ long host_total_mb() {
 #else
   const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
   return pages > 0 && page > 0 ? static_cast<long>((size_t(pages) * size_t(page)) >> 20) : -1;
+#endif
+}
+
+bool mac_returns_freed_blocks([[maybe_unused]] char** argv) {
+#ifdef __APPLE__
+  constexpr const char* kCache = "MallocLargeCache";
+  if (const char* v = std::getenv(kCache); !v || std::strcmp(v, "0") != 0) {
+    char exe[4096];
+    uint32_t n = sizeof exe;
+    // execv returns only when it failed; the measurement below then says what holds.
+    if (_NSGetExecutablePath(exe, &n) == 0 && setenv(kCache, "0", 1) == 0) execv(exe, argv);
+  }
+  const auto charged = [] {
+    rusage_info_v4 r{};
+    return proc_pid_rusage(getpid(), RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t*>(&r)) == 0 ? r.ri_phys_footprint : 0;
+  };
+  constexpr size_t kBlock = size_t(64) << 20;
+  const uint64_t before = charged();
+  auto* block = static_cast<volatile char*>(std::malloc(kBlock));
+  if (!block) return false;
+  for (size_t i = 0; i < kBlock; i += 4096) block[i] = 1;
+  const uint64_t held = charged();
+  std::free(const_cast<char*>(block));
+  const uint64_t after = charged();
+  return before && after && held >= before + kBlock / 2 && after < before + kBlock / 2;
+#else
+  return true;
 #endif
 }
 
