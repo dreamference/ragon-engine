@@ -8,6 +8,7 @@
 // with a sum of rounded values, which can be far smaller than they are, the step is theirs: 0.04 (|reference| + 1), a step
 // of values up to 8.
 #include <libproc.h>
+#include <objc/runtime.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -16,7 +17,9 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <new>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "backend/metal/vision.hpp"
@@ -227,6 +230,25 @@ void test_activations(Queue& q) {
     std::snprintf(line, sizeof line, "GELU by %s of every BF16 value: relative error %.5f at %g (at most 0.01)",
                   act == Act::gelu_erf ? "erf" : "tanh", worst, at);
     check(worst <= 0.01, line);
+  }
+  // What is not finite, as a bias over zeros: the class of value that the CUDA kernel's formula gives (core/vision.cu).
+  const float odd[] = {-INFINITY, INFINITY, NAN};
+  Row b(64, 0);
+  for (size_t i = 0; i < 3; ++i) b[i] = ref::bf16(odd[i]);
+  const vision_kernels::Linear biased{upload(q, Row(64 * 64, 0)), upload(q, b), 64, 64};
+  const View zeros = q.alloc(64 * 64 * 2);
+  for (const Act act : {Act::gelu_tanh, Act::gelu_erf}) {
+    vision_kernels::linear(q, zeros, 1, biased, out, act);
+    q.sync();
+    for (size_t i = 0; i < 3; ++i) {
+      const volatile float x = odd[i];  // computed here, not by the compiler
+      const float want = 0.5f * x * (1 + (act == Act::gelu_erf ? std::erf(x * 0.7071067811865476f)
+                                                               : std::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x))));
+      const float got = float(ref::f32(out.host<uint16_t>()[i]));
+      check(std::isnan(want) ? std::isnan(got) : got == want,
+            std::string("GELU by ") + (act == Act::gelu_erf ? "erf" : "tanh") + " of " + std::to_string(odd[i]) + ": " +
+                std::to_string(got) + ", CUDA's formula " + std::to_string(want));
+    }
   }
 }
 
@@ -469,6 +491,132 @@ void test_largest(const std::string& dir) {
   check(why.find("of what was admitted") != std::string::npos, "a page less than it takes: refused, " + why);
 }
 
+// ---- what Metal refuses, and what fails after work was submitted ----
+
+// Another implementation of an Objective-C method while it lives: Metal's own objects then refuse on demand.
+class Swap {
+ public:
+  Swap(Class c, SEL name, id block) : method_(class_getInstanceMethod(c, name)), fake_(imp_implementationWithBlock(block)) {
+    before = method_setImplementation(method_, fake_);
+  }
+  ~Swap() {
+    method_setImplementation(method_, before);
+    imp_removeBlock(fake_);
+  }
+  Swap(const Swap&) = delete;
+  Swap& operator=(const Swap&) = delete;
+  IMP before = nullptr;
+
+ private:
+  Method method_;
+  IMP fake_;
+};
+
+enum class Fault { none, no_memory, no_buffer, no_encoder, failed };
+
+// Fails a whole picture at its first command buffer, at its second, and so on to the last. The buffer before that one is
+// held on the GPU for 50 ms, so that work nobody waited for is still unfinished when the error arrives.
+void test_faults(const std::string& dir, const std::vector<std::pair<Fault, const char*>>& faults) {
+  const int side = 184;  // attention in 2 parts, the MLP in 5 and the merger in 2
+  const Row large = pixels(size_t(side) * side, 61), small_one = pixels(140, 62);
+  Queue caller;
+  caller.open();
+  const View out = caller.alloc(size_t(side) * side / 4 * 320 * 2), rows = caller.alloc(64 * 320 * 2);
+  VisionTower tower(dir, {.max_patches = side * side, .config = small()});
+  const auto picture = [&] {
+    std::memset(rows.host<char>(), 0x7f, 64 * 320 * 2);
+    tower.forward(small_one.data(), 10, 14, rows);
+    return Row(rows.host<uint16_t>(), rows.host<uint16_t>() + 35 * 320);
+  };
+  const Row alone = picture();
+
+  __block Fault fault = Fault::none;
+  __block int point = 0, made = 0, encoders = 0;
+  __block std::vector<id<MTLCommandBuffer>> committed;
+  __block std::vector<std::thread> releases;
+  __block uint64_t held = 0;
+  id<MTLSharedEvent> event = [caller.dev newSharedEvent];
+  id<MTLCommandBuffer> any = [caller.q commandBuffer];
+  const Class queue_class = object_getClass(caller.q), buffer_class = object_getClass(any);
+  const SEL make = @selector(commandBuffer), encode = @selector(computeCommandEncoderWithDispatchType:), commit = @selector(commit),
+            status = @selector(status), error = @selector(error);
+  __block IMP make_ = nullptr, encode_ = nullptr, commit_ = nullptr, status_ = nullptr, error_ = nullptr;
+  const auto victim = ^bool(id b) {
+    return fault == Fault::failed && committed.size() >= size_t(point) && committed[size_t(point) - 1] == b;
+  };
+  const Swap s1(queue_class, make, ^id(id self) {
+    ++made;
+    if (made == point && fault == Fault::no_memory) throw std::bad_alloc();
+    if (made == point && fault == Fault::no_buffer) return nil;
+    return reinterpret_cast<id (*)(id, SEL)>(make_)(self, make);
+  });
+  make_ = s1.before;
+  const Swap s2(buffer_class, encode, ^id(id self, MTLDispatchType type) {
+    if (++encoders == point && fault == Fault::no_encoder) return nil;
+    return reinterpret_cast<id (*)(id, SEL, MTLDispatchType)>(encode_)(self, encode, type);
+  });
+  encode_ = s2.before;
+  const Swap s3(buffer_class, commit, ^void(id self) {
+    committed.push_back(self);
+    if (fault != Fault::none && committed.size() + 1 == size_t(point)) {
+      const uint64_t value = ++held;
+      [self encodeWaitForEvent:event value:value];
+      releases.emplace_back([event, value] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        event.signaledValue = value;
+      });
+    }
+    reinterpret_cast<void (*)(id, SEL)>(commit_)(self, commit);
+  });
+  commit_ = s3.before;
+  const Swap s4(buffer_class, status, ^MTLCommandBufferStatus(id self) {
+    if (victim(self)) return MTLCommandBufferStatusError;
+    return reinterpret_cast<MTLCommandBufferStatus (*)(id, SEL)>(status_)(self, status);
+  });
+  status_ = s4.before;
+  const Swap s5(buffer_class, error, ^NSError*(id self) {
+    if (victim(self)) return [NSError errorWithDomain:@"test" code:1 userInfo:@{NSLocalizedDescriptionKey : @"made to fail"}];
+    return reinterpret_cast<NSError* (*)(id, SEL)>(error_)(self, error);
+  });
+  error_ = s5.before;
+
+  tower.forward(large.data(), side, side, out);
+  const int buffers = made;
+  check(buffers == 1 + 3 * (2 + 5) + 2 && committed.size() == size_t(buffers) && encoders == buffers,
+        "a picture of 184 x 184 takes " + std::to_string(buffers) + " command buffers of one encoder");
+  for (const auto& [kind, text] : faults) {
+    int reported = 0, finished = 0, right = 0;
+    for (point = 1; point <= buffers; ++point) {
+      @autoreleasepool {
+        made = encoders = 0;
+        committed.clear();
+        fault = kind;
+        const std::string why = refusal([&] { tower.forward(large.data(), side, side, out); });
+        fault = Fault::none;
+        reported += why.find(text) != std::string::npos;
+        bool all = true;
+        for (id<MTLCommandBuffer> b : committed) all &= [b status] == MTLCommandBufferStatusCompleted;
+        finished += all;
+        right += picture() == alone;
+        for (std::thread& t : releases) t.join();
+        releases.clear();
+      }
+    }
+    const std::string name = std::string("a picture that ends with \"") + text + "\" at any of its " + std::to_string(buffers) + " buffers: ";
+    check(reported == buffers, name + "the caller gets the error, " + std::to_string(reported) + " times");
+    check(finished == buffers, name + "all that was submitted has finished by then, " + std::to_string(finished) + " times");
+    check(right == buffers, name + "the next picture has the right bits, " + std::to_string(right) + " times");
+  }
+}
+
+void test_no_queue(const std::string& dir) {
+  Queue q;
+  q.open();
+  const Swap none(object_getClass(q.dev), @selector(newCommandQueue), ^id(id) { return nil; });
+  const std::string why = refusal([&] { VisionTower t(dir, {.max_patches = 256, .config = small()}); });
+  check(why.find("no command queue") != std::string::npos, "Metal gives no command queue: no tower, " + why);
+}
+
 }  // namespace
 
 int main() {
@@ -490,6 +638,9 @@ int main() {
   test_blocks(dir);
   test_weights(dir);
   test_largest(wide);
+  test_no_queue(dir);
+  test_faults(dir, {{Fault::no_memory, std::bad_alloc().what()}, {Fault::no_buffer, "no command buffer"}, {Fault::no_encoder, "no encoder"}});
+  test_faults(dir, {{Fault::failed, "command buffer: made to fail"}});
   std::filesystem::remove_all(dir);
   std::filesystem::remove_all(wide);
   std::printf("metal_vision: %d checks, %d failed\n", checks, failures);
