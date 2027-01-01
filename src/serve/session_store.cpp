@@ -19,6 +19,8 @@
 #include <set>
 #include <thread>
 
+#include "core/prompt_image.hpp"
+
 #if defined(__ARM_FEATURE_CRC32)
 #include <arm_acle.h>
 #endif
@@ -107,6 +109,12 @@ uint64_t total(const std::vector<IoSpan>& v) {
 }
 
 // Jobs 0..n-1 on up to `threads` threads; the first failure's reason, or "".
+// A picture's id counts the pictures of one process: after a restart the same id may be another picture. The state after
+// such an id, and every state after that one, is therefore never kept on the drive.
+bool holds_picture(const uint32_t* ids, size_t n) {
+  return std::any_of(ids, ids + n, [](uint32_t id) { return id >= uint32_t(kImageTokenBase); });
+}
+
 std::string run_jobs(int n, int threads, const std::function<std::string(int)>& job) {
   std::atomic<int> next{0};
   std::mutex mu;
@@ -261,6 +269,7 @@ bool SessionStore::read_meta(const std::string& file, Rec& r, std::string& why) 
   r.scope = h.scope;
   r.ids.resize(h.pos);
   std::memcpy(r.ids.data(), m.data(), h.pos * 4);
+  if (holds_picture(r.ids.data(), r.ids.size())) return why = "it holds a picture's id", false;
   r.blocks.clear();
   for (uint32_t b = 0; b < h.nblocks; ++b) {
     const char* p = reinterpret_cast<const char*>(m.data()) + h.pos * 4 + uint64_t(b) * 64;
@@ -386,6 +395,7 @@ bool SessionStore::has(const uint32_t* ids, size_t n, uint64_t scope) const {
 
 std::string SessionStore::save(const uint32_t* ids, size_t n, uint64_t scope, const StoreIo& io, Stats* st) {
   const double t0 = now_s();
+  if (holds_picture(ids, n)) return "it holds a picture, whose id is only this run's";
   if (has(ids, n, scope)) return "";
   if (total(io.state) != o_.state_bytes) return "the state is not the store's size";
   const size_t BR = o_.block_rows, nb = n / BR, tail = n - nb * BR;

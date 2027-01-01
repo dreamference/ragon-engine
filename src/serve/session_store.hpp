@@ -76,7 +76,8 @@ class SessionStore {
   // The longest record of the share scope whose ids are the head of ids, at least min_pos long.
   Found find(const std::vector<uint32_t>& ids, uint64_t scope, size_t min_pos) const;
   bool has(const uint32_t* ids, size_t n, uint64_t scope) const;
-  // Saves ids[0, n) with the bytes io names; "" or why it was not saved (the store unchanged but for GC).
+  // Saves ids[0, n) with the bytes io names; "" or why it was not saved (the store unchanged but for GC). Ids that hold a
+  // picture (core/prompt_image.hpp) are refused before anything is written, and a record with one is removed at a start.
   std::string save(const uint32_t* ids, size_t n, uint64_t scope, const StoreIo& io, Stats* st = nullptr);
   // Reads record name into io after checking it against ids (the prompt, at least the record's length); "" or why
   // it was refused (then the record is deleted; io's bytes are undefined).

@@ -103,6 +103,7 @@ LAYERS: dict[str, tuple[str, ...]] = {
     ),
     PLATFORM: (
         "src/backend/",
+        "src/core/prompt_image.hpp",  # A picture's id and grid: the servers, the engine and both backends' models read them.
     ),
 }
 ALLOWED = {layer: {layer, PLATFORM} | ({ORDER[i + 1]} if i + 1 < len(ORDER) else set())

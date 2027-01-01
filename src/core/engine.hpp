@@ -41,6 +41,7 @@
 #include "core/model.hpp"
 #include "core/prefix_kv.hpp"
 #include "core/prefill_stop.hpp"
+#include "core/prompt_image.hpp"
 #include "core/session_slots.hpp"
 #include "core/sampling.hpp"
 #include "core/tree.hpp"
@@ -48,10 +49,6 @@
 
 namespace ragon {
 
-// Images (specs/DREAMFERENCE_RAGON_ENGINE_VISION.md §20.3, §20.7): a prompt holds an image as `tokens()` copies of the
-// image's id, an id at or above kImageTokenBase that the server's registry gives each distinct image, so every prefix
-// match tells two images apart. The engine never looks such an id up in the vocabulary.
-constexpr int kImageTokenBase = 1000000;
 struct PromptImage {
   int token = 0;              // the image's id in the prompt
   int grid_h = 0, grid_w = 0; // the patch grid (both even)

@@ -315,3 +315,4 @@
 /tests/glm53_picks_tests.cpp @dreamference/engine
 /runs/4996.sh @dreamference/engine
 /runs/5058.sh @dreamference/engine
+/src/core/prompt_image.hpp @dreamference/engine
