@@ -1,4 +1,5 @@
-"""ragon-run writes the tokens the server writes. Run with RAGON_SERVE_BIN and RAGON_RUN_BIN naming the built programs."""
+"""ragon-run writes the tokens the server writes. Run with RAGON_SERVE_BIN and RAGON_RUN_BIN naming
+the built programs."""
 
 import json
 import os
@@ -8,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from tiny_http import ids_of
-from tiny_recall import cycle, prompt, walk, write_drafter, write_target
+from tiny_recall import EOS, cycle, prompt, walk, write_drafter, write_target
 from tiny_serve import serve
 from tiny_server import CLEAN_ENV
 
@@ -51,5 +52,6 @@ def test_ragon_run_writes_the_servers_tokens(target, served, reason, drafts):
                            "1024", "--ids", ",".join(map(str, ids)), "--max-tokens", str(TOKENS), "--ids-out", *draft],
                           env=CLEAN_ENV, capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr[-2000:]
-    assert [int(token) for token in done.stdout.split(",")] == answer
+    end = [EOS] if reason == "stop" else []  # ragon-run also writes the token that ended the answer
+    assert [int(token) for token in done.stdout.split(",")] == answer + end
     assert ("spec: " in done.stderr) == drafts, done.stderr[-2000:]

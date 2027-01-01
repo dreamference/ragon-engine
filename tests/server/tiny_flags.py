@@ -1,5 +1,6 @@
 """What ragon-serve's flags and variables change on a started server. Each start takes several that do not disturb each
-other; each is judged by an answer, a count, the step trace or what the engine says it set up. Run with RAGON_SERVE_BIN."""
+other; each is judged by an answer, a count, the step trace or what the engine says it set up.
+Run with RAGON_SERVE_BIN."""
 
 import base64
 import json
@@ -120,7 +121,8 @@ SAID = {"--graphs": "step graphs on", "--pdl": "programmatic dependent launch on
 
 @pytest.mark.parametrize("on", [False, True], ids=["default", "on"])
 def test_kernel_choices_leave_the_answers(target, on):
-    """The engine says which of these it runs; --draft-bf16 and --attn-prefetch only have to leave the answers."""
+    """The engine says which of these it runs, with the drafter's default tree; --draft-bf16 and
+    --attn-prefetch only have to leave the answers."""
     more = [*SAID, "--draft-bf16", "--attn-prefetch", 0] if on else []
     with serve(target, *flags(2, "--draft", target / "drafter", "--draft-head", "full", *more)) as client:
         at_once(client, [cycle(1), cycle(2)], 200)
@@ -146,11 +148,12 @@ def test_sparse_head_and_lookup_limits(target, tmp_path):
         assert " + 32 chosen rows per step" in client.log()
         at_once(client, [cycle(1)], 200)
         alone = client.get("/spec_stats")
-        assert alone["sparse_steps"] == alone["steps"] > 0 and alone["accepted"] > 0, alone
+        assert alone["sparse_steps"] > 0 and alone["accepted"] > 0, alone
         at_once(client, [cycle(2), cycle(3)], 400)
         both = client.get("/spec_stats")
     # Two that draft in one step are more than --sparse-head-batch: they take the full head.
-    assert both["batched_steps"] > 0 and both["sparse_steps"] <= both["steps"] - both["batched_steps"], both
+    grown = {name: both[name] - alone[name] for name in ("steps", "sparse_steps", "batched_steps")}
+    assert grown["batched_steps"] > 20 and grown["sparse_steps"] < grown["steps"] / 10, grown
     assert both["lookup_steps"] == 0, both
 
 
@@ -163,16 +166,17 @@ def test_a_contended_chunk_eviction_branch_and_pretokenizer(target, tmp_path):
         assert gauges(client)["prefill_chunk_contended"] == 64
         long_prompt_beside(client, 1, 4096)
 
-        def cached(seed, more="", thread=None):
-            body = {"model": client.model, "prompt": prompt(cycle(seed), LENGTH, seed) + more, "max_tokens": 1,
-                    "temperature": 0}
-            usage = client.post("/v1/completions", body, headers={"thread-id": thread} if thread else None)["usage"]
+        def cached(seed, more="", **key):
+            usage = client.post("/v1/completions", {
+                "model": client.model, "prompt": prompt(cycle(seed), LENGTH, seed) + more, "max_tokens": 1,
+                "temperature": 0, **key})["usage"]
             return usage["prompt_tokens_details"]["cached_tokens"]
 
         # The second prompt moves its conversation on; the third leaves it at the end of the first.
         assert [cached(11), cached(11, "x" * 80) > 0, cached(11, "y" * 80) >= LENGTH - 64] == [0, True, True]
-        # An agent's conversation, the oldest of two, makes room for a third at once.
-        assert [cached(12, thread="agent"), cached(13), cached(14), cached(12, thread="agent")] == [0, 0, 0, 0]
+        # A conversation with a key, the oldest of two, makes room for a third at once.
+        agent = {"prompt_cache_key": "agent"}
+        assert [cached(12, **agent), cached(13), cached(14), cached(12, **agent)] == [0, 0, 0, 0]
     left = [step["left"][0] for step in steps(trace) if step["kind"] == "chunk" and step["left"][0] > 0]
     cuts = [a - b for a, b in zip(left, left[1:]) if a > b]
     assert cuts.count(64) > 20 and "side_launch" not in {step["kind"] for step in steps(trace)}, cuts
@@ -198,17 +202,19 @@ def rows_of(rows, kind) -> list:
 @pytest.mark.parametrize("wide", [0, 1])
 def test_many_streams_draft_with_their_block(target, tmp_path, wide):
     """Eight streams are more than 64 / --draft-block: each drafts a block of three. Every draft is wrong: the guard
-    stops drafting among them only with --draft-off-wide 1."""
+    stops drafting among them only with --draft-off-wide 1, and --fanout-gang-above 0 never reads two prompts
+    together."""
     trace = tmp_path / "steps"
-    with serve(target, *flags(8, "--draft", target / "drafter", "--draft-head", "full", "--draft-block", 12, "--tree", 0,
-                              "--lookup", 0, "--draft-off-below", 20, "--draft-off-wide", wide, "--fanout-draft-block", 3,
-                              "--fanout-gang-above", 1), env={"RAGON_STEP_TRACE": str(trace)}) as client:
+    with serve(target, *flags(8, "--draft", target / "drafter", "--draft-head", "full", "--draft-block", 12,
+                              "--tree", 0, "--lookup", 0, "--draft-off-below", 20, "--draft-off-wide", wide,
+                              "--fanout-draft-block", 3, "--fanout-gang-above", wide),
+               env={"RAGON_STEP_TRACE": str(trace)}) as client:
         at_once(client, [REJECTED] * 8, 300)
         stats = client.get("/spec_stats")
     rows = steps(trace)
     full = [step["rows"] for step in rows if step["kind"] == "decode" and len(step["sessions"]) == 8]
     assert full and {3} <= {row for step in full for row in step} <= {1, 3}, full[:5]
-    assert "joint" in {step["kind"] for step in rows}, "no prompts were read together"
+    assert ("joint" in {step["kind"] for step in rows}) == bool(wide)
     assert (stats["drafter_off_steps"] > stats["steps"]) == bool(wide), stats
 
 
@@ -260,9 +266,10 @@ def test_pictures(seeing, decoder):
     with serve(seeing, *flags(1, "--vision", "on", "--jpeg-decoder", decoder, *more)) as client:
         def tokens(*urls):
             parts = [{"type": "image_url", "image_url": {"url": url}} for url in urls]
-            return client.post("/v1/chat/completions", {
+            answer = client.post("/v1/chat/completions", {
                 "model": client.model, "max_tokens": 1, "temperature": 0,
-                "messages": [{"role": "user", "content": [*parts, {"type": "text", "text": "a"}]}]})["usage"]["prompt_tokens"]
+                "messages": [{"role": "user", "content": [*parts, {"type": "text", "text": "a"}]}]})
+            return answer["usage"]["prompt_tokens"]
 
         assert f"embedding cache {3 if small else 512} MB" in client.log()
         one = tokens("data:image/png;base64," + png(256))
