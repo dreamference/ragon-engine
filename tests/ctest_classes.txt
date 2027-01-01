@@ -265,6 +265,7 @@ host memory_guard
 gpu memset_order
 gpu metal_chat_fields metal
 host metal_chat_fields_standin
+host metal_dropped_tools_standin
 host metal_reopen
 host metal_request_span
 host metal_parity
@@ -317,6 +318,7 @@ host ragon-packed-half-tests-long
 host request_span
 host request_span_temp_dir
 host responses_completed_call
+host responses_dropped_tools
 host responses_length_cut
 host responses_unfinished_call
 host run_5336
@@ -350,6 +352,7 @@ gpu tiny_chat_fields
 gpu tiny_context_limit
 gpu tiny_drafter
 gpu tiny_drafter_routes
+gpu tiny_dropped_tools
 gpu tiny_fairness
 gpu tiny_flags
 gpu tiny_http

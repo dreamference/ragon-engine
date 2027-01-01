@@ -105,6 +105,8 @@ function(add_request_span_test)
     add_test(NAME responses_length_cut COMMAND ragon-request-span-tests length)
     add_test(NAME responses_completed_call COMMAND ragon-request-span-tests stop)
     add_test(NAME responses_unfinished_call COMMAND ragon-request-span-tests unfinished)
+    add_test(NAME responses_dropped_tools COMMAND ragon-request-span-tests dropped)
+    set_tests_properties(responses_dropped_tools PROPERTIES WILL_FAIL TRUE)  # bug #5308
     # The test holds the sender's lock.
     target_link_options(ragon-request-span-tests PRIVATE -Wl,--wrap=pthread_mutex_trylock,--wrap=pthread_mutex_lock,--wrap=pthread_mutex_unlock)
     # Its folder cannot be written: one line with the path and the reason.
@@ -933,7 +935,7 @@ if(TARGET ragon-serve)
   # Each file starts the built server on a generated checkpoint. None is gated on a build option: a server built
   # without RAGON_GRAMMAR fails tiny_structured. One at a time: they share the GPU, and tiny_memory_gate moves the
   # host's available memory.
-  foreach(t tiny_chat tiny_chat_fields tiny_structured tiny_context_limit tiny_sessions tiny_memory_gate tiny_request_span
+  foreach(t tiny_chat tiny_chat_fields tiny_dropped_tools tiny_structured tiny_context_limit tiny_sessions tiny_memory_gate tiny_request_span
             tiny_http tiny_fairness tiny_prefix_store tiny_kv_fp8 tiny_paged_flat tiny_beside)
     add_test(NAME ${t} COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
              ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/${t}.py)

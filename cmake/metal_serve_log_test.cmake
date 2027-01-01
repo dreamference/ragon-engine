@@ -40,6 +40,11 @@ add_test(NAME metal_chat_fields_standin COMMAND ${CMAKE_COMMAND} -E env
          ${Python3_EXECUTABLE} -m pytest -q -p no:cacheprovider ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_chat_fields.py
          -k "not test_thinking_budget_then_a_grammar")
 set_tests_properties(metal_chat_fields_standin PROPERTIES TIMEOUT 120)
+add_test(NAME metal_dropped_tools_standin COMMAND ${CMAKE_COMMAND} -E env
+         RAGON_SERVE_BIN=${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_standin/serve.py
+         METAL_STANDIN_BIN=$<TARGET_FILE:ragon-metal-serve-standin>
+         ${Python3_EXECUTABLE} -m pytest -q -p no:cacheprovider ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_dropped_tools.py)
+set_tests_properties(metal_dropped_tools_standin PROPERTIES TIMEOUT 120)
 add_test(NAME metal_admit_reserve COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_admit_reserve_test.py
          $<TARGET_FILE:ragon-metal-serve-standin>)
 add_test(NAME metal_start_plan COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_start_plan_test.py

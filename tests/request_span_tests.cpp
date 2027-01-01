@@ -484,6 +484,44 @@ class ResponsesRoute {
 
 namespace {
 
+// A tool group of Codex and a hosted tool, twice: the model is offered neither, and the log names each once.
+int test_responses_dropped_tools() {
+  std::FILE* log = std::tmpfile();
+  int sockets[2];
+  const int kept = ::dup(STDERR_FILENO);
+  if (!log || kept < 0 || ::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0)
+    throw std::system_error(errno, std::generic_category(), "the test's log and sockets");
+  std::fflush(stderr);
+  ::dup2(::fileno(log), STDERR_FILENO);
+  {
+    folly::EventBase event_base;
+    proxygen::Connection connection(sockets[0]);
+    for (int i = 0; i < 2; ++i) {
+      proxygen::ResponseHandler downstream(&connection, true);
+      auto ex = std::make_shared<Exchange>();
+      ex->downstream = &downstream;
+      ex->evb = &event_base;
+      const std::string body = R"({"model":"fixture","input":"test","tools":[{"type":"web_search"},{"type":"namespace",
+        "name":"multi_agent","tools":[{"type":"function","name":"spawn_agent"}]}]})";
+      ragon::serve::ResponsesRoute(ex, body, "stop").generate_responses();
+      while (event_base.run_one(std::chrono::milliseconds(0))) {}
+      if (!downstream.eom_sent()) std::abort();
+      event_base.clear();
+    }
+  }
+  std::fflush(stderr);
+  ::dup2(kept, STDERR_FILENO);
+  ::close(kept);
+  ::close(sockets[1]);
+  std::rewind(log);
+  std::string said;
+  for (int c; (c = std::fgetc(log)) != EOF;) said += char(c);
+  std::fclose(log);
+  check(said == "responses: tools of these types are not offered to the model: \"namespace\", \"web_search\" (each is "
+                "named once)\n", "the log names the tools the model is not offered once: " + said);
+  return failures ? 1 : 0;
+}
+
 int test_responses_finish(const std::string& finish) {
   int sockets[2];
   if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0)
@@ -1182,6 +1220,7 @@ int main(int argc, char** argv) {
   if (std::string_view(argv[1]) == "length" || std::string_view(argv[1]) == "stop" ||
       std::string_view(argv[1]) == "unfinished")
     return test_responses_finish(argv[1]);
+  if (std::string_view(argv[1]) == "dropped") return test_responses_dropped_tools();
   if (std::string(argv[1]) == "--picture-history") {
     test_picture_history();
     test_picture_replay();
