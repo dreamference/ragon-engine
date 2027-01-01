@@ -45,6 +45,8 @@ gpu glm53_admission
 host glm53_audit_dsa
 host glm53_chat_template
 host glm53_config
+host glm53_picks_clean
+host glm53_picks_refused
 host glm53_draft_ckpt
 gpu glm53_dsa
 host glm53_fixtures

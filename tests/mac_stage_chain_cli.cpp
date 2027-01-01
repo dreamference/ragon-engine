@@ -8,6 +8,7 @@
 
 #include "advisor/mac_stage_chain.hpp"
 #include "advisor/pair_run.hpp"
+#include "load_gate.hpp"
 #include "mac_stage_tiny.hpp"
 #include "tokenizer/chat_prompt.hpp"
 
@@ -74,6 +75,7 @@ int main(int argc, char** argv) {
     if (args[i] == "--ckpt") dir = args[i + 1];
   return mac::chain_command(args, memory(std::getenv("RAGON_ADVISOR_MAC_CHAIN")),
                             [&](const auto& messages) {
+                              load_gate();
                               if (pause_load) {
                                 std::cerr << "fixture entered loader" << std::endl;
                                 std::string release;

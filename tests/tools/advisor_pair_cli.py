@@ -768,23 +768,39 @@ class StageCli(unittest.TestCase):
         )
 
     def test_middle_stage_restart(self):
+        self.check_stage_restart(3)
+
+    def test_pair_accepts_its_restarted_half_within_the_wait(self):
+        self.check_stage_restart(2)
+
+    def check_stage_restart(self, stages):
         # The first middle stage stops for good in the middle of the second answer: it runs whenever the stage is killed.
         count = 40
-        launch = self.launcher(self.stores(3, "full"), [1, 3], max_new=count, up_wait=20)
-        last = launch(2, switches=CHAIN_ON)
-        self.listening(last)
-        driver = launch(0, switches=CHAIN_ON)  # before the middle stage: it finds both through the same door
+        switches = CHAIN_ON if stages == 3 else OFF
+        launch = self.launcher(self.stores(stages, "full"), [1, 3] if stages == 3 else [2],
+                               shared=stages == 3, max_new=count, up_wait=20 if stages == 3 else 6)
+        if stages == 3:
+            last = launch(2, switches=switches)
+            self.assertIn("stage 2 listening on port", self.listening(last))
+        driver = launch(0, switches=switches)  # before the middle stage: it finds both through the same door
         held = self.root / "held"
-        middle = launch(1, switches={**CHAIN_ON, "FIXTURE_HOLD_SECOND": str(held)})
+        middle = launch(1, switches={**switches, "FIXTURE_HOLD_SECOND": str(held)})
         self.listening(middle)
         first = json.loads(driver.stdout.readline())
         limit = time.monotonic() + 15
         while not held.exists():
             self.assertLess(time.monotonic(), limit, "the second answer did not start")
             time.sleep(0.005)
+        if stages == 2:
+            # The first connection has already outlived its startup budget when this distinct outage begins.
+            with self.assertRaises(subprocess.TimeoutExpired):
+                driver.wait(timeout=6.2)
         middle.kill()
         middle.communicate(timeout=5)
-        self.listening(launch(1, switches=CHAIN_ON))
+        if stages == 2:
+            with self.assertRaises(subprocess.TimeoutExpired, msg="the remaining question gave up during the restart"):
+                driver.wait(timeout=1.5)
+        self.assertIn("stage 1 listening on port", self.listening(launch(1, switches=switches)))
         stdout, stderr = driver.communicate(timeout=45)
         self.assertEqual(driver.returncode, 3, stderr)
         failed = [
@@ -800,7 +816,8 @@ class StageCli(unittest.TestCase):
         self.assertEqual([a["prompt_id"] for a in answers], ["t0", "t2"])
         for answer in answers:
             self.assertEqual(answer["ids"], self.expected(count))
-        self.assertIsNone(last.poll(), "the last stage keeps running")
+        if stages == 3:
+            self.assertIsNone(last.poll(), "the last stage keeps running")
 
     def streaming_pair(self, max_new, **options):
         """Stage 1 of a pair, listening, and what starts any stage of it."""
@@ -1365,23 +1382,75 @@ class StageCli(unittest.TestCase):
                     self.assertIn("the link is still down after 3s: ", said)
                     print(f"stage 0 without its stage 1: exit {code} after {seconds:.1f} s of a wait of 3 s")
 
-    @unittest.expectedFailure  # bug #5058: it waits once for each question
-    def test_the_other_half_waits_once(self):
-        launch, _, _, _ = self.taken(2, 1, up_wait=3)
-        code, seconds, said = self.ended(launch(0), 40)
-        self.assertEqual(code, 3, said)
-        self.assertLess(seconds, 6, f"three questions, each with a wait of its own:\n{said}")
+    def check_outage(self, conversations):
+        launch, port, code, said = self.taken(2, 1, up_wait=3)
+        self.assertEqual(code, 2, said)
+        self.assertIn(f"port {port}", said)
+        begin = time.monotonic()
+        driver = launch(0) if conversations == 1 else launch(0, "--conversations", str(conversations), switches={BATCHING: "1"})
+        code, answers, said = self.ends(driver, 20)
+        elapsed = time.monotonic() - begin
+        self.assertEqual((code, answers), (3, []), said)
+        records = [json.loads(line) for line in said.splitlines() if line.startswith("{")]
+        self.assertCountEqual([(r["prompt_id"], r["error"], r["why"], r["generated"]) for r in records],
+                              [(f"t{i}", "advisor_peer_lost", "the pair is not connected", 0) for i in range(3)])
+        waits = [line for line in said.splitlines() if "the link is still down after 3s: " in line]
+        self.assertEqual(len(waits), 1, f"one outage must be reported once, got {len(waits)} in {elapsed:.2f}s")
+        self.assertGreaterEqual(elapsed, 2.8, "the driver gave up before its neighbour could return")
+        self.assertLess(elapsed, 6, "three questions must share one 3s wait")
 
-    @unittest.expectedFailure  # bug #5058: the last stage waits for ever
+    def test_the_other_half_waits_once(self):
+        self.check_outage(1)
+
+    def test_concurrent_questions_share_the_outage(self):
+        self.check_outage(2)
+
     def test_a_chain_without_its_middle_ends(self):
         """The last stage has loaded and listens when the middle one cannot have its port. Nobody will dial it."""
-        self.taken(3, 1, up_wait=2, before=(2,))
-        last = self.stages[0]
+        launch = self.launcher(self.stores(3, "full"), [1, 3], up_wait=1)
+        last = launch(2)
+        self.assertIn("stage 2 listening on port", self.listening(last))
+        deadline = time.monotonic() + 6
+        with ports.held() as port:
+            code, out, err = self.ends(launch(1, "--listen", f"127.0.0.1:{port}"))
+        self.assertEqual((code, out), (2, []), err)
+        self.assertIn(f"cannot listen on 127.0.0.1 port {port}", err)
         try:
-            code = last.wait(timeout=12)
+            code = last.wait(timeout=max(0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             self.fail("the last stage is still there, with its model loaded, six times the start-up wait later")
         self.assertGreater(code, 0)
+
+    def test_last_stage_accepts_a_slow_loading_middle(self):
+        launch = self.launcher(self.stores(3, "full"), [1, 3])
+        last = launch(2, "--up-wait", "1")
+        self.assertIn("stage 2 listening on port", self.listening(last))
+        loaded, go = self.root / "loading", self.root / "continue"
+        middle = launch(1, switches={**PAIR_ON, "RAGON_STANDIN_LOADED": str(loaded), "RAGON_STANDIN_GO": str(go)})
+        ports.wait_loaded(middle, loaded)
+        with self.assertRaises(subprocess.TimeoutExpired, msg="the last stage ended during the middle stage's load"):
+            last.wait(timeout=7)
+        go.touch()
+        self.assertIn("stage 1 listening on port", self.listening(middle))
+        driver = launch(0)
+        out, err = driver.communicate(timeout=15)
+        self.check_answers((driver.returncode, out, err))
+
+    def test_an_active_last_stage_outlives_the_startup_wait(self):
+        launch = self.launcher(self.stores(3, "full"), [1, 3], max_new=40)
+        last = launch(2, "--up-wait", "1", switches={**PAIR_ON, "FIXTURE_SLOW_STEPS": "1"})
+        self.assertIn("stage 2 listening on port", self.listening(last))
+        self.assertIn("stage 1 listening on port", self.listening(launch(1)))
+        driver = launch(0, switches={**PAIR_ON, STREAM: "1"})
+        first = driver.stdout.readline().strip()
+        self.assertEqual(first, str(self.expected(1)[0]))
+        with self.assertRaises(subprocess.TimeoutExpired, msg="the stage ended while generating"):
+            last.wait(timeout=1.5)
+        self.assertIsNone(driver.poll(), "the fixture must still be generating after the startup wait")
+        code, lines, err = self.ends(driver)
+        self.assertEqual(code, 0, err)
+        self.check_stream([first, *lines], 40)
+        self.assertIsNone(last.poll())
 
     def refused(self, launch, stage, *extra, code=2, **options):
         proc = launch(stage, *extra, **options)

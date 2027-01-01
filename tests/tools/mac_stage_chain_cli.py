@@ -1,6 +1,6 @@
 """Join the three stages of the Mac chain as three processes over the encrypted link, and lose them.
 
-FIXTURE KEYGEN FIXTURES [BUILT]: FIXTURE is ragon-mac-stage-chain-cli, whose stages compute on the CPU. With BUILT, a
+FIXTURE KEYGEN FIXTURES [BUILT] [-- TEST ...]: FIXTURE is ragon-mac-stage-chain-cli, whose stages compute on the CPU. With BUILT, a
 Mac's own ragon-mac-stage, the stages compute on its GPU, and so does the answer they are compared with.
 
 The commands are also the node's own, word for word, and every option is held against mac_stage_options.json, the list
@@ -25,8 +25,8 @@ from pathlib import Path
 import ports
 
 FIXTURE, KEYGEN, FIXTURES = sys.argv[1:4]
-BUILT = sys.argv[4] if len(sys.argv) > 4 else None
-del sys.argv[1:]
+del sys.argv[1:4]
+BUILT = sys.argv.pop(1) if len(sys.argv) > 1 and sys.argv[1] != "--" else None
 
 SWITCH = "RAGON_ADVISOR_MAC_CHAIN"
 # 45 tokens: the sparse layers choose among their groups from token 36 on. 95 is the end of text.
@@ -191,11 +191,13 @@ class MacChain(unittest.TestCase):
         return self.run_program(self.arguments(stage, **changes), switch)
 
     def run_program(self, arguments, switch="1", stream=None, room=None, stdout=subprocess.PIPE, stall=None,
-                    stderr=subprocess.PIPE, failure=None):
+                    stderr=subprocess.PIPE, failure=None, load_gate=None):
         """`room` is how many blocks a file it writes may have, `stall` how many seconds it waits for a reader that reads nothing."""
         env = {k: v for k, v in os.environ.items() if k not in (SWITCH, STREAM)}
         env.update({k: v for k, v in ((SWITCH, switch), (STREAM, stream), ("FIXTURE_STREAM_STALL_S", stall),
                                       ("FIXTURE_RUN_FAILURE", failure)) if v})
+        if load_gate:
+            env.update(RAGON_STANDIN_LOADED=str(load_gate[0]), RAGON_STANDIN_GO=str(load_gate[1]))
         full = [] if room is None else ["sh", "-c", f'trap "" XFSZ; ulimit -f {room}; exec "$@"', "sh"]
         proc = subprocess.Popen(
             [*full, BUILT or FIXTURE, *map(str, arguments)], stdout=stdout, stderr=stderr, text=True, env=env,
@@ -634,18 +636,53 @@ class MacChain(unittest.TestCase):
         self.assertEqual(code, 1, said)
         self.assertIn("cannot listen on 127.0.0.1 port 0: ", said)
 
-    @unittest.expectedFailure  # bug #5058: the last stage waits for ever
     def test_a_chain_without_its_middle_ends(self):
         """Stage 0 gives up after its wait. The last stage has loaded and listens, and nobody will dial it."""
-        last = self.start(2, up_wait=2)
-        self.listening(2, last)
+        last = self.start(2, up_wait=1)
+        self.assertIn("stage 2 listening on port", self.listening(2, last))
+        deadline = time.monotonic() + 6
         self.taken(1)
-        self.assertEqual(self.ends(self.start(0, up_wait=2))[0], 3)
+        code, answers, err = self.ends(self.start(0, up_wait=1))
+        self.assertEqual((code, answers), (3, []), err)
+        self.assertIn("stage 0: stage 1 is not there", err)
         try:
-            code = last.wait(timeout=12)
+            code = last.wait(timeout=max(0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             self.fail("the last stage is still there, with its model loaded, six times the start-up wait later")
         self.assertGreater(code, 0)
+
+    @unittest.skipIf(BUILT, "the CPU fixture controls when the middle stage finishes loading")
+    def test_last_stage_accepts_a_slow_loading_middle(self):
+        last = self.start(2, up_wait=1)
+        self.assertIn("stage 2 listening on port", self.listening(2, last))
+        with tempfile.TemporaryDirectory() as folder:
+            loaded, go = Path(folder) / "loading", Path(folder) / "continue"
+            middle = self.run_program(self.arguments(1), load_gate=(loaded, go))
+            ports.wait_loaded(middle, loaded)
+            with self.assertRaises(subprocess.TimeoutExpired, msg="the last stage ended during the middle stage's load"):
+                last.wait(timeout=7)
+            go.touch()
+            self.assertIn("stage 1 listening on port", self.listening(1, middle))
+        rc, answers, err = self.ask()
+        self.assertEqual((rc, answers), (0, self.whole), err)
+
+    def test_an_active_last_stage_outlives_the_startup_wait(self):
+        last = self.start(2, up_wait=1)
+        self.assertIn("stage 2 listening on port", self.listening(2, last))
+        self.assertIn("stage 1 listening on port", self.listening(1, self.start(1)))
+        self.relays[2].delay = 0.08
+        driver = self.run_program(self.arguments(0), stream="1")
+        first = driver.stdout.readline()
+        self.assertEqual(json.loads(first), self.whole[0][0][0])
+        with self.assertRaises(subprocess.TimeoutExpired, msg="the stage ended while generating"):
+            last.wait(timeout=1.5)
+        self.assertIsNone(driver.poll(), "the fixture must still be generating after the startup wait")
+        rc, lines, err = self.ends(driver)
+        self.assertEqual(rc, 0, err)
+        expected = [entry for answer in self.whole for entry in [*answer[0], answer]]
+        observed = [self.answer(line) if line.startswith("{") else json.loads(line) for line in (first, *lines)]
+        self.assertEqual(observed, expected)
+        self.assertIsNone(last.poll())
 
     def test_a_stage_ends_clean(self):
         stages = self.serve()

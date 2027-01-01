@@ -296,6 +296,17 @@ add_executable(ragon-draft-guard-tests tests/draft_guard_tests.cpp)  # host only
 target_include_directories(ragon-draft-guard-tests PRIVATE src)
 add_test(NAME draft_guard COMMAND ragon-draft-guard-tests)
 add_kv_price_tests()
+# The CUDA stage's actual pick path with the host runtime returning a refused kernel launch.
+set(picks_header ${CMAKE_CURRENT_BINARY_DIR}/glm53_picks.hpp)
+add_custom_command(OUTPUT ${picks_header}
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/route_text.py --glm53-picks
+          ${CMAKE_CURRENT_SOURCE_DIR}/src/advisor/glm53_stage.cu ${picks_header}
+  DEPENDS tests/route_text.py src/advisor/glm53_stage.cu VERBATIM)
+add_executable(ragon-glm53-picks-tests tests/glm53_picks_tests.cpp ${picks_header})
+target_include_directories(ragon-glm53-picks-tests BEFORE PRIVATE tests/device_fixture ${CMAKE_CURRENT_BINARY_DIR})
+target_link_libraries(ragon-glm53-picks-tests PRIVATE ragon_stage_model)
+add_test(NAME glm53_picks_clean COMMAND ragon-glm53-picks-tests clean)
+add_test(NAME glm53_picks_refused COMMAND ragon-glm53-picks-tests refused)
 add_executable(ragon-pairing-tests tests/pairing_tests.cpp)  # host only: fair pairing and the step trace (C3)
 target_include_directories(ragon-pairing-tests PRIVATE src)
 add_test(NAME pairing COMMAND ragon-pairing-tests)

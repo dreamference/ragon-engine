@@ -76,6 +76,7 @@ class Glm53StageModel final : public StageModel {
   }
  private:
   void apply(uint32_t s, uint32_t n) {
+    if (std::getenv("FIXTURE_SLOW_STEPS")) std::this_thread::sleep_for(std::chrono::milliseconds(50));
     for (auto& v : rows_) for (int l=first_; l<=last_; ++l) v = (v*(l+2) + l+1) % 257;
     pos_.at(s) += n;
     // The second conversation stops at its eighth position, for good: its answer runs until this process is killed, at

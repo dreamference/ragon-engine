@@ -6,7 +6,8 @@ functions); handler_parts.hpp, the types and functions it uses beside it; route_
 image_input.hpp it needs, for a build without that file's libraries; image_wait.hpp, the member functions with which a
 request waits for room for its pictures, is answered and ends; pick.hpp, the member functions that choose the next job
 and make room for it in the page pool. main.cpp compiles only with the engine and its device; its
-text compiles anywhere. A block that is not there exactly once stops the build.
+text compiles anywhere. With --glm53-picks STAGE OUT, copy the CUDA stage's check and picks definitions for its host test.
+A block that is not there exactly once stops the build.
 """
 
 import sys
@@ -39,6 +40,11 @@ def block(path, start):
 
 
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--glm53-picks":
+        stage, out = map(Path, sys.argv[2:])
+        out.write_text(block(stage, "void check(") + block(stage, "std::vector<Pick> Glm53StageModel::picks("),
+                       encoding="utf-8")
+        return
     src, out = Path(sys.argv[1]), Path(sys.argv[2])
     out.mkdir(parents=True, exist_ok=True)
     for name, blocks in FILES.items():
