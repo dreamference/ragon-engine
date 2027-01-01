@@ -45,6 +45,8 @@ host floor
 host fork_bench
 host replay_ends
 gpu glm53_admission
+gpu glm53_admission_refused
+host glm53_admission_short
 host glm53_audit_dsa
 host glm53_chat_template
 host glm53_config
@@ -231,12 +233,14 @@ gpu tiny_context_limit
 gpu tiny_drafter
 gpu tiny_drafter_routes
 gpu tiny_fairness
+gpu tiny_flags
 gpu tiny_http
 gpu tiny_kv_fp8
 gpu tiny_kv_pool
 gpu tiny_memory_gate
 gpu tiny_paged_flat
 gpu tiny_prefix_store
+gpu tiny_ragon_run
 gpu tiny_repetition
 gpu tiny_request_span
 gpu tiny_sessions

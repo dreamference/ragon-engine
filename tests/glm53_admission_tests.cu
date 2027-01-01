@@ -2,7 +2,9 @@
 // kinds, headers-only checkpoints): the DSA scratch of a stage whose target layers are all KDA but which loads the
 // draft layer, an OPEN that fails midway, the load plan's scratch slots, the head's logits, and what each box of the
 // pair needs to start.
-// Usage: ragon-glm53-admission-tests CONFIG_DIR [plan] (tests/glm53; plan: only the starts, no GPU needed)
+// Usage: ragon-glm53-admission-tests CONFIG_DIR [plan | free MIB [refuse]] (tests/glm53; plan: only the starts, no GPU
+// needed; free: the memory to judge by in place of the reading; refuse: the first OPEN gets no memory). Exit 77, a skip:
+// less memory is free than the test takes, and it says both amounts. A failure once it has begun is never a skip.
 #include <algorithm>
 #include <limits>
 #include <cstdio>
@@ -40,6 +42,8 @@ void check(bool ok, const std::string& what) {
 }
 
 constexpr int kChunk = 8, kContext = 4096;
+constexpr size_t kBlock = size_t(4) << 30;  // runtime_term's
+bool refuse_open = false;  // the command line's `refuse`
 
 // Layer 44 (KDA, the last target layer) with the draft layer, and DSA layer 3 / KDA layer 44 alone, as stages.
 Glm53Stage stage(int a, int b, bool draft) { return {1, a, b, false, b == 45, draft}; }
@@ -89,6 +93,7 @@ void failed_open(const Glm53Config& c, bool reuse) {
   Glm53Model m(w, kChunk, kContext, 3, reuse);
   CountingMemory mem;
   m.set_session_memory(&mem);
+  if (refuse_open) mem.fail_at = 0;
   check(m.scratch_bytes() == Glm53Model::scratch_plan(c, st, kChunk, kContext, 3) &&
             Glm53Model::scratch_plan(c, st, kChunk, kContext, 3) - Glm53Model::scratch_plan(c, st, kChunk, kContext) ==
                 2 * kernels::glm53::kda_step_floats(c.kda_heads) * 4,
@@ -499,7 +504,7 @@ void runtime_term() {
   size_t free = 0, total = 0;
   const char* why = nullptr;
   if (gpu::own_memory(&free, &total, &why) == gpu::kSuccess && total) return;
-  const size_t block = size_t(4) << 30, none = advisor::Glm53StageModel::runtime_bytes(0);
+  const size_t block = kBlock, none = advisor::Glm53StageModel::runtime_bytes(0);
   const long planned = long((advisor::Glm53StageModel::runtime_bytes(block) - none) >> 20);
   void* first = nullptr;  // the context's own allocations come with it
   check(gpu::device_alloc(&first, 4096) == gpu::kSuccess, "a first allocation");
@@ -516,11 +521,34 @@ void runtime_term() {
                                                       " MiB for a block of 4 GiB, planned " + std::to_string(planned));
 }
 
+// The most the test holds at once, in MiB: the block above, or the two stages of failed_open with two sessions.
+long needed_mb(const Glm53Config& c) {
+  const Glm53Stage head{1, 3, 5, false, true, true}, front = stage(3, 5, false);
+  const size_t stages = Glm53Model::scratch_plan(c, head, kChunk, kContext, 3) +
+                        Glm53Model::scratch_plan(c, front, kChunk, kContext, 3) +
+                        2 * std::max(Glm53Model::session_plan(c, head, kContext, 3, true),
+                                     Glm53Model::session_plan(c, front, kContext, 3, true));
+  const size_t most = std::max(kBlock, stages);
+  return long((most + advisor::Glm53StageModel::runtime_bytes(most)) >> 20) + 1;
+}
+
+// The GPU's free memory in MiB: its own, or the host's where it has none. -1: not read, and the test then runs.
+long free_mb() {
+  size_t free = 0, total = 0;
+  const char* why = nullptr;
+  if (gpu::own_memory(&free, &total, &why) == gpu::kSuccess && total) return long(free >> 20);
+  const long kb = meminfo_kb("MemAvailable");
+  return kb < 0 ? -1 : kb / 1024;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   const bool plan_only = argc == 3 && std::string(argv[2]) == "plan";
-  if (argc != 2 && !plan_only) return std::printf("usage: %s CONFIG_DIR [plan]\n", argv[0]), 2;
+  const bool stand_in = argc >= 4 && std::string(argv[2]) == "free";
+  refuse_open = stand_in && argc == 5 && std::string(argv[4]) == "refuse";
+  if (argc != 2 && !plan_only && !(stand_in && (argc == 4 || refuse_open)))
+    return std::printf("usage: %s CONFIG_DIR [plan | free MIB [refuse]]\n", argv[0]), 2;
   // A throw is caught here, so the directories the test made are removed on the way out (no unwinding past main).
   try {
     const std::string config_dir = std::filesystem::absolute(argv[1]).string();
@@ -528,6 +556,11 @@ int main(int argc, char** argv) {
     if (plan_only) {
       starts(config_dir);
     } else {
+      const long need = needed_mb(c), free = stand_in ? std::stol(argv[3]) : free_mb();
+      if (free >= 0 && free < need) {
+        std::printf("skipped: the test needs %ld MiB of free GPU memory and %ld MiB is free\n", need, free);
+        return 77;
+      }
       runtime_term();
       draft_only_scratch(c);
       for (const bool reuse : {false, true}) failed_open(c, reuse);

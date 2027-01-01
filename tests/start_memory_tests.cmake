@@ -18,7 +18,7 @@ file(WRITE "${WORK}/tokenizer.json" "{\"model\": {\"type\": \"BPE\", \"vocab\": 
   \"pre_tokenizer\": {\"type\": \"Split\", \"pattern\": {\"Regex\": \"a\"}}}")
 set(integers RAGON_HOST_RESERVE_MB RAGON_ADMIT_RESERVE_MB RAGON_AUTO_SIZE RAGON_FAIR_PAIRING RAGON_FANOUT_PLAIN_ABOVE
              RAGON_FANOUT_GANG_ABOVE RAGON_FANOUT_DEFAULT RAGON_FANOUT_DRAFT_BLOCK)
-foreach(v ${integers} RAGON_KV_PAGES RAGON_PREFIX_KV_MB RAGON_DECODE_FLOOR)  # the caller's would change the start
+foreach(v ${integers} RAGON_KV_PAGES RAGON_PREFIX_KV_MB RAGON_DECODE_FLOOR RAGON_KEEPALIVE_SECONDS)  # the caller's would change the start
   unset(ENV{${v}})
 endforeach()
 
@@ -110,6 +110,9 @@ start("RAGON_ADMIT_RESERVE_MB" ${roomy} 0 ENV RAGON_ADMIT_RESERVE_MB=12345 HAS "
 start("sized" ${roomy} 0 SIZED HAS " sessions (auto)" NOT "--auto-size 0")
 start("RAGON_AUTO_SIZE=0" ${roomy} 0 SIZED ENV RAGON_AUTO_SIZE=0
       HAS "size: 2 sessions (default, --auto-size 0)" "context 65536 (default, --auto-size 0)")
+start("--auto-size 0" ${roomy} 0 SIZED ARGS --auto-size 0
+      HAS "size: 2 sessions (default, --auto-size 0)" "context 65536 (default, --auto-size 0)")
+start("RAGON_KV_PAGES=1 over --kv-flat" ${roomy} 0 ENV RAGON_KV_PAGES=1 ARGS --kv-flat HAS "KV: paged" NOT "flat slots")
 start("RAGON_KV_PAGES=1" ${roomy} 0 ENV RAGON_KV_PAGES=1 HAS "KV: paged (the default)" NOT "flat slots")
 start("RAGON_KV_PAGES=0" ${roomy} 0 ENV RAGON_KV_PAGES=0
       HAS "KV: flat slots (RAGON_KV_PAGES=0), 1 x 16384 positions" NOT "KV: paged")
@@ -122,6 +125,16 @@ foreach(v ${integers})
 endforeach()
 start("RAGON_DECODE_FLOOR, no number" ${roomy} 2 ENV RAGON_DECODE_FLOOR=high
       HAS "RAGON_DECODE_FLOOR must be a number, on or off")
+start("RAGON_KEEPALIVE_SECONDS, no number" ${roomy} 2 ENV RAGON_KEEPALIVE_SECONDS=soon
+      HAS "RAGON_KEEPALIVE_SECONDS must be an integer")
+start("--jpeg-decoder, unknown" ${roomy} 2 ARGS --jpeg-decoder disk HAS "--jpeg-decoder is gpu or cpu")
+start("--pretokenizer, unknown" ${roomy} 2 ARGS --pretokenizer none HAS "--pretokenizer is production or checkpoint")
+foreach(n 1 10)
+  start("--max-loras-per-batch ${n}" ${roomy} 2 ARGS --lora-library "${WORK}" --max-loras-per-batch ${n}
+        HAS "--max-loras-per-batch is 2 to 9")
+endforeach()
+start("--max-loaded-loras 0" ${roomy} 2 ARGS --lora-library "${WORK}" --max-loaded-loras 0
+      HAS "--max-loaded-loras at least 1")
 foreach(v on off 12.5)
   start("RAGON_DECODE_FLOOR=${v}" ${roomy} 0 ENV RAGON_DECODE_FLOOR=${v} NOT "RAGON_DECODE_FLOOR")
 endforeach()

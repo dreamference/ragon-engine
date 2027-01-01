@@ -805,6 +805,15 @@ if(TARGET ragon_pair)
   target_include_directories(ragon-glm53-admission-tests PRIVATE src)
   target_link_libraries(ragon-glm53-admission-tests PRIVATE ragon_pair ragon_core)
   add_test(NAME glm53_admission COMMAND ragon-glm53-admission-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53)
+  set_tests_properties(glm53_admission PROPERTIES SKIP_RETURN_CODE 77)
+  # The same program told how much memory is free: too little is a skip before the GPU is touched, and with enough an
+  # OPEN that gets none is a failure.
+  foreach(case short refused)
+    add_test(NAME glm53_admission_${case} COMMAND ${CMAKE_COMMAND} -DCASE=${case} -P
+             ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53_admission_memory.cmake $<TARGET_FILE:ragon-glm53-admission-tests>
+             ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53)
+  endforeach()
+  set_tests_properties(glm53_admission_short PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=;HIP_VISIBLE_DEVICES=")
   add_test(NAME glm53_pair_starts COMMAND ragon-glm53-admission-tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm53 plan)
   set_tests_properties(glm53_pair_starts PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=;HIP_VISIBLE_DEVICES=")
   # The program's device calls can fail by count as out of memory (tests/device_faults.hpp; GNU ld only).
@@ -940,6 +949,12 @@ if(TARGET ragon-serve)
            ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_tokenizer.py)
   set_tests_properties(tiny_tokenizer PROPERTIES LABELS validate TIMEOUT 120)
   add_dependencies(validate ragon-tokenize ragon-template)
+  add_test(NAME tiny_flags COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
+           ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_flags.py)
+  add_test(NAME tiny_ragon_run COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
+           RAGON_RUN_BIN=$<TARGET_FILE:ragon-run>
+           ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_ragon_run.py)
+  set_tests_properties(tiny_flags tiny_ragon_run PROPERTIES LABELS validate TIMEOUT 120 RUN_SERIAL TRUE)
   # The product's program comes from the caller's RAGON_BIN. Without it no case runs, and "skipped" says so.
   add_test(NAME tiny_app_server COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
            ${Python3_EXECUTABLE} -m pytest -q -rs ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_app_server.py)
