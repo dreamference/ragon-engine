@@ -189,9 +189,10 @@ def word_ids(words: dict) -> dict:
 
 
 def write_target(directory: Path, max_context: int, twins: str = "", trap: str = "", tag: tuple = (), then: str = "A",
-                 words: dict | None = None, blank_around: bool = False, metal: bool = False) -> None:
-    """`twins`: for each symbol another character with the same weights, so the two always score the same. `trap`: the
-    symbol after which one token that is never written, "!", scores minus infinity. `tag`: the
+                 words: dict | None = None, blank_around: bool = False, metal: bool = False,
+                 lighter_twins: str = "") -> None:
+    """`twins`: another spelling of each symbol with the same embedding and output weight. `lighter_twins`: spellings
+    whose output weight is 7/8 of the original. `trap`: the symbol after which "!" scores minus infinity. `tag`: the
     tokens that "</think>" follows. The walk then goes on as from `then`, and an answer's end is a token of its own that
     ends the line, STOP_LINE, in place of the end of the turn. `words`: for a symbol the text of the token that is
     written for it, or None for the end of the turn. `blank_around`: the attention layer stands between two others that
@@ -218,7 +219,8 @@ def write_target(directory: Path, max_context: int, twins: str = "", trap: str =
         embedding[ord(trap) * HIDDEN + TRAP] = 1.0
     t.bf16("model.embed_tokens.weight", [VOCAB, HIDDEN], embedding)
     t.bf16("model.norm.weight", [HIDDEN], {TRAP: 1e37} if trap else {})
-    t.bf16("lm_head.weight", [VOCAB, HIDDEN], {token * HIDDEN + ANSWER + i: 1.0 for token, i in [*zip(answers, range(17)), *pairs]}
+    t.bf16("lm_head.weight", [VOCAB, HIDDEN], {token * HIDDEN + ANSWER + i: 1.0 for i, token in enumerate(answers)}
+           | {token * HIDDEN + ANSWER + i: (0.875 if chr(token) in lighter_twins else 1.0) for token, i in pairs}
            | ({ord("!") * HIDDEN + TRAP: -4.0} if trap else {})
            # The drafter shares this head: its flag gives the tag and the line's end the score of a symbol.
            | ({THINK_END * HIDDEN + TAG: 8.0, THINK_END * HIDDEN + FLAG: 1.0, LINE * HIDDEN + FLAG: 1.0} if tag else {}))

@@ -22,6 +22,8 @@ CONTEXT = 8192
 TOKENS = 1024
 CHAT = "/v1/chat/completions"
 TEXT = "/v1/completions"
+LIGHTER_TWINS = TWINS[::2]
+TIED_IDS = {ord(twin) for twin in TWINS if twin not in LIGHTER_TWINS}
 RECORDS = blocks(1)
 PREFIX = prompt(RECORDS, 4160, 37)
 TAIL = dict(RECORDS)["A"] + "x" * 64
@@ -42,6 +44,10 @@ class Case:
     host_draw: bool = False
     penalized_partners: bool = False
     schema: bool = False
+
+    @property
+    def plain_sampling(self):
+        return self.sampled and not (self.draft or self.grammar or self.host_draw or self.schema)
 
     @property
     def pool_mb(self):
@@ -72,7 +78,8 @@ def pytest_generate_tests(metafunc):
         cases.append(Case("paged", True, False, False, 3, "separate", penalized_partners=True))
     else:
         cases = [Case("paged", False, False, False, 1, "shared"),
-                 Case("flat", True, True, True, 3, "separate")]
+                 Case("flat", True, True, True, 3, "separate"),
+                 Case("paged", False, False, True, 1, "shared")]
     # Partners with other pages and other sampling settings than the subject: a row that takes either from its
     # neighbour shows here. Shared pages and equal settings would hide it.
     cases.append(Case("paged", False, False, False, 3, "separate", penalized_partners=True))
@@ -85,6 +92,7 @@ def model(tmp_path_factory):
     path = tmp_path_factory.mktemp("beside")
     write_target(path, CONTEXT, twins=TWINS)
     write_drafter(path / "drafter", twins=TWINS)
+    write_target(path / "mixed", CONTEXT, twins=TWINS, lighter_twins=LIGHTER_TWINS)
     return path
 
 
@@ -92,6 +100,8 @@ def subject_body(client, case):
     body = {"model": client.model, "messages": [{"role": "user", "content": PREFIX + TAIL}],
             "max_tokens": TOKENS, "seed": 41, "temperature": int(case.sampled), "top_k": 2,
             "logprobs": True, "enable_thinking": False, "repetition_detection": False}
+    if case.plain_sampling:
+        body["temperature"] = 2
     if case.host_draw:
         # A nonzero penalty selects the full host row. It rounds away on both winning logits.
         body["presence_penalty"] = 1e-20
@@ -135,7 +145,9 @@ def check_output(response, case):
             assert token in (ord(symbol), ord(TWINS[SYMBOLS.index(symbol)])), (token, symbol)
         if case.sampled:
             spellings = {chr(token) in TWINS for token, _ in rows}
-            assert spellings == {False, True}, "seeded walk did not sample both equal-scoring spellings"
+            assert spellings == {False, True}, "seeded walk did not sample both spellings"
+        if case.plain_sampling:
+            assert any(chr(token) in LIGHTER_TWINS for token, _ in rows), "ranked pairs never sampled the lower logit"
 
 
 def warm(client, ids, key):
@@ -159,7 +171,6 @@ def prepare(client, case, count):
             records = cycle(i + 11)
             start = exact_prompt(records, split, i)
         ids = start + [ord("x")] * 64 + [ord(SYMBOLS[i + 1])]
-        # A penalty on what a row has written parts the two spellings, so greedy rows under it alternate.
         partners.append((key, request_body(client, ids, 192 + 8 * i, temperature=int(case.sampled),
                                            seed=101 + i, top_k=2, presence_penalty=int(case.penalized_partners)),
                          dict(records)))
@@ -170,11 +181,17 @@ def check_partner(text, ask, following, case):
     """A partner's answer is known too: its own records, walked from its own symbol."""
     assert len(text) == ask["max_tokens"]
     symbol = chr(ask["prompt"][-1])
+    seen = set()
     for token in text:
         symbol = following[symbol]
         twin = TWINS[SYMBOLS.index(symbol)]
-        assert token == symbol or (token == twin and (case.sampled or case.penalized_partners)), (token, symbol)
-    assert not case.penalized_partners or set(text) & set(TWINS), "the partner's penalty moved no token"
+        if case.sampled:
+            assert token in (symbol, twin), (token, symbol)
+        else:
+            # Presence counts each generated spelling once. With both seen, greedy picks the lower ID again.
+            expected = twin if case.penalized_partners and symbol in seen and twin not in seen else symbol
+            assert token == expected, (token, expected)
+        seen.add(token)
 
 
 def decode_started(trace, offset, subject):
@@ -314,6 +331,8 @@ def bits(score):
 
 
 def test_subject_beside_partners(model, tmp_path, case, isolated):
+    if case.plain_sampling:
+        model = model / "mixed"
     key = case.store, case.pool_mb, case.draft, case.grammar, case.sampled, case.host_draw, case.schema
     if key not in isolated:
         isolated[key] = run_arm(model, tmp_path, case, 0)[0]
@@ -330,9 +349,10 @@ def test_subject_beside_partners(model, tmp_path, case, isolated):
     assert diff["finish"][0] == diff["finish"][1], diff
     assert diff["max_ulps"] <= 4, diff
     if diff["different_ids"]:
-        # sample_topk documents the host/device tie order: the top K on the device puts the lower of two equal ids
-        # first, the host's sort the other way round here. The same draw then names the other spelling on every joint
-        # plain step and on no other, so a wrong seed or generator (a swap on some of the steps) still fails.
-        assert case.sampled and not (case.draft or case.grammar or case.host_draw or case.schema), diff
+        # Identical embeddings keep the walk and its scores comparable after either spelling. Only a joint
+        # draw from an equal pair may differ. The ranked pairs still check the request's own seeded draw.
+        assert case.plain_sampling, diff
         for (a, pa), (b, pb), width in zip(isolated[key][0], beside[0], widths, strict=True):
-            assert pa == pb and (a != b) == (width > 1), (a, pa, b, pb, width)
+            assert pa == pb, (a, pa, b, pb)
+            if a != b:
+                assert width > 1 and (a in TIED_IDS or b in TIED_IDS), (a, b, width)
