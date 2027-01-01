@@ -6,7 +6,8 @@ root=$(cd "$(dirname "$0")/.." && pwd) || exit 1
 build=${1:-"$root/build"}
 head=${RUN_HEAD:-$(git -C "$root" rev-parse HEAD)} || exit 1
 result=FAIL
-if python3 "$root/tests/tools/packed_chain.py" "$build/ragon-packed-chain-tests" ssh-keygen \
+if "$build/ragon-pair-tests" cancellable-prompt-overlap &&
+    python3 "$root/tests/tools/packed_chain.py" "$build/ragon-packed-chain-tests" ssh-keygen \
     prompt decode queued malformed oversize eof finished integer pressure link-prompt link-decode; then
     result=PASS
 fi

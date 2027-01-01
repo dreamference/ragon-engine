@@ -7898,29 +7898,29 @@ void test_together_cancel_queued() {
   for (auto& f : longer) expect(f.get().tokens == want, "cancelled with rows queued: the others as alone");
 }
 
-// A long prompt never has more than two chunks waiting for a slower stage 1, where the others' steps queue behind them.
+constexpr size_t kPackedPromptWindow = 3;
+
+// Other conversations get their turn behind at most two prompt chunks. A single cancellable prompt uses its own window.
 void test_together_chunks_ahead() {
   for (uint32_t places : {1u, 2u}) {
     size_t most = 0, sent = 0;
-    Together* self = nullptr;
+    std::atomic<size_t> finished{0};
     Together t(places, {}, 0, {}, [&] {
-      const auto finished = self->s1.model.rows_run() / Together::kChunk;
       ++sent;
-      most = std::max(most, sent - std::min<size_t>(sent, finished));
-    }, std::chrono::microseconds(2000));
-    self = &t;
+      most = std::max(most, sent - finished.load());
+    }, std::chrono::microseconds(2000), [&](const StageServer&) { ++finished; });
     std::atomic<bool> cancel{false};
     const auto p = prompt_of(160, 50);
     expect(t.ask({p, 1, 0, places == 1 ? &cancel : nullptr}).get().tokens == standin::reference(kModel, p, 1),
            "chunks ahead: the answer");
-    expect(most >= 1 && most <= 2, "chunks ahead: " + std::to_string(most) + " outstanding for " +
+    expect(most >= 1 && most <= (places == 1 ? kPackedPromptWindow : 2), "chunks ahead: " + std::to_string(most) + " outstanding for " +
                                            std::to_string(places) + " places");
   }
 }
 
-// Keep the first peer ACK behind a gate. Cancel with that chunk still on the back and chunk 2 inside the front.
+// Hold the first peer ACK and cancel at the last front chunk allowed into the window.
 void test_cancellable_prompt_overlap() {
-  std::promise<void> first_back, second_front, release;
+  std::promise<void> first_back, last_front, release;
   auto gate = release.get_future().share();
   std::atomic<bool> cancel{false};
   size_t front_runs = 0, back_runs = 0, front_after = 0;
@@ -7933,24 +7933,25 @@ void test_cancellable_prompt_overlap() {
     if (cancel) ++back_after;
   });
   t.model.before_tokens = [&] {
-    if (++front_runs == 2) {
-      second_front.set_value();
+    if (++front_runs == kPackedPromptWindow) {
+      last_front.set_value();
       gate.wait();
     }
   };
   const auto prompt = prompt_of(40 * Together::kChunk, 50);
   auto running = t.ask({prompt, 1, 0, &cancel});
   const bool back = first_back.get_future().wait_for(Ms(3000)) == std::future_status::ready;
-  const bool front = second_front.get_future().wait_for(Ms(3000)) == std::future_status::ready;
+  const bool front = last_front.get_future().wait_for(Ms(3000)) == std::future_status::ready;
   cancel = true;
   release.set_value();
   const Answer answer = running.get();
-  expect(front && back, "overlap: front started chunk 2 before the back acknowledged chunk 1");
+  expect(front && back, "overlap: front filled its window before the back acknowledged chunk 1");
   expect(answer.code == Code::kCancelled && answer.tokens.empty(), "overlap: the prompt was cancelled");
   cancel = false;
   expect(t.ask({prompt, 1}).get().tokens == standin::reference(kModel, prompt, 1), "overlap: next answer is exact");
-  expect(front_after == 1 && back_after == 2,
-         "overlap: one front and two back chunk completions after cancel");
+  expect(front_after == 1 && back_after == kPackedPromptWindow,
+         "overlap: chunk completions after cancel: front " + std::to_string(front_after) +
+             ", back " + std::to_string(back_after.load()));
 }
 
 // Manual measurement on an established pair. Print only the prompt time, with 40 chunks and equal cost on both stages.

@@ -149,6 +149,8 @@ std::vector<uint8_t> open_payload(const std::vector<uint32_t>& prompt, uint32_t 
 // Unanswered prompt chunks a conversation may have at the next stage while others wait there: one runs and one is
 // ready, so that stage never waits for rows and another conversation's step waits for at most two chunks of this one.
 constexpr uint32_t kChunksAhead = 2;
+// A single cancellable prompt keeps one more chunk ready while an acknowledgement travels back to the front.
+constexpr uint32_t kCancellableChunksAhead = 3;
 
 Driver::Driver(StageModel& stage, link::Link* link, PrefixReuse* reuse, Say say, uint32_t conversations)
     : stage_(stage), link_(link), reuse_(reuse), say_(std::move(say)), conversations_(conversations) {
@@ -464,8 +466,7 @@ void Driver::converse(const std::vector<uint32_t>& prompt, const GenerateConfig&
       a.reused = from;
     }
     const uint32_t chunk = stage_.max_rows();
-    // A cancellable single answer must also stop the peer within one chunk: no backlog of rows behind its current run.
-    const uint32_t ahead = conversations_ > 1 ? kChunksAhead : (g.cancel ? 1 : UINT32_MAX);
+    const uint32_t ahead = conversations_ > 1 ? kChunksAhead : (g.cancel ? kCancellableChunksAhead : UINT32_MAX);
     uint32_t unanswered = 0;
     uint64_t last_pos = from;
     for (uint64_t pos = from; pos < prompt.size(); pos += chunk) {
