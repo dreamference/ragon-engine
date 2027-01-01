@@ -421,6 +421,38 @@ void test_alpha_decoders() {
   check_pixels("PNG gray tRNS", encode_png(alpha_raster(1), kAlphaW, kAlphaH, PNG_COLOR_TYPE_GRAY, 1, {.transparent = &key}),
                {{255, 255, 255}, {20, 20, 20}, {27, 27, 27}});
 
+  // Two-bit samples, four to a byte, the first in the high bits; each row starts on a byte.
+  constexpr int kPackedStride = (kAlphaW * 2 + 7) / 8;
+  std::vector<uint8_t> packed(kPackedStride * kAlphaH);
+  for (int i = 0; i < kAlphaW * kAlphaH; ++i) {
+    const int x = i % kAlphaW;
+    packed[i / kAlphaW * kPackedStride + x / 4] |= uint8_t(alpha_sample(i) << (6 - x % 4 * 2));
+  }
+  check_pixels("PNG 2-bit palette tRNS",
+               encode_png(packed, kAlphaW, kAlphaH, PNG_COLOR_TYPE_PALETTE, 1,
+                          {.depth = 2, .palette = {kPalette.begin(), kPalette.end()}, .palette_alpha = {0, 128}}),
+               white, rounded);
+  png_color_16 black{};
+  check_pixels("PNG 2-bit gray tRNS",
+               encode_png(packed, kAlphaW, kAlphaH, PNG_COLOR_TYPE_GRAY, 1, {.depth = 2, .transparent = &black}),
+               {{255, 255, 255}, {85, 85, 85}, {170, 170, 170}});
+
+  // The VP8L header's alpha bit (bit 28 after the signature byte) is only a hint: cleared, the samples keep their alpha.
+  std::string unmarked = encode_alpha_webp(true);
+  const bool simple = unmarked.size() > 24 && unmarked.compare(12, 4, "VP8L") == 0;
+  expect(simple, "WebP lossless fixture is a simple VP8L file");
+  if (simple) {
+    unmarked[24] = char(uint8_t(unmarked[24]) & ~0x10);
+    const auto* data = reinterpret_cast<const uint8_t*>(unmarked.data());
+    WebPBitstreamFeatures features{};
+    std::vector<uint8_t> raw(rgba.size());
+    const bool fixture = WebPGetFeatures(data, unmarked.size(), &features) == VP8_STATUS_OK && features.format == 2 &&
+                         !features.has_alpha && WebPDecodeRGBAInto(data, unmarked.size(), raw.data(), raw.size(), kAlphaW * 4) &&
+                         raw == rgba;
+    expect(fixture, "WebP lossless fixture keeps its alpha samples with the hint clear");
+    if (fixture) check_pixels("WebP lossless alpha, hint clear", unmarked, white, rounded);
+  }
+
   for (bool lossless : {true, false}) {
     const std::string name = lossless ? "WebP lossless alpha" : "WebP lossy alpha";
     const std::string bytes = encode_alpha_webp(lossless);
