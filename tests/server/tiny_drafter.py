@@ -260,6 +260,26 @@ def test_thinking_budget_holds_on_every_decode_path(target, flags):
             assert client.request("/spec_stats")[1]["accepted"] > 0
 
 
+def test_responses_thinking_budget(target):
+    records = blocks(0)
+    with serve(target, *FLAGS) as client:
+        body = {"input": prompt(records, LENGTH, 0), "model": client.model, "max_output_tokens": 60,
+                "temperature": 0, "repetition_detection": False}
+        for budget in (0, 7):
+            reply = client.post("/v1/responses", {**body, "thinking_token_budget": budget})
+            thought = "".join(part["text"] for item in reply["output"] if item["type"] == "reasoning"
+                              for part in item["content"])
+            assert thought == walk(records, budget)
+        body["reasoning"] = {"effort": "none"}
+
+        def answer(fields):
+            reply = client.post("/v1/responses", {**body, **fields})
+            assert not any(item["type"] == "reasoning" for item in reply["output"])
+            return [item["content"] for item in reply["output"]]
+
+        assert answer({}) == answer({"thinking_token_budget": 0})
+
+
 @pytest.mark.parametrize("flags", [None, [], ["--tree", 0], ["--lookup", 2]], ids=["plain", "tree", "chain", "lookup"])
 def test_thinking_budgets_in_one_batch(target, flags):
     """Requests decoded together, each with its own budget or none, answer as each does alone."""

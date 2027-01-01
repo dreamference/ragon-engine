@@ -124,12 +124,16 @@ NO_EFFECT_LINE = ("ordinary tool requests: no grammar, structured output is off 
 @pytest.mark.parametrize("flags, env, line, ordinary, single", [
     ([], {}, OFF_LINE, 200, 400),
     (["--auto-tool-grammar", "on"], {}, ON_LINE, 400, 400),
+    (["--auto-tool-grammar", "names"], {},
+     "ordinary tool requests: offered names, free function bodies (--auto-tool-grammar names)", 400, 400),
+    (["--auto-tool-grammar", "names"], {"RAGON_AUTO_TOOL_GRAMMAR": "custom"},
+     "ordinary tool requests: custom grammar inputs only (--auto-tool-grammar custom)", 200, 400),
     ([], {"RAGON_AUTO_TOOL_GRAMMAR": "1"}, ON_LINE, 400, 400),
     (["--auto-tool-grammar", "on"], {"RAGON_AUTO_TOOL_GRAMMAR": "0"}, OFF_LINE, 200, 400),
     (["--auto-tool-grammar", "on"], {"RAGON_STRUCTURED": "0"}, NO_EFFECT_LINE, 200, 200),
-], ids=["default", "option", "environment", "environment-wins", "structured-off"])
+], ids=["default", "option", "names", "custom", "environment", "environment-wins", "structured-off"])
 def test_ordinary_tools_request(tmp_path, pytestconfig, settings_server, flags, env, line, ordinary, single):
-    """An ordinary tools request takes a grammar with --auto-tool-grammar on only, one that asks for a single call takes
+    """An ordinary tools request takes a grammar with --auto-tool-grammar on or names, one that asks for a single call takes
     it whatever the setting, and RAGON_STRUCTURED=0 takes both away."""
     metal = pytestconfig.getoption("--metal")
     write_checkpoint(tmp_path, context=2048, metal=metal)

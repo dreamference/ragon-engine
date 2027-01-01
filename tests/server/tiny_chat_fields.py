@@ -189,6 +189,18 @@ def test_thinking_budget(server, budget, thought, answer):
     assert (reasoning, content) == (thought, answer)
 
 
+@pytest.mark.parametrize("effort,budget,thought,answer", [
+    ("medium", None, "OK", ""), ("medium", 0, "", "OK"), ("medium", 1, "O", "OK"),
+    ("none", None, "", "OK"), ("none", 0, "", "OK"),
+])
+def test_responses_thinking_budget(server, effort, budget, thought, answer):
+    result = server.post("/v1/responses", {"model": server.model, "input": USER["content"], "temperature": 0,
+                         "max_output_tokens": 32, "reasoning": {"effort": effort}, "thinking_token_budget": budget})
+    parts = [part for item in result["output"] for part in item["content"]]
+    assert "".join(p["text"] for p in parts if p["type"] == "reasoning_text") == thought
+    assert "".join(p["text"] for p in parts if p["type"] == "output_text") == answer
+
+
 def test_a_budget_ends_with_its_request(tmp_path):
     # A second choice that ends on its first token leaves its session at once; the requests that take the sessions next
     # have no budget. Without structured output nothing else replaces a constraint left on a session.

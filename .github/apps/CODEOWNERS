@@ -338,3 +338,4 @@
 /tests/plan_accept_tests.cpp @dreamference/engine
 /tests/run_5336_test.py @dreamference/engine
 /runs/4756.sh @dreamference/engine
+/src/core/model_config.hpp @dreamference/engine

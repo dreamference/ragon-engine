@@ -15,6 +15,7 @@
 
 #include "core/sampling.hpp"
 #include "serve/structured.hpp"
+#include "serve/switches.hpp"
 
 using namespace ragon;
 using namespace ragon::serve;
@@ -149,6 +150,101 @@ json responses_body() {
 bool complete(const grammar::Grammar& g, const std::string& text) {
   grammar::Matcher m(g);
   return m.accept_string(text) && m.can_stop();
+}
+
+// Exercise the same start-option parser and request matcher as the servers.
+void test_measurement_arms() {
+  const std::string free_call = "<tool_call>\n<function=shell>\n<parameter= extra key >\n{anything}\nmore" +
+                                std::string(kCallEnd);
+  const std::string unknown = "<tool_call>\n<function=unoffered>\n</function>\n</tool_call>";
+  json body = responses_body();
+  body["tools"][1]["format"]["definition"] = "start: \"PATCH\"\n";
+  body["tools"].push_back({{"type", "custom"}, {"name", "exec"},
+                           {"format", {{"type", "grammar"}, {"syntax", "regex"}, {"definition", "[0-9]+"}}}});
+  const Request mixed = parse_responses_request(body);
+  body["tools"].erase(2);
+  body["tools"].erase(1);
+  const Request ordinary = parse_responses_request(body);
+  for (const std::string value : {"names", "custom"}) {
+    bool mode = false;
+    Switch option{"--auto-tool-grammar", "RAGON_AUTO_TOOL_GRAMMAR", &mode};
+    EXPECT(option.set(value));
+    const auto g = request_grammar(*g_comp, mixed, mode);
+    auto accepts = [&](const std::string& text) {
+      if (!g) return false;
+      grammar::Matcher m(*g);
+      for (int id : g_tok->encode(text))
+        if (!m.accept(id)) return false;
+      return m.can_stop();
+    };
+    EXPECT(accepts("some prose\n" + free_call));
+    EXPECT(accepts(unknown) == (value == "custom"));
+    const std::string patch = grammar::custom_tool_prefix("apply_patch");
+    const std::string exec = grammar::custom_tool_prefix("exec");
+    EXPECT(accepts(free_call + "\n" + patch + "PATCH" + kCallEnd + "\n" + exec + "42" + kCallEnd));
+    EXPECT(g && !accepts(patch + "wrong" + kCallEnd));
+    EXPECT(g && !accepts(exec + "wrong" + kCallEnd));
+    const auto f = request_grammar(*g_comp, ordinary, mode);
+    if (value == "names")
+      EXPECT(f && complete(*f, free_call) && !complete(*f, unknown));
+    else
+      EXPECT(!f);
+    EXPECT(auto_tool_grammar_line(true, mode).find("--auto-tool-grammar " + value) != std::string::npos);
+    EXPECT(auto_tool_grammar_line(false, mode).find("--auto-tool-grammar " + value) != std::string::npos);
+  }
+}
+
+// Compare the serialized grammars, including their tag order, for each legacy request shape.
+void test_legacy_arms() {
+  using Choice = grammar::ToolCallSpec::Choice;
+  for (const std::string offered : {"empty", "functions", "text-custom", "grammar-custom", "mixed"}) {
+    json body = responses_body();
+    if (offered == "empty") body["tools"].clear();
+    if (offered == "functions") body["tools"].erase(1);
+    if (offered == "text-custom") body["tools"][1].erase("format");
+    if (offered == "grammar-custom") body["tools"].erase(0);
+    for (const std::string form : {"auto", "none", "required", "named", "single", "object", "schema"}) {
+      json b = body;
+      if (form == "named") {
+        if (b["tools"].empty()) continue;
+        const json& t = b["tools"][0];
+        b["tool_choice"] = {{"type", t["type"]}, {"name", t["name"]}};
+      }
+      if (form == "required" || form == "none") b["tool_choice"] = form;
+      if (form == "single") b["parallel_tool_calls"] = false;
+      if (form == "object") b["text"]["format"] = {{"type", "json_object"}};
+      if (form == "schema") b["text"]["format"] = {{"type", "json_schema"}, {"name", "answer"},
+                                                  {"schema", {{"type", "string"}}}};
+      const Request r = parse_responses_request(b);
+      for (const bool on : {false, true}) {
+        const auto actual = request_grammar(*g_comp, r, on);
+        std::optional<grammar::Grammar> want;
+        if (form != "none" && offered != "empty" &&
+            (on || form != "auto" || offered == "grammar-custom" || offered == "mixed")) {
+          auto spec = tool_spec(r.tools, form == "named" ? Choice::kNamed :
+                                form == "required" ? Choice::kRequired : Choice::kAuto, r.custom_formats);
+          spec.named = r.tool_choice_named;
+          spec.parallel = form != "single";
+          spec.json_object = form == "object";
+          if (form == "schema") spec.json_schema = b["text"]["format"]["schema"];
+          want = g_comp->tool_calls(spec);
+        } else if (form == "object" || form == "schema") {
+          want = g_comp->response_format(form == "schema" ? std::optional<json>(b["text"]["format"]["schema"]) :
+                                         std::nullopt, r.response_format_param);
+        }
+        EXPECT(bool(actual) == bool(want) && (!actual || actual->ebnf() == want->ebnf()));
+        if (form != "auto") {
+          for (const char* value : {"custom", "names"}) {
+            bool mode = false;
+            Switch option{"--auto-tool-grammar", "RAGON_AUTO_TOOL_GRAMMAR", &mode};
+            if (!option.set(value)) continue;  // the option parser is checked in test_measurement_arms
+            const auto other = request_grammar(*g_comp, r, mode);
+            EXPECT(bool(other) == bool(want) && (!other || other->ebnf() == want->ebnf()));
+          }
+        }
+      }
+    }
+  }
 }
 
 // An ordinary request (tools, tool_choice auto, no response_format, no custom grammar, parallel calls on) takes no
@@ -538,6 +634,8 @@ int main(int argc, char** argv) {
       {"parse", test_parse},
       {"refusals", test_refusals},
       {"ordinary", test_ordinary},
+      {"measurement_arms", test_measurement_arms},
+      {"legacy_arms", test_legacy_arms},
       {"routes", test_routes},
       {"auto_open_tool_extra_key", test_auto_open_tool_extra_key},
       {"drive_schema", test_drive_schema},

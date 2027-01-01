@@ -42,7 +42,7 @@
 
 #include <nlohmann/json.hpp>
 
-#include "core/model.hpp"
+#include "core/model_config.hpp"
 #include "serve/host_memory.hpp"
 
 namespace ragon::serve {

@@ -481,6 +481,35 @@ static void test_continue_final() {
   EXPECT(refused(body(turn, {{"continue_final_message", true}, {"response_format", {{"type", "json_object"}}}})));
 }
 
+static void test_responses_thinking_budget() {
+  using namespace ragon::serve;
+  for (const json& budget : std::vector<json>{nullptr, 0, 7, 2147483648LL, -1, 1.5, "low", true}) {
+    for (bool thinking : {true, false}) {
+      json chat = {{"messages", {{{"role", "user"}, {"content", "hi"}}}},
+                   {"chat_template_kwargs", {{"enable_thinking", thinking}}}, {"thinking_token_budget", budget}};
+      json resp = {{"input", "hi"}, {"reasoning", {{"effort", thinking ? "medium" : "none"}}},
+                   {"thinking_token_budget", budget}};
+      auto outcome = [](auto parse) -> json {
+        try {
+          const Request r = parse();
+          return {r.reasoning, r.thinking_budget};
+        } catch (const std::invalid_argument& e) {
+          return e.what();
+        }
+      };
+      EXPECT(outcome([&] { return parse_request(chat, true); }) ==
+             outcome([&] { return parse_responses_request(resp); }));
+    }
+  }
+  EXPECT(parse_responses_request({{"input", "hi"}}).thinking_budget == -1);
+  try {
+    parse_responses_request({{"input", "hi"}, {"thinking_token_budget", 1}, {"ignore_eos", true}});
+    EXPECT(false);
+  } catch (const std::invalid_argument& e) {
+    EXPECT(std::string(e.what()) == "ignore_eos cannot be combined with thinking_token_budget");
+  }
+}
+
 static void test_thinking_budget_field() {
   using ragon::serve::parse_request;
   auto body = [](const json& more) {
@@ -974,6 +1003,7 @@ int main() {
   test_matched_stop();
   test_continue_final();
   test_thinking_budget_field();
+  test_responses_thinking_budget();
   test_tool_stream();
   test_tool_stream_json();
   test_tool_stream_bytes();
@@ -1304,6 +1334,22 @@ int main() {
       EXPECT(args["old_string"] == "    if x:\n        return 1\n");
       EXPECT(args["new_string"].is_string() && args["new_string"] == "{\"a\": 1}");
     }
+  }
+  {
+    // Both output paths trim the key before applying the offered parameter's type.
+    const std::string text = "<tool_call>\n<function=shell>\n<parameter= command >\n[\"ls\"]\n"
+                             "</parameter>\n</function>\n</tool_call>";
+    const json want = {{"command", {"ls"}}};
+    OutputParser whole(false, tools);
+    const auto d = feed(whole, text);
+    EXPECT(d.tool_calls.size() == 1 && json::parse(d.tool_calls[0].arguments) == want);
+    OutputParser streaming(false, tools, true);
+    std::string args;
+    for (char c : text)
+      for (const auto& piece : streaming.push(std::string(1, c)).call_pieces) args += piece.arguments;
+    std::string reason = "stop";
+    for (const auto& piece : streaming.finish(reason).call_pieces) args += piece.arguments;
+    EXPECT(json::parse(args) == want);
   }
   {
     // vllm#57699: a last parameter the model did not close is kept (ended at </function>).
