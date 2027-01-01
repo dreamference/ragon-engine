@@ -938,6 +938,31 @@ void test_picture_history() {
   }
 }
 
+// The client stores every output item and sends it back: an answer's image notice must not pile up in the history.
+void test_picture_replay() {
+  Setup setup;
+  setup.vision = true;
+  FakeServer server(setup);
+  json input = json::array({{{"role", "user"}, {"content", "Inspect the screenshots."}}});
+  std::string prompt;
+  for (int i = 0; i < 70; ++i) {
+    input.push_back({{"type", "function_call_output"}, {"call_id", "view"},
+                     {"output", json::array({{{"type", "input_image"}, {"image_url", "picture-" + std::to_string(i)}}})}});
+    if (i < 63) continue;  // 64 pictures in the first request, one more in each later one
+    const std::string raw = ask(server.port(), "/v1/responses", json{{"input", input}, {"reasoning", {{"effort", "none"}}}}.dump());
+    const auto split = raw.find("\r\n\r\n");
+    const auto out = split == raw.npos ? json() : json::parse(raw.substr(split + 4), nullptr, false);
+    if (!out.contains("output") || out["output"].empty()) return check(false, std::to_string(i + 1) + " pictures are answered");
+    json items = out["output"];
+    prompt = json::parse(items.back()["content"][0]["text"].get<std::string>())["prompt"];
+    items.back()["content"][0]["text"] = "Next.";  // the fake's answer is its own prompt
+    for (const json& item : items) input.push_back(item);
+  }
+  size_t notices = 0;
+  for (size_t at = 0; (at = prompt.find("older images from this request", at)) != prompt.npos; ++at) ++notices;
+  check(notices == 0, "a replayed history holds no image notice (" + std::to_string(notices) + " after 6 requests above the limit)");
+}
+
 // An error after the request went to the scheduler, on the Responses route.
 void test_responses_error(const std::string& path) {
   Writer writer(path);
@@ -1152,6 +1177,7 @@ int main(int argc, char** argv) {
     return test_responses_finish(argv[1]);
   if (std::string(argv[1]) == "--picture-history") {
     test_picture_history();
+    test_picture_replay();
     return failures ? 1 : 0;
   }
 #endif
@@ -1176,6 +1202,7 @@ int main(int argc, char** argv) {
   test_off_takes_no_lock();
   test_responses_error(path);
   test_picture_history();
+  test_picture_replay();
   test_stop(path);
   test_stop_waits_for_handlers(path);
   test_sender(path);
