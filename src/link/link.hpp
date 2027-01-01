@@ -146,7 +146,9 @@ class Link {
   void detach(EpochOwner& owner);
   void abort_epoch(uint32_t epoch, Code reason = Code::kPeerLost);
   uint32_t epoch() const;
-  bool wait_up(Ms wait);
+  // Whether the link is up, waiting at most `wait` for it. `seen` names the connections a caller knows of: the wait also
+  // ends once there was another, gone again or not, and *seen is the number at its end, read with the answer.
+  bool wait_up(Ms wait, uint64_t* seen = nullptr);
   LinkStats stats() const;
   bool stopped() const;
   void stop();

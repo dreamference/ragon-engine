@@ -328,11 +328,12 @@ uint32_t Link::epoch() const {
   return drain_epoch_ ? 0 : epoch_;
 }
 
-bool Link::wait_up(Ms wait) {
+bool Link::wait_up(Ms wait, uint64_t* seen) {
   std::unique_lock lk(mu_);
   ++up_waiters_;
-  cv_.wait_for(lk, wait, [&] { return stopping_ || (epoch_ && !drain_epoch_); });
+  cv_.wait_for(lk, wait, [&] { return stopping_ || (epoch_ && !drain_epoch_) || (seen && *seen != connections_); });
   --up_waiters_;
+  if (seen) *seen = connections_;
   return epoch_ && !drain_epoch_;
 }
 

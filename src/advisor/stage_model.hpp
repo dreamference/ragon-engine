@@ -137,4 +137,11 @@ class StageModel {
   }
 };
 
+// A stage that dialed before its load told the next one its row's width from the files: it must be the loaded model's.
+inline void check_row_bytes(uint32_t loaded, uint32_t named) {
+  if (loaded != named)
+    throw std::runtime_error("a row of the loaded model is " + std::to_string(loaded) + " bytes, not the " + std::to_string(named) +
+                             " its files named before the load: were they changed meanwhile?");
+}
+
 }  // namespace ragon::advisor

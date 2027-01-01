@@ -215,8 +215,8 @@ class StageServer : private link::EpochOwner {
   StageServer(StageModel& stage, link::Link& link, size_t max_sessions = kMaxSessions, PrefixReuse* reuse = nullptr,
               link::Link* downstream = nullptr, Say say = [](std::string_view) {});
   ~StageServer();
-  // Serves until stop(), and then returns true. False, and `say` has said so, once the stage before was away for `most`
-  // without a break: it dials before its own load, so one that loads is there, and one that could not start is not.
+  // Serves until stop(), and then returns true. False, and `say` has said so, when the stage before did not connect within
+  // `most` of this call. Once it has, this stage stays: a lost one may be started again at any later time.
   bool run(std::optional<link::Ms> most = {});
   void stop();  // from another thread
   uint64_t rows_done() const { return rows_done_; }

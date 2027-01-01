@@ -174,9 +174,11 @@ StageFiles read_stage_files(const std::filesystem::path& dir, int stage) {
   return out;
 }
 
-uint32_t row_bytes(const StageFiles& files) {
-  for (const auto& t : files.tensors)  // every layer has one: a value for each of a row's
-    if (t.name.ends_with(".mlp_hyper_connection.hc_norm.weight") && t.shape.size() == 1) return uint32_t(t.shape[0] * 2);
+uint32_t row_bytes(const StageFiles& files, int stage) {
+  // Every layer has one, with a value for each of a row's: this is the stage's first.
+  const std::string norm = kLayerPrefix + std::to_string(stage * kLayersPerStage) + ".mlp_hyper_connection.hc_norm.weight";
+  for (const auto& t : files.tensors)
+    if (t.name == norm && t.shape.size() == 1) return uint32_t(t.shape[0] * 2);
   fail("no layer names the width of a row");
 }
 

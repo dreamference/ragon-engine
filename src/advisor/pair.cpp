@@ -841,7 +841,7 @@ void StageServer::handle(Event& e) {
 bool StageServer::run(std::optional<Ms> most) {
   Event e;
   bool left = false;
-  auto there = std::chrono::steady_clock::now();  // when the stage before was last seen
+  const auto start = std::chrono::steady_clock::now();
   while (!stop_) {
     say_releases(unreleased_, model_mu_, link_.identity().stage, say_);  // also those the link's thread closed
     // Take one event per direction per turn so a busy prefill cannot starve errors.
@@ -852,13 +852,10 @@ bool StageServer::run(std::optional<Ms> most) {
     }
     if (!link_.next(&e, downstream_ ? Ms(0) : Ms(100))) {
       if (link_.stopped()) break;
-      const auto now = std::chrono::steady_clock::now();
-      if (link_.epoch()) there = now;
-      if ((left = most && now - there >= *most)) break;
+      if ((left = most && std::chrono::steady_clock::now() - start >= *most && !link_.stats().connections)) break;
       if (downstream_ && !returned) events_->wait(Ms(100));
       continue;
     }
-    there = std::chrono::steady_clock::now();
     if (e.type != Event::Type::kMessage) continue;
     std::lock_guard running(model_mu_);
     if (e.epoch != link_.epoch()) continue;
@@ -877,15 +874,20 @@ bool StageServer::run(std::optional<Ms> most) {
   say_releases(unreleased_, model_mu_, stage, say_);
   if (!left) return true;
   const std::string why = link_.stats().last_failure;
-  say_("stage " + std::to_string(stage) + ": stage " + std::to_string(stage - 1) + " was away for " +
+  say_("stage " + std::to_string(stage) + ": stage " + std::to_string(stage - 1) + " did not come in " +
        std::to_string(most->count() / 1000) + " s" + (why.empty() ? "" : ": " + why));
   return false;
 }
 
 bool OutageWait::gave_up() {
   std::lock_guard one(mu_);
-  if (link_.epoch() || link_.stats().connections == given_up_ || link_.wait_up(most_)) return false;
-  given_up_ = link_.stats().connections;
+  uint64_t seen = 0, outage;
+  if (link_.wait_up(link::Ms(0), &seen) || seen == given_up_) return false;
+  do {  // a connection that came and went meanwhile left an outage of its own
+    outage = seen;
+    if (link_.wait_up(most_, &seen)) return false;
+  } while (seen != outage);
+  given_up_ = outage;
   return true;
 }
 

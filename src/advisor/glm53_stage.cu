@@ -54,7 +54,7 @@ Glm53StageModel::Glm53StageModel(const std::string& dir, int first, int last, in
   const ragon::Glm53Stage st{index < 0 ? int(!embed_) : index, first, last + 1, embed_, head_, head_ && draft > 0};
   w_ = std::make_unique<Glm53Weights>(dir, cfg, st, format, local_shards);
   m_ = std::make_unique<Glm53Model>(*w_, max_chunk, max_context, draft > 0 ? draft + 1 : 0, reuse);
-  row_bytes_ = row_bytes_of(dir);
+  row_bytes_ = uint32_t(cfg.hc_mult) * cfg.hidden * 2;
   max_rows_ = uint32_t(max_chunk);
   vocab_ = cfg.vocab;
   streams_ = device<uint8_t>(rows_, size_t(max_rows_) * row_bytes_, "streams");

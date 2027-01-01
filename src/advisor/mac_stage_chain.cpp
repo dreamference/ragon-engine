@@ -146,11 +146,11 @@ int run(const Options& o, const StageMemoryPolicy& memory, const OpenStageRunner
     up.advisor_peers = down.pinned;
     previous = std::make_unique<link::Link>(up);
   }
-  // Stage 1 dials the next one before its load too, which takes minutes: stage 2 ends without a stage before it. Stage 0
+  // Stage 1 dials the next one before its load too, which takes minutes: stage 2 ends when it never comes. Stage 0
   // dials after its load, because its connection ends an answer that another stage 0 waits for.
   down.me = {"ragon-mac-stage " + build.substr(0, 16),
              "mac chain " + model_id.dump() + " chunk " + std::to_string(kMaxStageChunk),
-             row_bytes(read_stage_files(dir, stage)), uint32_t(stage), kStages};
+             row_bytes(read_stage_files(dir, stage), stage), uint32_t(stage), kStages};
   std::unique_ptr<link::Link> next;
   if (stage == 1) next = std::make_unique<link::Link>(down);
   const auto runner = open({[&output](const std::string& line) { output.note(line); }});
@@ -166,6 +166,7 @@ int run(const Options& o, const StageMemoryPolicy& memory, const OpenStageRunner
           << model.row_bytes() << " bytes";
   output.note(loading.str());
 
+  check_row_bytes(model.row_bytes(), down.me.row_bytes);
   if (previous) previous->identify(down.me);
   if (stage < kStages - 1) {
     if (!next) next = std::make_unique<link::Link>(down);

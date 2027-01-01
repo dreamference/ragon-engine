@@ -14,7 +14,7 @@
 // "end" ("stop" or "max_new") and timings. A failed answer (the link lost, stage 1's ERROR) goes to stderr as a
 // JSON line with "error" instead and the run goes on with the next prompt once the link is back (at most --up-wait
 // seconds for each outage, default 900: stage 1 reloads its weights after a restart); the exit code is then 3. The last
-// of three or more stages ends with 3 too once the one before it was away for --up-wait. Every line carries
+// of three or more stages ends with 3 too when the one before it has not come within --up-wait. Every line carries
 // the run identity (advisor/pair_run.hpp: this binary's sha256, the checkpoint, the cut, the stop set, the chunk)
 // with the prompt ids' sha256 and max_new; answers already in --out are skipped and new ones appended, so a run
 // resumes, but only into an --out of the same identity: any other (a rebuilt binary, another cut, checkpoint or
@@ -228,7 +228,7 @@ PairSettings pair_settings(const std::map<std::string, std::string>& a, int cut,
 }
 
 link::LinkConfig link_config(const std::map<std::string, std::string>& a, uint32_t stage,
-                             const PairSettings& settings, bool next_peer = false) {
+                             const PairSettings& settings, uint32_t row_bytes, bool next_peer = false) {
   if (!a.count("--link-key") || !a.count("--link-peers")) usage();
   link::LinkConfig c;
   c.key = link::load_own_key(a.at("--link-key"));
@@ -237,7 +237,7 @@ link::LinkConfig link_config(const std::map<std::string, std::string>& a, uint32
   c.me.build = "ragon-glm53-pair " + ragon::advisor::file_sha256(ragon::advisor::image_path()).substr(0, 16);
   c.me.manifest = ragon::advisor::link_manifest(settings);
   if (!settings.stage_cuts.empty()) c.me.stages = uint32_t(settings.stage_cuts.size() + 1);
-  c.me.row_bytes = Glm53StageModel::row_bytes_of(a.at("--ckpt"));
+  c.me.row_bytes = row_bytes;
   c.me.stage = stage;
   return c;
 }
@@ -339,9 +339,10 @@ Addresses addresses(const std::map<std::string, std::string>& a, bool listens, b
 int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int stage, int sessions,
           const PairSettings& settings, const Addresses& at, std::chrono::seconds up_wait,
           std::unique_ptr<link::Link> next, StageOutput& output) {
-  link::LinkConfig c = link_config(a, stage, settings);
+  link::LinkConfig c = link_config(a, stage, settings, st.row_bytes());
   if (!st.has_head()) {
     if (!next) usage();
+    ragon::advisor::check_row_bytes(st.row_bytes(), next->identity().row_bytes);
     // Binding upstream advertises the entire remaining chain as ready for OPEN.
     if (!next->wait_up(up_wait)) {
       output.note(text("stage %d: downstream stage %d unavailable: %s", stage, stage + 1,
@@ -355,8 +356,9 @@ int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
   output.note(text("stage %d listening on port %u", stage, unsigned(l.port())));
   const auto reuse = reuse_for(a, st, output);
   StageServer server(st, l, sessions, reuse.get(), next.get(), say_to(output));
-  // Stage 0 comes and goes with its questions; any other stage before this one serves as long as this one does.
-  return server.run(stage > 1 ? std::optional<link::Ms>(up_wait) : std::nullopt) ? 0 : 3;
+  // Stage 0 comes and goes with its questions, and a stage with one behind it was dialed for: only the last of three or
+  // more ends when the stage before it never came.
+  return server.run(st.has_head() && stage > 1 ? std::optional<link::Ms>(up_wait) : std::nullopt) ? 0 : 3;
 }
 
 int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, const Plan& plan,
@@ -366,7 +368,7 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, cons
   std::unique_ptr<link::Link> l;
   if (!st.has_head()) {
     if (!a.count("--peer")) usage();
-    link::LinkConfig c = link_config(a, 0, settings);
+    link::LinkConfig c = link_config(a, 0, settings, st.row_bytes());
     c.host = at.peer.host, c.port = at.peer.port;
     l = std::make_unique<link::Link>(c);
   }
@@ -572,10 +574,10 @@ int run(int argc, char** argv, StageOutput& output) {
     if (a.count("--preflight-only")) return 0;
     if (stage != 0) at.held = std::make_shared<link::HeldPort>(at.listen.host, at.listen.port, "--listen",
                                                               link::Addresses::every);
-    // A middle stage dials the next one before its load, which takes minutes: the next one ends without a stage before it.
+    // A middle stage dials the next one before its load, which takes minutes: the last one ends when it never comes.
     std::unique_ptr<link::Link> next;
     if (stage != 0 && dials) {
-      auto c = link_config(a, stage, settings, true);
+      auto c = link_config(a, stage, settings, Glm53StageModel::row_bytes_of(start.dir), true);
       c.host = at.peer.host, c.port = at.peer.port;
       next = std::make_unique<link::Link>(c);
     }

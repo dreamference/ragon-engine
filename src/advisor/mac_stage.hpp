@@ -53,7 +53,7 @@ struct StageFiles {
   std::vector<metal::StageTensor> tensors, table;
 };
 StageFiles read_stage_files(const std::filesystem::path& dir, int stage);
-uint32_t row_bytes(const StageFiles& files);  // of a row between the stages, StageModel::row_bytes() before the load
+uint32_t row_bytes(const StageFiles& files, int stage);  // a row's between the stages: StageModel::row_bytes() before the load
 
 // What the loader plans besides the weights. A loader without a measurement plans the caps (at_caps).
 struct StageLoad {
