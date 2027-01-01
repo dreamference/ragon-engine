@@ -137,6 +137,30 @@ def cancellation(chain, case):
             front.process.kill()
             front.process.wait()
         return
+    if case == "room":
+        # A drained burst gives its room back: the next queued job fits, so the cancels behind it are read at once.
+        stage, port = chain.serve()
+        front = chain.drive(port)
+        try:
+            burst = [after | {"id": i} for i in range(40)]
+            front.process.stdin.write(lines(burst))
+            front.process.stdin.flush()
+            replies = []
+            while len(replies) < len(burst):
+                if "state" not in (said := front.line()):
+                    replies.append(said)
+            assert all(same(a, want[after["id"]]) for a in replies), replies
+            stage.kill()
+            front.wait("down")
+            # Nobody answers the link for 30 s, so only a cancel can end these two in time.
+            tail, _ = front.process.communicate(lines([job, queued, {"cancel": 7}, {"cancel": "7"}]), timeout=5)
+            replies = [a for a in map(json.loads, tail.splitlines()) if "state" not in a]
+            assert [(a["id"], a["error"]) for a in replies] == [(7, "cancelled"), ("7", "cancelled")], replies
+        finally:
+            for process in (front.process, stage):
+                process.kill()
+                process.wait()
+        return
     if case.startswith("link-"):
         stage, port = chain.serve()
         try:
@@ -203,7 +227,7 @@ def cancellation(chain, case):
         assert f"first_runs={step}\n" in done.stderr, done.stderr
 
 
-CANCEL_CASES = ("prompt", "decode", "queued", "malformed", "oversize", "eof", "finished", "integer", "burst", "pressure", "linkwait", "link-prompt", "link-decode")
+CANCEL_CASES = ("prompt", "decode", "queued", "malformed", "oversize", "eof", "finished", "integer", "burst", "pressure", "room", "linkwait", "link-prompt", "link-decode")
 
 
 def over_the_link(chain):
