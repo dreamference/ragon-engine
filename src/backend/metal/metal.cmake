@@ -8,19 +8,30 @@ enable_language(OBJCXX)
 set(CMAKE_OBJCXX_STANDARD 20)
 set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 
-# kernels.metal becomes a C string in a generated header (a raw literal, split below the compiler's length limit).
-set(_metal_src ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/metal/kernels.metal)
-set(_metal_hdr ${CMAKE_CURRENT_BINARY_DIR}/generated/metal_kernels_src.h)
-add_custom_command(
-  OUTPUT ${_metal_hdr}
-  COMMAND ${CMAKE_COMMAND} -DIN=${_metal_src} -DOUT=${_metal_hdr}
-          -P ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/metal/embed_source.cmake
-  DEPENDS ${_metal_src} ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/metal/embed_source.cmake
-  COMMENT "Embedding kernels.metal")
+# kernels.metal and the vision tower's vision.metal each become a C string in a generated header (a raw literal, split
+# below the compiler's length limit).
+set(_metal_hdr)
+foreach(_pair kernels:kMetalKernelsSource vision:kMetalVisionSource)
+  string(REPLACE ":" ";" _pair ${_pair})
+  list(GET _pair 0 _name)
+  list(GET _pair 1 _symbol)
+  set(_src ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/metal/${_name}.metal)
+  set(_hdr ${CMAKE_CURRENT_BINARY_DIR}/generated/metal_${_name}_src.h)
+  add_custom_command(
+    OUTPUT ${_hdr}
+    COMMAND ${CMAKE_COMMAND} -DIN=${_src} -DOUT=${_hdr} -DNAME=${_symbol}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/metal/embed_source.cmake
+    DEPENDS ${_src} ${CMAKE_CURRENT_SOURCE_DIR}/src/backend/metal/embed_source.cmake
+    COMMENT "Embedding ${_name}.metal")
+  list(APPEND _metal_hdr ${_hdr})
+endforeach()
 
 add_library(ragon_metal STATIC
   src/backend/metal/device.mm
   src/backend/metal/model.mm
+  src/backend/metal/vision.mm
+  src/backend/metal/vision_weights.cpp
+  src/core/safetensors.cpp
   src/backend/metal/stage_ranges.cpp
   src/backend/metal/stage_buffers.mm
   src/backend/metal/flash_next.mm
@@ -40,6 +51,7 @@ target_compile_definitions(ragon_metal PUBLIC RAGON_BACKEND_METAL)
 target_compile_features(ragon_metal PUBLIC cxx_std_20)
 target_compile_options(ragon_metal PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(ragon_metal PUBLIC "-framework Metal" "-framework Foundation" "-framework IOSurface")
+target_link_libraries(ragon_metal PRIVATE nlohmann_json::nlohmann_json)
 
 add_executable(ragon-metal-run tools/metal/ragon_metal_run.mm)
 target_compile_options(ragon-metal-run PRIVATE -fobjc-arc -Wall -Wextra)
@@ -142,6 +154,11 @@ target_compile_features(ragon-metal-plan-tests PRIVATE cxx_std_20)
 target_include_directories(ragon-metal-plan-tests PRIVATE src)
 add_test(NAME metal_plan COMMAND ragon-metal-plan-tests)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/metal_vision_weights_test.cmake)
+# The vision tower's kernels and the tower on made weights against a plain host reference; needs a Metal device, no model.
+add_executable(ragon-metal-vision-tests tests/metal_vision_tests.mm)
+target_compile_options(ragon-metal-vision-tests PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(ragon-metal-vision-tests PRIVATE ragon_metal nlohmann_json::nlohmann_json)
+add_test(NAME metal_vision COMMAND ragon-metal-vision-tests)
 # Whether a stage of the three-Mac advisor chain may load, from the shard headers: host only, no GPU.
 add_executable(ragon-mac-stage-tests tests/mac_stage_tests.cpp src/advisor/mac_stage.cpp)
 target_compile_features(ragon-mac-stage-tests PRIVATE cxx_std_20)

@@ -11,7 +11,6 @@
 #include <nlohmann/json.hpp>
 
 #include "core/safetensors.hpp"
-#include "core/vision_config.hpp"
 
 namespace ragon::metal {
 namespace {
@@ -112,9 +111,9 @@ std::map<std::string, TensorView> find_tower(const std::string& dir) {
 
 }  // namespace
 
-VisionWeights check_vision_weights(const std::string& dir) {
+VisionWeights check_vision_weights(const std::string& dir, const VisionConfig& c) {
   const std::map<std::string, TensorView> found = find_tower(dir);
-  const std::map<std::string, Shape> want = tower(VisionConfig{});
+  const std::map<std::string, Shape> want = tower(c);
   VisionWeights w;
   for (const auto& [name, shape] : want) {
     const auto at = found.find(name);

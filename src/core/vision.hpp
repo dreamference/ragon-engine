@@ -16,6 +16,7 @@
 // (specs/DREAMFERENCE_RAGON_ENGINE_BACKEND.md §2), VisionTower is host code over them.
 #include "backend/device_blocks.hpp"
 #include "core/vision_config.hpp"
+#include "core/vision_positions.hpp"
 
 namespace ragon {
 
@@ -91,13 +92,5 @@ void add_pos(gpu::bf16* x, const gpu::bf16* table, const int* idx, const gpu::bf
 // h[r][c] = float(src[r][c]): an image's rows of the language model's input (its embedding replaces the token's).
 void embed_rows(const gpu::bf16* src, int rows, int hidden, float* h, gpu::Stream s);
 }  // namespace vision_kernels
-
-// The host side of the position embedding and the rotary positions for a gh x gw patch grid, in merge-window order
-// (§20.1): the four bilinear corners into the pos_side x pos_side table and their weights (FP32, as production
-// computes them before the BF16 cast), and each patch's (row, col).
-void vision_positions(int gh, int gw, int merge, int pos_side, std::vector<int>& idx4, std::vector<float>& wt4,
-                      std::vector<int>& rowcol);
-// torch.linspace(start, end, steps) in FP32, as its kernel computes it (the first half from start, the rest from end).
-std::vector<float> torch_linspace(float start, float end, int steps);
 
 }  // namespace ragon

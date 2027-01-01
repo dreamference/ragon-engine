@@ -69,8 +69,9 @@ struct Queue {
   bool concurrent = false;
   bool conc_enc_ = false, first_ = true, overlap_ = false;  // conc_enc_: the open encoder is concurrent
 
-  // Opens the default device and compiles the kernels with safe math (no fast-math: correctness first).
-  void open();
+  // Opens the default device and compiles the kernels with safe math (no fast-math: correctness first): kernels.metal, or
+  // `source` for a queue of its own kernels (the vision tower's, which a server without pictures never compiles).
+  void open(const char* source = nullptr);
   // The pipeline of a kernel; GEMV kernels are specialized by the function constant kRows.
   id<MTLComputePipelineState> pipe(const char* name, uint32_t rows = 0, uint32_t variant = 0);
   // The threadgroup size a fixed-size dispatch of kernel name gets: want when the pipeline allows it; else, when

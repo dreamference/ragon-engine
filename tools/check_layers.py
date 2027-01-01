@@ -66,10 +66,12 @@ LAYERS: dict[str, tuple[str, ...]] = {
         "src/core/drafter.hpp", "src/core/drafter.cpp",
         "src/core/glm53_config.hpp", "src/core/glm53_config.cpp", "src/core/glm53_weights.hpp", "src/core/glm53_weights.cpp",
         "src/core/glm53_model.hpp", "src/core/glm53_model.cu",
-        "src/core/vision.hpp", "src/core/vision.cu", "src/core/vision_config.hpp", "src/core/lora.hpp", "src/core/lora.cpp",
+        "src/core/vision.hpp", "src/core/vision.cu", "src/core/vision_config.hpp", "src/core/vision_positions.hpp",
+        "src/core/lora.hpp", "src/core/lora.cpp",
         "src/core/safetensors.hpp", "src/core/safetensors.cpp", "src/core/load_profile.hpp",
         "src/backend/metal/model.hpp", "src/backend/metal/model.mm", "src/backend/metal/projection.hpp",
         "src/backend/metal/vision_weights.hpp", "src/backend/metal/vision_weights.cpp",
+        "src/backend/metal/vision.hpp", "src/backend/metal/vision.mm",
         # One stage of the Mac advisor chain: its checkpoint ranges and the buffers over them.
         "src/backend/metal/stage_ranges.hpp", "src/backend/metal/stage_ranges.cpp",
         "src/backend/metal/stage_buffers.hpp", "src/backend/metal/stage_buffers.mm",
@@ -101,7 +103,7 @@ LAYERS: dict[str, tuple[str, ...]] = {
     ),
     "kernels": (
         "src/core/attention_body.cuh", "src/core/attention_body_hip.cuh", "src/core/elem.cuh",
-        "src/backend/metal/kernels.metal",
+        "src/backend/metal/kernels.metal", "src/backend/metal/vision.metal",
     ),
     PLATFORM: (
         "src/backend/",

@@ -1,10 +1,12 @@
 // The check of the checkpoint's vision tower before a Mac reads pictures (specs/DREAMFERENCE_RAGON_ENGINE_VISION.md §20.1,
 // §20.9): from the shard headers alone, no weight is read and no buffer made. Host code, tested without a Mac.
-// Only tests call it yet: ragon-serve on a Mac has no option that turns pictures on, and off it must not look at the tower.
+// The tower (vision.hpp) checks its weights with it, and only tests make one yet: ragon-serve on a Mac has no option that turns pictures on, and off it must not look at the tower.
 #pragma once
 
 #include <cstddef>
 #include <string>
+
+#include "core/vision_config.hpp"
 
 namespace ragon::metal {
 
@@ -19,6 +21,7 @@ struct VisionWeights {
 // The tower of the checkpoint in `dir`: every tensor once, in the shard its index names (or in the one file of a checkpoint
 // without an index), BF16 and of its exact shape, and none beside them. An equal number of values is not enough: a
 // transposed matrix has it too. Throws an exception that names the first tensor that is wrong.
-VisionWeights check_vision_weights(const std::string& dir);
+// `c`: the published tower, or a test's small one.
+VisionWeights check_vision_weights(const std::string& dir, const VisionConfig& c = {});
 
 }  // namespace ragon::metal

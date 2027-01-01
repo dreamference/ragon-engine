@@ -1,8 +1,9 @@
-# cmake -DIN=kernels.metal -DOUT=metal_kernels_src.h -P embed_source.cmake
-# Writes `static const char kMetalKernelsSource[] = R"..."  R"..." ...;` in pieces of at most 8000 bytes.
+# cmake -DIN=kernels.metal -DOUT=metal_kernels_src.h -DNAME=kMetalKernelsSource -P embed_source.cmake
+# Writes `static const char NAME[] = R"..."  R"..." ...;` in pieces of at most 8000 bytes.
+get_filename_component(_file ${IN} NAME)
 file(READ ${IN} _src)
 string(LENGTH "${_src}" _len)
-set(_out "// generated from kernels.metal by embed_source.cmake; do not edit\n#pragma once\nstatic const char kMetalKernelsSource[] =\n")
+set(_out "// generated from ${_file} by embed_source.cmake; do not edit\n#pragma once\nstatic const char ${NAME}[] =\n")
 set(_pos 0)
 while(_pos LESS _len)
   string(SUBSTRING "${_src}" ${_pos} 8000 _piece)

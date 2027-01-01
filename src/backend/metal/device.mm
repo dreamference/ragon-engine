@@ -20,7 +20,7 @@ namespace ragon::metal {
   messages.fail(std::string("metal: ") + what + ": " + (err ? [[err localizedDescription] UTF8String] : "(no detail)"), 2);
 }
 
-void Queue::open() {
+void Queue::open(const char* source) {
   dev = MTLCreateSystemDefaultDevice();
   if (!dev) die(messages, "no Metal device", nil);
   q = [dev newCommandQueue];
@@ -28,7 +28,7 @@ void Queue::open() {
   opts.mathMode = MTLMathModeSafe;
   opts.languageVersion = MTLLanguageVersion4_0;  // tensor ops (MetalPerformancePrimitives) for prefill
   NSError* err = nil;
-  lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:kMetalKernelsSource] options:opts error:&err];
+  lib = [dev newLibraryWithSource:[NSString stringWithUTF8String:source ? source : kMetalKernelsSource] options:opts error:&err];
   if (!lib) die(messages, "kernel compile", err);
 }
 
