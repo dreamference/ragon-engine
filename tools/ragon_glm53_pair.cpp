@@ -13,7 +13,7 @@
 // reads, {"prompt_id", "effort", "ids"} (the stop token included), with the pick's gap and logit digest per token,
 // "end" ("stop" or "max_new") and timings. A failed answer (the link lost, stage 1's ERROR) goes to stderr as a
 // JSON line with "error" instead. Before an answer, --question-wait bounds a question's wait for the link
-// (default 30 seconds). The exit code is 3 if any answer fails. The last
+// (default 30 seconds, or --up-wait if that is shorter). The exit code is 3 if any answer fails. The last
 // of three or more stages ends with 3 too when the one before it has not come within --up-wait. Every line carries
 // the run identity (advisor/pair_run.hpp: this binary's sha256, the checkpoint, the cut, the stop set, the chunk)
 // with the prompt ids' sha256 and max_new; answers already in --out are skipped and new ones appended, so a run
@@ -130,7 +130,8 @@ std::string usage_text() {
                "--conversations: questions answered at the same time, 1 (default) to %zu, by turns: every answer is\n"
                "  the one it is alone. Not with --stage-cuts. Stage 1 needs it only above the conversations it holds by itself:\n"
                "  four, or two with --draft and --reuse-mb.\n"
-               "--question-wait: seconds a question can wait for its peer before answering (default 30).\n"
+               "--question-wait: seconds a question can wait for its peer before answering\n"
+               "  (default 30, or --up-wait if that is shorter).\n"
                "--weights: how both stages hold the checkpoint's BF16 matrices, bf16 as stored or w8 at 8 bits a weight;\n"
                "  default %s. w8 pays off for long answers after short prompts and takes 2.6 to 3 GiB less memory a box,\n"
                "  but reads long prompts slower.",
@@ -529,7 +530,8 @@ int run(int argc, char** argv, StageOutput& output) {
     }
     const auto up_wait = startup_wait(a);
     const auto question_wait = std::chrono::seconds(a.count("--question-wait")
-        ? ragon::advisor::whole_number("--question-wait", a.at("--question-wait"), INT_MAX) : 30);
+        ? ragon::advisor::whole_number("--question-wait", a.at("--question-wait"), INT_MAX)
+        : std::min<int64_t>(up_wait.count(), 30));
     const int max_context = a.count("--max-context")
         ? int(ragon::advisor::whole_number("--max-context", a.at("--max-context"), INT_MAX, 1)) : 0;
     Addresses at = addresses(a, stage != 0, dials);

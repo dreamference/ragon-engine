@@ -53,7 +53,7 @@ ssh "$box0" "cd $dir && ./ragon-glm53-pair --check-render --prompts prompts.json
 
 stage0="$stage_command --ckpt $ckpt --stage 0 --layers 0-$((cut - 1)) --peer $addr1:$port \
 --link-key k0 --link-peers peers0 --prompts prompts.jsonl --tokenizer tokenizer.json --efforts $efforts $only_arg \
---weights $weights --max-seconds $max_seconds --out pair.jsonl"
+--weights $weights --question-wait 900 --max-seconds $max_seconds --out pair.jsonl"
 stage1="$stage_command --ckpt $ckpt --stage 1 --layers $cut-$last --listen $port --weights $weights --link-key k1 --link-peers peers1"
 if [[ $shared == on ]]; then
   ssh "$box0" "cd $dir && $stage0 --preflight-only"
