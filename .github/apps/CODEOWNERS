@@ -316,3 +316,4 @@
 /runs/4996.sh @dreamference/engine
 /runs/5058.sh @dreamference/engine
 /src/core/prompt_image.hpp @dreamference/engine
+/cmake/vision_input_host.cmake @dreamference/engine

@@ -4,13 +4,17 @@
 // template's placeholders and URL order on both routes, the room for the pictures of all requests, and the M-RoPE table
 // against get_rope_index's rule. No GPU and no model; the comparisons with production's own pixels need its image
 // (ragon-run --vision-check).
-// The Metal build (RAGON_API_HOST_ONLY) has no image path, so there only the no-image rule runs: an image in the
-// current user turn is a 400 (a dropped image is a made-up answer); one in an earlier turn or a tool output becomes
-// the placeholder text, so a session that once held an image goes on.
+// A server without a vision tower (Metal today) follows the no-image rule: an image in the current user turn is a 400 (a
+// dropped image is a made-up answer); one in an earlier turn or a tool output becomes the placeholder text, so a session
+// that once held an image goes on. A build without the engine (RAGON_API_HOST_ONLY: Metal, or no CUDA compiler) has the
+// pictures' tests where the decoders' libraries are (RAGON_IMAGE_HOST), and never the M-RoPE table, which is the engine's.
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
-#ifndef RAGON_API_HOST_ONLY
+#if !defined(RAGON_API_HOST_ONLY) || defined(RAGON_IMAGE_HOST)
+#define RAGON_TEST_PICTURES
+#endif
+#ifdef RAGON_TEST_PICTURES
 #include <jpeglib.h>
 #include <png.h>
 #include <webp/encode.h>
@@ -38,6 +42,8 @@
 #include "serve/api.hpp"
 #ifndef RAGON_API_HOST_ONLY
 #include "core/engine.hpp"
+#endif
+#ifdef RAGON_TEST_PICTURES
 #include "serve/image_input.hpp"
 #endif
 
@@ -157,7 +163,7 @@ void test_backend_without_vision(const char* backend) {
          "no-image build keeps a text-only agent turn's prompt");
 }
 
-#ifndef RAGON_API_HOST_ONLY
+#ifdef RAGON_TEST_PICTURES
 std::string b64(const std::string& bytes) {
   static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   std::string out;
@@ -614,6 +620,23 @@ void test_patches() {
   expect(a == ragon::kImageTokenBase && b == a + 1 && c == a, "registry: one id per image, from 1,000,000");
 }
 
+// The smallest picture that is not resized, in the values every backend's tower reads first.
+void test_square() {
+  const int pad = 7;
+  for (const auto& [level, bits] : {std::pair<int, uint16_t>{0, 0xbf80}, {255, 0x3f80}}) {  // black is -1, white 1
+    const std::string png = encode_png(std::vector<uint8_t>(256 * 256 * 3, uint8_t(level)), 256, 256, PNG_COLOR_TYPE_RGB, 3);
+    std::vector<int> prompt = {pad};
+    std::vector<ragon::PromptImage> images;
+    ImageRegistry reg;
+    attach_images(prompt, pad, {"data:image/png;base64," + b64(png)}, reg, ProcessorConfig{}, images);
+    expect(prompt == std::vector<int>(64, ragon::kImageTokenBase) && images.size() == 1 && images[0].grid_h == 16 &&
+               images[0].grid_w == 16,
+           "a 256 x 256 picture: 16 x 16 patches, 64 ids");
+    expect(images.size() == 1 && *images[0].patches == std::vector<uint16_t>(256 * 1536, bits),
+           "every value of a picture of one level " + std::to_string(level));
+  }
+}
+
 void test_template_and_expansion() {
   const std::string png = "data:image/png;base64," + b64(encode_png(std::vector<uint8_t>(64 * 64 * 3, 128), 64, 64,
                                                                     PNG_COLOR_TYPE_RGB, 3));
@@ -942,6 +965,9 @@ void test_a_crowd_enters_and_leaves() {
   expect(whole_room_is_free(room), "the crowd gave the whole room back, once");
 }
 
+#endif  // RAGON_TEST_PICTURES
+
+#ifndef RAGON_API_HOST_ONLY
 void test_rope_rows() {
   // [a, b, <vs>, image 2 x 3 merged (6), <ve>, c, <vs>, image 4 x 1 (4), <ve>, d]: transformers' get_rope_index gives
   // text at its running position, an image's (t, h, w) = (P, P + r, P + c), then P + max(rows, cols).
@@ -982,7 +1008,7 @@ void test_rope_rows() {
 
 int main() {
   for (const char* backend : {"HIP", "Metal"}) test_backend_without_vision(backend);
-#ifndef RAGON_API_HOST_ONLY
+#ifdef RAGON_TEST_PICTURES
   test_nvjpeg_takes();
   test_claimed_sizes();
   test_png_text();
@@ -992,11 +1018,14 @@ int main() {
   test_decoders();
   test_resize();
   test_patches();
+  test_square();
   test_template_and_expansion();
   test_pictures_against_the_context();
   test_pictures_of_all_requests();
   test_room_made_as_a_request_enters();
   test_a_crowd_enters_and_leaves();
+#endif
+#ifndef RAGON_API_HOST_ONLY
   test_rope_rows();
 #endif
   std::printf(failures ? "VISION INPUT TESTS FAILED (%d)\n" : "all vision input tests passed\n", failures);

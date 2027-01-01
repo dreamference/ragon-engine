@@ -128,9 +128,7 @@ add_test(NAME choices COMMAND ragon-choices-tests)
 add_executable(ragon-metal-ane-plan-tests tests/metal_ane_plan_tests.cpp)
 target_include_directories(ragon-metal-ane-plan-tests PRIVATE src)
 target_link_libraries(ragon-metal-ane-plan-tests PRIVATE ragon_metal)
-add_executable(ragon-vision-input-tests tests/vision_input_tests.cpp)  # host only: the refusal of images (no vision tower)
-target_link_libraries(ragon-vision-input-tests PRIVATE ragon_api_host)
-add_test(NAME vision_input COMMAND ragon-vision-input-tests)
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/vision_input_host.cmake)
 # The memory plan (slot bytes from the model's shape, macOS's available memory, the start and request refusals): host
 # arithmetic, no GPU.
 add_executable(ragon-metal-plan-tests tests/metal_plan_tests.cpp src/serve/host_memory.cpp)

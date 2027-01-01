@@ -918,6 +918,7 @@ else()
     add_library(ragon_api STATIC src/serve/api.cpp src/core/sampling.cpp)
     target_compile_definitions(ragon_api PUBLIC RAGON_API_HOST_ONLY)
     target_link_libraries(ragon_api PUBLIC ragon_tokenizer)
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/vision_input_host.cmake)
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/grammar.cmake)
   endif()
 endif()  # CMAKE_CUDA_COMPILER
