@@ -53,12 +53,14 @@ long host_total_mb();
 // (src/serve/host_memory.cpp), and then nothing is judged.
 long host_available_mb();
 
-// Whether macOS takes back what this program frees, which a program that decodes pictures on a Mac needs: called first in
-// main, before any thread. By default the allocator keeps large freed blocks without a limit, and macOS goes on charging them: 1,879
-// MiB for a picture whose decoding never held more than 1,277, 24 GiB after 24 blocks of growing size. No call gives them
-// back (malloc_zone_pressure_relief does nothing); only MallocLargeCache=0 in the environment a program starts with does,
-// so this starts the program again with it, once. Apple does not document that setting, so the answer is measured on a
-// block of 64 MiB. Always true on other systems.
+// Whether macOS takes back what this program frees: called first in main, before any thread, by the Mac server and by
+// every program that decodes pictures on a Mac. By default the allocator keeps large freed blocks without a limit,
+// and macOS goes on charging them: 1,879 MiB for a picture whose decoding never held more than 1,277, 24 GiB after 24
+// blocks of growing size, 3,231 for text requests of up to 64 MiB. No call gives them back
+// (malloc_zone_pressure_relief does nothing); only MallocLargeCache=0 in the environment a program starts with does,
+// so this starts the program again with it, once: the same process, with its arguments, environment, working folder,
+// descriptors and ignored signals; where that fails the program goes on and the answer is false. Apple does not
+// document that setting, so the answer is measured on a block of 64 MiB. Always true on other systems.
 bool mac_returns_freed_blocks(char** argv);
 
 inline std::string gb(size_t bytes) {

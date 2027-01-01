@@ -1647,6 +1647,7 @@ static uint64_t store_namespace(const std::vector<std::string>& dirs, int chunk,
 }
 
 int main(int argc, char** argv, char** envp) try {
+  const bool freed_returned = mac_returns_freed_blocks(argv);  // may start the program again, so nothing comes before it
   @autoreleasepool {
     std::string model_dir, host = "127.0.0.1", name, pretokenizer = "production", repetition_arg, report = "incomplete";
     std::string api_key = std::getenv("RAGON_API_KEY") ? std::getenv("RAGON_API_KEY") : "";
@@ -1909,6 +1910,9 @@ int main(int argc, char** argv, char** envp) try {
     S.at_ready = ragon::mac_ready_memory(ragon::read_mac_memory,
                                          [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); });
     std::fprintf(stderr, "metal serve: %s\n", mac_ready_line(S.at_ready, host_available_mb()).c_str());
+    if (!freed_returned)
+      std::fprintf(stderr, "metal serve: macOS may keep charging this server for memory it has freed, up to gigabytes after "
+                           "large requests: MallocLargeCache=0 did not take effect\n");
     std::fprintf(stderr, "metal serve: listening on %s:%d\n", host.c_str(), port);
     std::fflush(stderr);
     if (saves) {
