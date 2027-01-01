@@ -98,6 +98,10 @@ set_tests_properties(metal_start_plan_native PROPERTIES TIMEOUT 150 RUN_SERIAL T
 add_test(NAME metal_chat_fields COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_chat_fields_test.py
          $<TARGET_FILE:ragon-serve> $<$<BOOL:${RAGON_GRAMMAR}>:--grammar>)
 set_tests_properties(metal_chat_fields PROPERTIES TIMEOUT 240 RUN_SERIAL TRUE)
+# The memory of large requests goes back to macOS, and the second start that this takes keeps what the first was given.
+add_test(NAME metal_freed_memory COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_freed_memory_test.py
+         $<TARGET_FILE:ragon-serve>)
+set_tests_properties(metal_freed_memory PROPERTIES TIMEOUT 240 RUN_SERIAL TRUE)
 add_executable(ragon-session-start-tests tests/session_start_tests.cpp)  # host only: where a request starts (reopen)
 target_include_directories(ragon-session-start-tests PRIVATE src)
 add_test(NAME session_start COMMAND ragon-session-start-tests)
