@@ -62,7 +62,8 @@ LAYERS: dict[str, tuple[str, ...]] = {
         "src/advisor/",
     ),
     "model": (
-        "src/core/model.hpp", "src/core/model.cu", "src/core/drafter.hpp", "src/core/drafter.cpp",
+        "src/core/model.hpp", "src/core/model_config.hpp", "src/core/model.cu",
+        "src/core/drafter.hpp", "src/core/drafter.cpp",
         "src/core/glm53_config.hpp", "src/core/glm53_config.cpp", "src/core/glm53_weights.hpp", "src/core/glm53_weights.cpp",
         "src/core/glm53_model.hpp", "src/core/glm53_model.cu",
         "src/core/vision.hpp", "src/core/vision.cu", "src/core/vision_config.hpp", "src/core/lora.hpp", "src/core/lora.cpp",
