@@ -144,6 +144,38 @@ void test_reopen_before_picture(const std::string& dir, uint32_t image_id) {
   }
 }
 
+// A record that names a picture all the same (written by other code) is removed at the start, never offered.
+void test_record_with_a_picture(const std::string& dir) {
+  const auto options = opts(dir, 11);
+  std::vector<uint32_t> ids = seq(5, 100);
+  Mem m;
+  m.fill(ids);
+  std::string file;
+  {
+    SessionStore store(options);
+    saved(store.save(ids.data(), ids.size(), 0, m.io()), "save a record to change");
+    file = store.path() + "/" + store.find(ids, 0, 0).name;
+  }
+  // The head is 112 bytes, its own check value last and the one over the ids and the segment list at 96; the ids are at 4096.
+  std::fstream s(file, std::ios::in | std::ios::out | std::ios::binary);
+  std::vector<char> head(112), meta(ids.size() * 4 + 16);
+  s.read(head.data(), long(head.size()));
+  s.seekg(4096).read(meta.data(), long(meta.size()));
+  ids[4] = 1000000;
+  std::memcpy(meta.data() + 16, &ids[4], 4);
+  const uint32_t none = 0, over_meta = ragon::crc32c(meta.data(), meta.size());
+  std::memcpy(head.data() + 96, &over_meta, 4);
+  std::memcpy(head.data() + 108, &none, 4);
+  const uint32_t over_head = ragon::crc32c(head.data(), head.size());
+  std::memcpy(head.data() + 108, &over_head, 4);
+  s.seekp(0).write(head.data(), long(head.size()));
+  s.seekp(4096).write(meta.data(), long(meta.size()));
+  s.close();
+  SessionStore store(options);
+  expect(store.records() == 0 && store.find(ids, 0, 0).name.empty() && files(store.path(), ".rec").empty(),
+         "a record with a picture's id is removed at the start: " + store.scan_note);
+}
+
 }  // namespace
 
 int main() {
@@ -154,9 +186,10 @@ int main() {
   const std::vector<uint32_t> a = seq(21, 100);  // two whole blocks and 5 rows
   Mem ma;
   ma.fill(a);
-  // The first registry id and a later one (core/engine.hpp) obey the same persistence rule.
+  // The first registry id and a later one (core/prompt_image.hpp) obey the same persistence rule.
   test_reopen_before_picture(dir, 1000000);
   test_reopen_before_picture(dir, 1000017);
+  test_record_with_a_picture(dir);
   std::string nsdir;
   // a round trip across a restart: the same bytes, the same scalars
   {
