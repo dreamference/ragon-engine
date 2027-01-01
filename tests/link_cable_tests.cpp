@@ -104,6 +104,8 @@ struct Wire {
   bool lie_bytes = false;
   uint32_t flood = 0;   // the queue that is told of so many writes without a frame, each time it is asked
   uint64_t flooded = 0;
+  Ms poll_takes{0};     // so what comes next is there before the link has read what it has
+  size_t unread = 0;    // the most arrivals a link still held when it asked for more
 
   // Whether memory can still be written with `key`.
   bool takes(uint32_t key) {
@@ -177,7 +179,9 @@ class StandCable : public Cable {
     return true;
   }
   bool poll(std::vector<Arrival>* arrivals, uint64_t* written, std::string* why) override {
+    std::this_thread::sleep_for(wire_.poll_takes);
     std::lock_guard lk(wire_.mu);
+    wire_.unread = std::max(wire_.unread, arrivals->size());
     char c[64];
     while (read(pipe_[0], c, sizeof(c)) > 0) {}
     if (!failed_.empty()) {
@@ -292,10 +296,11 @@ struct Pair {
     l0.reset();
     l1.reset();
   }
-  void start(Link::Decode listener_decodes = decode) {
-    l1 = std::make_unique<Link>(c1, SSL_write, listener_decodes);
+  void start(Link::Decode listener_decodes = decode, Link::Write listener_writes = SSL_write,
+             Link::Decode dialer_decodes = decode, Link::Write dialer_writes = SSL_write) {
+    l1 = std::make_unique<Link>(c1, listener_writes, listener_decodes);
     c0.port = l1->port();
-    l0 = std::make_unique<Link>(c0);
+    l0 = std::make_unique<Link>(c0, dialer_writes, dialer_decodes);
     stage = std::make_unique<StageNode>(m, 1, *l1, nullptr, Us(0));
     front = std::make_unique<Front>(m, *l0, *l0, front_cfg);
   }
@@ -582,6 +587,69 @@ void test_writes_without_frames() {
   expect(ended, "no frames: the connection ends");
 }
 
+// What was read is forgotten, also while there is always more to read: the link holds no more than the slots.
+void test_read_ones_are_forgotten() {
+  Pair p;
+  p.front_cfg.chunk_rows = 2048;
+  p.wire.poll_takes = Ms(3);
+  p.start();
+  expect(p.in_use(), "forgotten: the cable is in use");
+  p.answers("forgotten", 12000);  // 188 fragments
+  std::lock_guard lk(p.wire.mu);
+  std::printf("  %zu arrivals held at most\n", p.wire.unread);
+  expect(p.wire.unread <= 16, "forgotten: no more than the slots");
+}
+
+// The neighbor reads nothing, so TLS takes nothing more from us, and half the slots are read and not reported: nothing
+// is read until they are, and the I/O thread sleeps although there is something to read.
+void test_sleeps_while_it_cannot_report() {
+  static std::atomic<bool> freeze, frozen, fill, blocked;
+  static std::atomic<int> tries, dialer;
+  freeze = frozen = fill = blocked = false;
+  tries = 0;
+  Pair p;
+  p.front_cfg.chunk_rows = 2048;
+  p.c0.dead_after = p.c1.dead_after = Ms(10000);
+  p.start(
+      decode,
+      [](SSL* ssl, const void* from, int n) {
+        ++tries;
+        static const char junk[65536] = {};
+        while (fill && send(SSL_get_fd(ssl), junk, sizeof(junk), MSG_DONTWAIT) > 0) {}
+        const int wrote = SSL_write(ssl, from, n);
+        blocked = fill && wrote <= 0;
+        return wrote;
+      },
+      [](const uint8_t* in, Header* h) {
+        for (; freeze; std::this_thread::sleep_for(Ms(1))) frozen = true;
+        return decode(in, h);
+      },
+      [](SSL* ssl, const void* from, int n) {
+        dialer = SSL_get_fd(ssl);
+        return SSL_write(ssl, from, n);
+      });
+  expect(p.in_use(), "sleeps: the cable is in use");
+  p.wire.hold(true);
+  std::thread ask([&] { p.front->generate(prompt_of(2000, 3), 1); });
+  expect(until([&] { return p.wire.written() >= 16; }), "sleeps: all the slots are used");
+  freeze = true;
+  expect(until([&] { return frozen.load(); }), "sleeps: the neighbor reads nothing");
+  fill = true;
+  expect(until([&] { return blocked.load(); }), "sleeps: TLS takes nothing more");
+  p.wire.hold(false);
+  expect(until([&] { return p.l1->stats().cable_bytes_received >= 8 * (256u << 10); }), "sleeps: half the slots are read");
+  expect(send(dialer, "x", 1, MSG_DONTWAIT) == 1, "sleeps: there is something to read");
+  std::this_thread::sleep_for(Ms(50));
+  const int before = tries;
+  std::this_thread::sleep_for(Ms(300));
+  const int turns = tries - before;
+  std::printf("  %d turns in 300 ms\n", turns);
+  expect(blocked && turns < 50, "sleeps: only the PINGs wake it, 3 times");
+  fill = freeze = false;
+  p.l0->stop();
+  ask.join();
+}
+
 // A frame that says its bytes came by the cable where no cable was agreed ends the connection.
 void test_cable_frame_without_a_cable() {
   Pair p;
@@ -651,6 +719,8 @@ int main(int argc, char** argv) {
       {"other_bytes_than_the_frames", test_other_bytes_than_the_frames},
       {"a_slot_waits_until_it_is_read", test_a_slot_waits_until_it_is_read},
       {"writes_without_frames", test_writes_without_frames},
+      {"read_ones_are_forgotten", test_read_ones_are_forgotten},
+      {"sleeps_while_it_cannot_report", test_sleeps_while_it_cannot_report},
       {"cable_frame_without_a_cable", test_cable_frame_without_a_cable},
       {"the_ends_text", test_the_ends_text},
       {"no_such_card_here", test_no_such_card_here},
