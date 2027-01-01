@@ -141,10 +141,16 @@ class ChainQueue {
     std::string line;
     std::atomic<bool> cancelled{false};
 
-    // Include the list node and both strings' storage in the waiting budget.
-    static size_t bytes(const Json& id, const std::string& line) {
-      return sizeof(Request) + 2 * sizeof(void*) + line.capacity() + 1 +
-             (id.is_string() ? sizeof(std::string) + id.get_ref<const std::string&>().capacity() + 1 : 0);
+    // The string object includes its inline buffer. Only separately allocated capacity adds to the node's size.
+    static size_t storage(const std::string& value) {
+      std::less<const void*> before;
+      if (!before(value.data(), &value) && before(value.data(), &value + 1)) return 0;
+      return value.capacity() + 1;
+    }
+
+    size_t bytes() const {
+      return sizeof(Request) + 2 * sizeof(void*) + storage(line) +
+             (id.is_string() ? sizeof(std::string) + storage(id.get_ref<const std::string&>()) : 0);
     }
   };
 
@@ -156,19 +162,18 @@ class ChainQueue {
         Json id = nullptr;
         try {
           check(line->size() <= most_, "a job line is longer than " + std::to_string(most_) + " bytes");
-          const auto request = nlohmann::ordered_json::parse(*line);
-          if (request.contains("cancel")) {
+          if (const auto request = nlohmann::ordered_json::parse(*line); request.contains("cancel")) {
             const Json target = request.at("cancel");
             check(request.size() == 1 && (target.is_string() || target.is_number_integer()),
                   "a cancel names one text or integer id");
             cancel(target);
             continue;
+          } else {
+            const auto& key = request.at("id");
+            check(key.is_string() || key.is_number_integer(), "an id is a text or a number");
+            id = key;
           }
-          const auto& key = request.at("id");
-          check(key.is_string() || key.is_number_integer(), "an id is a text or a number");
-          id = key;
-          if (submit(id, std::move(*line))) continue;
-          lines.say({{"id", id}, {"error", "busy"}, {"why", "the job queue is full"}});
+          submit(id, std::move(*line));
         } catch (const std::exception& e) {
           lines.say({{"id", id}, {"error", "bad_job"}, {"why", e.what()}});
         }
@@ -193,7 +198,8 @@ class ChainQueue {
       reply = {{"id", jobs_.front().id}, {"error", "cancelled"}, {"why", "cancelled"}};
     }
     jobs_.pop_front();
-    if (!jobs_.empty()) waiting_bytes_ -= Request::bytes(jobs_.front().id, jobs_.front().line);
+    if (!jobs_.empty()) waiting_bytes_ -= jobs_.front().bytes();
+    room_.notify_one();
   }
 
   void check_input() const {
@@ -201,14 +207,18 @@ class ChainQueue {
   }
 
  private:
-  bool submit(Json& id, std::string&& line) {
-    std::lock_guard lock(mu_);
-    const size_t cost = jobs_.empty() ? 0 : Request::bytes(id, line);
-    if (cost > most_ - waiting_bytes_) return false;
-    jobs_.emplace_back(std::move(id), std::move(line));
-    waiting_bytes_ += cost;
+  void submit(Json& id, std::string&& line) {
+    line.shrink_to_fit();
+    std::list<Request> incoming;
+    incoming.emplace_back(std::move(id), std::move(line));
+    const size_t cost = incoming.front().bytes();
+    std::unique_lock lock(mu_);
+    // Even a legal line larger than the waiting budget including overhead can run when it reaches the front.
+    room_.wait(lock, [&] { return jobs_.empty() || cost <= most_ - waiting_bytes_; });
+    if (!jobs_.empty()) waiting_bytes_ += cost;
+    jobs_.splice(jobs_.end(), incoming);
     ready_.notify_one();
-    return true;
+    if (waiting_bytes_ == most_) room_.wait(lock, [&] { return waiting_bytes_ < most_; });
   }
 
   void cancel(const Json& id) {
@@ -228,7 +238,7 @@ class ChainQueue {
   const size_t most_;
   link::Link* link_;
   std::mutex mu_;
-  std::condition_variable ready_;
+  std::condition_variable ready_, room_;
   std::list<Request> jobs_;  // the front belongs to the worker, the rest share one input line's byte limit
   size_t waiting_bytes_ = 0;
   bool closed_ = false;
