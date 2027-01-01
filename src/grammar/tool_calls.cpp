@@ -94,11 +94,15 @@ ojson custom_tag(const Tool& t, std::size_t index) {
 std::string tool_calls_tag(const ToolCallSpec& spec) {
   if (spec.tools.empty()) throw Error("invalid_tools", "tools: the list is empty");
   ojson tags = ojson::array();
+  const bool custom_only = spec.choice == ToolCallSpec::Choice::kCustomOnly;
+  ojson triggers = custom_only ? ojson::array() : ojson::array({"<tool_call>"});
   bool found = false;
   for (std::size_t i = 0; i < spec.tools.size(); ++i) {
     const Tool& t = spec.tools[i];
+    if (custom_only && t.kind != Tool::Kind::kCustom) continue;
     check_name(t.name, "tools[" + std::to_string(i) + "]");
     if (spec.choice == ToolCallSpec::Choice::kNamed && t.name != spec.named) continue;
+    if (custom_only) triggers.push_back(custom_tool_prefix(t.name));
     found = true;
     tags.push_back(t.kind == Tool::Kind::kCustom ? custom_tag(t, i) : function_tag(t));
   }
@@ -106,9 +110,9 @@ std::string tool_calls_tag(const ToolCallSpec& spec) {
     throw Error("invalid_tools", "tool_choice: the function '" + spec.named + "' is not in tools");
 
   ojson format;
-  if (spec.choice == ToolCallSpec::Choice::kAuto) {
+  if (spec.choice == ToolCallSpec::Choice::kAuto || custom_only) {
     ojson calls = {{"type", "triggered_tags"},
-                   {"triggers", ojson::array({"<tool_call>"})},
+                   {"triggers", triggers},
                    {"tags", tags},
                    {"at_least_one", false},
                    {"stop_after_first", !spec.parallel}};

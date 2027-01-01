@@ -29,8 +29,7 @@
 //   grammar (serve/structured.hpp) masks the host sampler (sample_logits_masked) from the first token, or from the
 //   one after `</think>` when it thinks; speculation verifies under per-row masks (Model::speculate), the GPU pick
 //   loop is off for such requests (it cannot mask). Every other request decodes exactly as without it, ordinary
-//   tools requests too unless --auto-tool-grammar is on. The launcher offers apply_patch as a grammar tool, so its
-//   agent turns are such requests.
+//   tools requests too unless --auto-tool-grammar is on or names. A formatted custom tool also opts into masking.
 // - a thinking budget (serve/thinking_budget.hpp) is a constraint too, from the first token on, the request's grammar
 //   inside it. While it allows every token nothing is masked; only the GPU pick loop is off for the whole request.
 // - the HTTP layer is plain POSIX sockets, HTTP/1.1, one thread a connection, `Connection: close`. The engine
@@ -1110,7 +1109,7 @@ struct Server {
   const ragon::grammar::Vocab* grammar_vocab = nullptr;
   ragon::grammar::Compiler* grammar_compiler = nullptr;
 #endif
-  bool auto_tool_grammar = false;  // --auto-tool-grammar: ordinary tools requests take a grammar too
+  ragon::serve::AutoToolGrammar auto_tool_grammar = ragon::serve::AutoToolGrammar::Off;
   bool late_reminders = false;     // --late-reminders: a late developer message stays in its place
 };
 
@@ -1604,7 +1603,8 @@ int usage() {
                "[--repetition-report incomplete|completed] [--api-key KEY] [--pretokenizer production|checkpoint] "
                "[--draft DIR [--spec-block N] [--sparse-head-dir DIR]] [--sessions N] [--reopen memory|off|DIR (default memory)] "
                "[--host-reserve-mb MB] [--admit-reserve-mb MB] [--start-wait-seconds S (default 120)] [--telemetry ENDPOINT] "
-               "[--auto-tool-grammar on|off] [--stray-think-end on|off (default off)] [--late-reminders on|off (default off)]\n");
+               "[--auto-tool-grammar off|names|custom|on] [--stray-think-end on|off (default off)] [--late-reminders on|off (default off)]\n");
+  std::fputs(ragon::serve::kAutoToolGrammarHelp, stderr);
   return 2;
 }
 
@@ -1665,7 +1665,8 @@ int main(int argc, char** argv, char** envp) try {
     std::optional<std::string> telemetry;  // --telemetry: the local telemetry writer's endpoint
     long admit_reserve_mb = metal_admit_reserve_mb(memsize);
     long start_wait_s = kMetalStartWaitSeconds;
-    bool auto_tool_grammar = false, stray_think_end = false, late_reminders = false;
+    ragon::serve::AutoToolGrammar auto_tool_grammar = ragon::serve::AutoToolGrammar::Off;
+    bool stray_think_end = false, late_reminders = false;
     const ragon::serve::Switch switches[] = {
         {"--auto-tool-grammar", "RAGON_AUTO_TOOL_GRAMMAR", &auto_tool_grammar},
         {"--stray-think-end", "RAGON_STRAY_THINK_END", &stray_think_end},
@@ -1680,6 +1681,10 @@ int main(int argc, char** argv, char** envp) try {
         }
         return argv[++i];
       };
+      if (a == "--help") {
+        usage();
+        return 0;
+      }
       if (a == "--model") model_dir = next();
       else if (a == "--host") host = next();
       else if (a == "--port") port = ragon::link::port_number(a, next());

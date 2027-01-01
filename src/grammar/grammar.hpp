@@ -117,7 +117,7 @@ struct Tool {
 
 struct ToolCallSpec {
   std::vector<Tool> tools;
-  enum class Choice { kAuto, kRequired, kNamed } choice = Choice::kAuto;
+  enum class Choice { kAuto, kRequired, kNamed, kCustomOnly } choice = Choice::kAuto;
   std::string named;                      // kNamed: the function tool_choice names
   // response_format with tools offered (vllm#39929): the payload is `json | calls`. Set at most one.
   std::optional<nlohmann::ordered_json> json_schema;

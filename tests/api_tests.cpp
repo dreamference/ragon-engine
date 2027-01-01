@@ -969,13 +969,14 @@ static void test_switches() {
 // The start log says what an ordinary tools request takes; without structured output the setting does nothing.
 static void test_auto_tool_grammar_line() {
   using ragon::serve::auto_tool_grammar_line;
-  EXPECT(auto_tool_grammar_line(true, false) ==
+  using ragon::serve::AutoToolGrammar;
+  EXPECT(auto_tool_grammar_line(true, AutoToolGrammar::Off) ==
          "ordinary tool requests: no grammar (--auto-tool-grammar off, the default)");
-  EXPECT(auto_tool_grammar_line(true, true) ==
+  EXPECT(auto_tool_grammar_line(true, AutoToolGrammar::On) ==
          "ordinary tool requests: a grammar from <tool_call> on (--auto-tool-grammar on)");
-  EXPECT(auto_tool_grammar_line(false, true) ==
+  EXPECT(auto_tool_grammar_line(false, AutoToolGrammar::On) ==
          "ordinary tool requests: no grammar, structured output is off (--auto-tool-grammar on has no effect)");
-  EXPECT(auto_tool_grammar_line(false, false) ==
+  EXPECT(auto_tool_grammar_line(false, AutoToolGrammar::Off) ==
          "ordinary tool requests: no grammar, structured output is off (--auto-tool-grammar off)");
 }
 

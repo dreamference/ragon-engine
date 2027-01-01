@@ -1349,8 +1349,11 @@ Request parse_responses_request(const json& sent, bool vision, bool namespaces, 
   // tool_choice in either shape (named_tool reads both) and parallel_tool_calls as chat reads them.
   for (const char* k : {"model", "stream", "temperature", "top_p", "top_k", "min_p", "presence_penalty",
                         "repetition_penalty", "seed", "stop", "chat_template_kwargs", "repetition_detection",
-                        "tool_choice", "parallel_tool_calls"})
+                        "tool_choice", "parallel_tool_calls", "thinking_token_budget"})
     if (body.contains(k)) chat[k] = body[k];
+  // ignore_eos is a chat/completions extension. Validate its conflict when a Responses request opts into a budget.
+  if (chat.contains("thinking_token_budget") && !chat["thinking_token_budget"].is_null() && body.contains("ignore_eos"))
+    chat["ignore_eos"] = body["ignore_eos"];
   if (body.contains("max_output_tokens") && body["max_output_tokens"].is_number()) chat["max_tokens"] = body["max_output_tokens"];
   if (body.contains("reasoning") && body["reasoning"].is_object() && body["reasoning"].contains("effort") &&
       body["reasoning"]["effort"].is_string()) {

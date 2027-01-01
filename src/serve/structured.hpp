@@ -14,6 +14,7 @@
 #include "core/constraint.hpp"
 #include "grammar/grammar.hpp"
 #include "serve/api.hpp"
+#include "serve/switches.hpp"
 
 namespace ragon::serve {
 
@@ -77,13 +78,14 @@ inline grammar::ToolCallSpec tool_spec(const json& tools, grammar::ToolCallSpec:
 //   - response_format: the JSON answer, or with tools under auto the JSON answer or calls;
 //   - under auto, a custom tool with a grammar format, or parallel_tool_calls false: free text, and from "<tool_call>"
 //     on a call of an offered tool (a custom tool's input in its grammar); one call when not parallel;
-//   - `auto_tools` (--auto-tool-grammar, off by default): the same for every other request with tools;
+//   - for parallel auto calls without a response format, the start option can constrain names only, custom inputs
+//     only, or all offered tools as above (on);
 //   - anything else: nothing, so the request runs exactly as without the knob. An ordinary tools request is one: the
 //     model was not trained under this mask, so by default it samples freely and can write a call to a name the
 //     request did not offer (2.5-6.2 % of sampled first code-tool calls on the HIP build); the client refuses that call.
 // Completions take only response_format. Throws grammar::Error (a 400 with its code and the stage 1 text) or
 // std::invalid_argument (a 400).
-inline std::optional<grammar::Grammar> request_grammar(grammar::Compiler& c, const Request& r, bool auto_tools) {
+inline std::optional<grammar::Grammar> request_grammar(grammar::Compiler& c, const Request& r, AutoToolGrammar mode) {
   using Choice = grammar::ToolCallSpec::Choice;
   const bool tools = r.chat && !r.tools.empty();
   if (r.chat && !r.tool_choice_named.empty() && r.tools.empty())
@@ -104,8 +106,15 @@ inline std::optional<grammar::Grammar> request_grammar(grammar::Compiler& c, con
       throw std::invalid_argument(param + " must be an object");
     schema = rf["json_schema"]["schema"];
   }
-  if (tools && (auto_tools || !r.response_format.is_null() || !r.custom_formats.empty() || !r.parallel_tool_calls)) {
+  const bool explicit_format = !r.response_format.is_null() || !r.parallel_tool_calls;
+  if (tools && (explicit_format || !r.custom_formats.empty() || mode == AutoToolGrammar::On ||
+                mode == AutoToolGrammar::Names)) {
     grammar::ToolCallSpec s = tool_spec(r.tools, Choice::kAuto, r.custom_formats);
+    if (!explicit_format && mode == AutoToolGrammar::Names) {
+      // A function tag without declared keys already accepts any text inside the named call.
+      for (grammar::Tool& t : s.tools) t.params.clear();
+    }
+    if (!explicit_format && mode == AutoToolGrammar::Custom) s.choice = Choice::kCustomOnly;
     if (schema) s.json_schema = *schema;
     else if (!r.response_format.is_null()) s.json_object = true;
     s.json_param = param;

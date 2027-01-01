@@ -73,9 +73,7 @@
 // given; at fewer nothing changes. Off is the server before stage 11. Greedy output is
 // the same token for token either way.
 //
-// --auto-tool-grammar on|off (RAGON_AUTO_TOOL_GRAMMAR 1/0; default off): whether an ordinary tools request (tool_choice
-// auto, function tools, no response_format, parallel calls allowed) is held to the offered tools' names and parameters
-// from "<tool_call>" on. Requests that ask for a grammar take theirs either way, and RAGON_STRUCTURED=0 turns all off.
+// --auto-tool-grammar (API §3; default off): the grammar of parallel auto calls without a response format.
 //
 // --stray-think-end on|off (RAGON_STRAY_THINK_END 1/0; default off): with thinking off, whether a "</think>" the model
 // writes at the start of a line of its answer ends that answer (StrayThinkEnd). Off, every such tag is text.
@@ -392,7 +390,7 @@ struct ServerContext {
   // what the request asks for with a grammar (serve/structured.hpp). Off: those fields are not enforced and no path
   // changes.
   bool structured = false;
-  bool auto_tool_grammar = false;  // --auto-tool-grammar: ordinary tools requests take a grammar too
+  ragon::serve::AutoToolGrammar auto_tool_grammar = ragon::serve::AutoToolGrammar::Off;
   bool stray_think_end = false;    // --stray-think-end: a stray "</think>" ends the answer
   bool late_reminders = false;     // --late-reminders: a late developer message stays in its place
 #ifdef RAGON_HAS_GRAMMAR
@@ -2845,7 +2843,8 @@ int main(int argc, char** argv) try {
   std::optional<int> sessions_arg, max_context_arg, batch_arg;
   long host_reserve_mb = 16384, admit_reserve_mb = 8192, auto_size = 1, fair_pairing = -1, fanout_plain_above = -1,
        fanout_gang_above = -1, fanout_default = 1, fanout_draft_block = -1;
-  bool auto_tool_grammar = false, stray_think_end = false, late_reminders = false;
+  ragon::serve::AutoToolGrammar auto_tool_grammar = ragon::serve::AutoToolGrammar::Off;
+  bool stray_think_end = false, late_reminders = false;
   const ragon::serve::Switch switches[] = {
       {"--auto-tool-grammar", "RAGON_AUTO_TOOL_GRAMMAR", &auto_tool_grammar},
       {"--stray-think-end", "RAGON_STRAY_THINK_END", &stray_think_end},
@@ -2871,8 +2870,16 @@ int main(int argc, char** argv) try {
   std::optional<std::string> telemetry;  // --telemetry: the local telemetry writer's endpoint
   std::shared_ptr<ragon::serve::SpanSender> spans;
   int max_loras_per_batch = 4, max_loaded_loras = 8;
+  auto usage = [] {
+    std::cerr << "usage: ragon-serve --model DIR [--host H] [--port P] [--served-model-name N] [--max-context N] [--draft DIR [--drafter ID=DIR ...] [--drafter-routes FILE] [--draft-block N] [--tree N] [--draft-off-below X] [--draft-off-wide 0|1] [--draft-head sparse|full [--sparse-head-dir DIR] [--sparse-head-dynamic N] [--sparse-head-batch N]]] [--pretokenizer production|checkpoint] [--prefix-checkpoints N] [--checkpoint-limit N] [--branch-checkpoint-min N] [--prefix-kv-mb N] [--keepalive-seconds N] [--telemetry ENDPOINT] [--sessions N] [--session-protect-seconds S] [--batch N] [--prefill-chunk-contended N] [--side-prefill N] [--side-share N] [--fair-pairing 1|0] [--decode-floor F|on] [--prefill-max-hold S] [--floor-side-chunk N] [--host-reserve-mb N] [--admit-reserve-mb N] [--auto-size 1|0] [--plan-only] [--draft-bf16] [--repetition-detection P,p,R,K|off] [--repetition-report incomplete|completed] [--kv-pool-mb N | --kv-flat] [--fanout-plain-above N] [--fanout-gang-above N] [--fanout-default on|off] [--fanout-draft-block N] [--auto-tool-grammar off|names|custom|on] [--stray-think-end on|off (default off)] [--late-reminders on|off (default off)] [--vision on|off] [--vision-max-pixels N] [--vision-cache-mb N] [--jpeg-decoder gpu|cpu] [--lora-library DIR [--lora-paths NAME=DIR,...] [--max-loras-per-batch N] [--max-loaded-loras N]] [--api-key KEY | --api-key-file F]\n"
+              << ragon::serve::kAutoToolGrammarHelp;
+  };
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
+    if (a == "--help") {
+      usage();
+      return 0;
+    }
     auto next = [&]() -> std::string {
       if (i + 1 >= argc) {
         std::cerr << a << " needs a value\n";
@@ -2948,7 +2955,8 @@ int main(int argc, char** argv) try {
     }
     else if (const ragon::serve::Switch* s = ragon::serve::find_switch(switches, a)) {
       if (!s->set(next())) {
-        std::cerr << a << " must be on or off\n";
+        if (a == "--auto-tool-grammar") std::cerr << ragon::serve::kAutoToolGrammarHelp;
+        else std::cerr << a << " must be on or off\n";
         return 2;
       }
     }
@@ -2967,7 +2975,7 @@ int main(int argc, char** argv) try {
     }
   }
   if (model_dir.empty()) {
-    std::cerr << "usage: ragon-serve --model DIR [--host H] [--port P] [--served-model-name N] [--max-context N] [--draft DIR [--drafter ID=DIR ...] [--drafter-routes FILE] [--draft-block N] [--tree N] [--draft-off-below X] [--draft-off-wide 0|1] [--draft-head sparse|full [--sparse-head-dir DIR] [--sparse-head-dynamic N] [--sparse-head-batch N]]] [--pretokenizer production|checkpoint] [--prefix-checkpoints N] [--checkpoint-limit N] [--branch-checkpoint-min N] [--prefix-kv-mb N] [--keepalive-seconds N] [--telemetry ENDPOINT] [--sessions N] [--session-protect-seconds S] [--batch N] [--prefill-chunk-contended N] [--side-prefill N] [--side-share N] [--fair-pairing 1|0] [--decode-floor F|on] [--prefill-max-hold S] [--floor-side-chunk N] [--host-reserve-mb N] [--admit-reserve-mb N] [--auto-size 1|0] [--plan-only] [--draft-bf16] [--repetition-detection P,p,R,K|off] [--repetition-report incomplete|completed] [--kv-pool-mb N | --kv-flat] [--fanout-plain-above N] [--fanout-gang-above N] [--fanout-default on|off] [--fanout-draft-block N] [--auto-tool-grammar on|off] [--stray-think-end on|off (default off)] [--late-reminders on|off (default off)] [--vision on|off] [--vision-max-pixels N] [--vision-cache-mb N] [--jpeg-decoder gpu|cpu] [--lora-library DIR [--lora-paths NAME=DIR,...] [--max-loras-per-batch N] [--max-loaded-loras N]] [--api-key KEY | --api-key-file F]\n";
+    usage();
     return 2;
   }
   for (auto [flag, v] : {std::pair<const char*, std::optional<int>>{"--sessions", sessions_arg},
@@ -3147,7 +3155,8 @@ int main(int argc, char** argv) try {
     }
   }
   if (const char* bad = ragon::serve::read_switch_env(switches)) {
-    std::cerr << bad << " must be on or off\n";
+    if (std::string(bad) == "RAGON_AUTO_TOOL_GRAMMAR") std::cerr << bad << ": " << ragon::serve::kAutoToolGrammarHelp;
+    else std::cerr << bad << " must be on or off\n";
     return 2;
   }
   if (decode_floor < 0 || prefill_max_hold < 0 || floor_side_chunk < 0) {

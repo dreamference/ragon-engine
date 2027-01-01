@@ -134,7 +134,7 @@ struct Request {
   // `ignore_eos` (chat, completions; API §3, the vLLM-shaped extension): the output runs to its token cap, the
   // end-of-sequence token and <|im_end|> never chosen (serve/stop_ban.hpp). Needs a cap; refused with structured output.
   bool ignore_eos = false;
-  // `thinking_token_budget` (chat; API §3): the most tokens before `</think>` (serve/thinking_budget.hpp), -1 for no
+  // `thinking_token_budget` (chat and Responses; API §3): the most tokens before `</think>` (serve/thinking_budget.hpp), -1 for no
   // limit. Nothing with thinking off or a continued answer, whose thinking is over. Not with ignore_eos.
   int thinking_budget = -1;
   // `tool_stream` (chat, streamed; API §3): a tool call goes out while the model writes it, not whole at its end.
