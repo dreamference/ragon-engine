@@ -1464,9 +1464,9 @@ void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const
     sh_observe(ids, cut ? cut : T, pos0);
     if (cut) {
       Snap& P = snap_buf(ck);
+      P.saved = false;  // until the last sync below: a picture may still be refused
       snap_host(P);
       P.logits.clear();  // only the last row's logits are computed
-      P.saved = true;
       sh_observe(ids + cut, T - cut, pos0 + cut);
     }
   }
@@ -1548,6 +1548,7 @@ void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const
     return;
   }
   const double th = q_->sync();
+  if (cut) snap_buf(ck).saved = true;
   gpu_s += th;
   if (prof_) prof[3] += th;
 }
