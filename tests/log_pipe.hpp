@@ -2,9 +2,11 @@
 // (advisor/stage_output.hpp): a log and its reader, who may pause (POSIX).
 #pragma once
 
+#include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <future>
@@ -13,7 +15,6 @@
 #include <ostream>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 
 #include "advisor/stage_output.hpp"
@@ -32,8 +33,20 @@ class LogPipe {
   void say(std::string_view line) { output_->note(line); }
   // The reader pauses until line() or rest(): another message has filled the pipe and its writer waits.
   void pause() {
-    say(filler());
-    while (!full()) std::this_thread::yield();
+    // A Mac pipe can grow after poll first calls it full. Fill it from this thread before the driver runs.
+    const std::string_view line = filler();
+    const int flags = fcntl(fd_[1], F_GETFL);
+    if (flags < 0 || fcntl(fd_[1], F_SETFL, flags | O_NONBLOCK) < 0) std::abort();
+    size_t sent = 0;
+    while (sent < line.size()) {
+      const ssize_t n = write(fd_[1], line.data() + sent, line.size() - sent);
+      if (n > 0) sent += size_t(n);
+      else if (n < 0 && errno == EINTR) continue;
+      else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+      else std::abort();
+    }
+    if (sent == line.size() || fcntl(fd_[1], F_SETFL, flags) < 0) std::abort();
+    say(line.substr(sent));  // completes the same filler line once the reader resumes
   }
   bool full() const {
     pollfd p{fd_[1], POLLOUT, 0};
