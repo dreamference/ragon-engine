@@ -197,6 +197,10 @@ wrong options and 75 when it is switched off or the Mac has too little memory.
 
 Start the last stage first: stage 1 prints `stage 1 listening on port P` only once stage 2 has let it in, so that line
 means the rest of the chain is there. `--up-wait S` (900) is how long a stage waits for the next one.
+It is also how long the last of three or more stages stays without the one before it, at the start or later: a middle stage
+dials the next one before it loads, so a slow load is no absence, and a middle stage that could not start leaves no model
+loaded behind it. The last stage then ends with 3. Stage 0 waits once for each outage: the questions left when that wait
+ends fail at once with `advisor_peer_lost`, until the link has been up again. The pair tool (section 7) does all of this too.
 Every stage listens on its `--listen` port before it loads and is refused at once when the port is taken; until the rest
 of the chain is there it only answers questions (section 1) and closes a `HELLO` without a reply. `HELLO` compares
 the program's sha256 and the two model files that are whole on every Mac, so all three run the same copied binary.

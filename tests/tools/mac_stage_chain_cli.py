@@ -528,6 +528,28 @@ class MacChain(unittest.TestCase):
         self.assertIsNone(again[1].poll())
         self.assertEqual(self.ask()[:2], (0, self.whole))  # a new driver finds the chain whole
 
+    def test_a_middle_stage_lost_for_good_is_waited_for_once(self):
+        """Inside the first of three answers. Stage 0 waits for it once, and the last stage does not stay without it."""
+        last = self.start(2, up_wait=3)
+        self.listening(2, last)
+        middle = self.start(1)
+        self.listening(1, middle)
+
+        def kill():
+            middle.send_signal(signal.SIGKILL)
+            middle.wait(timeout=START_S)
+            self.relays[1].port = None
+
+        self.relays[1].after((len(PROMPTS[0]) + 2) * ROW, kill)
+        rc, answers, err = self.ask(up_wait=3)
+        self.assertEqual((rc, answers), (3, []), err)
+        failed = [json.loads(line)["prompt_id"] for line in err.splitlines() if line.startswith('{"prompt_id"')]
+        self.assertEqual(failed, ["t0", "t1", "t2"])
+        self.assertEqual(err.count("stage 0: stage 1 is still away"), 1, err)
+        code, _, err = self.ends(last)
+        self.assertEqual(code, 3, err)
+        self.assertIn("stage 2: stage 1 was away for 3 s", err)
+
     def test_silence_on_either_hop_ends_one_answer(self):
         for hop in (1, 2):
             with self.subTest(hop=hop):
@@ -653,9 +675,9 @@ class MacChain(unittest.TestCase):
 
     @unittest.skipIf(BUILT, "the CPU fixture controls when the middle stage finishes loading")
     def test_last_stage_accepts_a_slow_loading_middle(self):
-        last = self.start(2, up_wait=1)
-        self.assertIn("stage 2 listening on port", self.listening(2, last))
-        with tempfile.TemporaryDirectory() as folder:
+        with tempfile.TemporaryDirectory() as folder:  # before the last stage: on a busy disk it alone can take the second
+            last = self.start(2, up_wait=1)
+            self.assertIn("stage 2 listening on port", self.listening(2, last))
             loaded, go = Path(folder) / "loading", Path(folder) / "continue"
             middle = self.run_program(self.arguments(1), load_gate=(loaded, go))
             ports.wait_loaded(middle, loaded)

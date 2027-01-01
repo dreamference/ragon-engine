@@ -38,6 +38,7 @@ class Glm53StageModel final : public StageModel {
   }
   int layers() const { return 4; }
   size_t session_bytes() const { return 16; }
+  static uint32_t row_bytes_of(const std::string&) { return 4; }
   uint32_t row_bytes() const override { return 4; }
   uint32_t max_rows() const override { return chunk_; }
   bool has_embed() const override { return first_ == 0; }

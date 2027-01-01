@@ -146,6 +146,13 @@ int run(const Options& o, const StageMemoryPolicy& memory, const OpenStageRunner
     up.advisor_peers = down.pinned;
     previous = std::make_unique<link::Link>(up);
   }
+  // Stage 1 dials the next one before its load too, which takes minutes: stage 2 ends without a stage before it. Stage 0
+  // dials after its load, because its connection ends an answer that another stage 0 waits for.
+  down.me = {"ragon-mac-stage " + build.substr(0, 16),
+             "mac chain " + model_id.dump() + " chunk " + std::to_string(kMaxStageChunk),
+             row_bytes(read_stage_files(dir, stage)), uint32_t(stage), kStages};
+  std::unique_ptr<link::Link> next;
+  if (stage == 1) next = std::make_unique<link::Link>(down);
   const auto runner = open({[&output](const std::string& line) { output.note(line); }});
   const auto start = std::chrono::steady_clock::now();
   MacStage loaded(dir, stage, memory, runner->device(), [&] { return runner->buffers(); });
@@ -159,13 +166,9 @@ int run(const Options& o, const StageMemoryPolicy& memory, const OpenStageRunner
           << model.row_bytes() << " bytes";
   output.note(loading.str());
 
-  down.me = {"ragon-mac-stage " + build.substr(0, 16),
-             "mac chain " + model_id.dump() + " chunk " + std::to_string(model.max_rows()), model.row_bytes(),
-             uint32_t(stage), kStages};
   if (previous) previous->identify(down.me);
-  std::unique_ptr<link::Link> next;
   if (stage < kStages - 1) {
-    next = std::make_unique<link::Link>(down);
+    if (!next) next = std::make_unique<link::Link>(down);
     if (!next->wait_up(wait)) {
       output.note("stage " + std::to_string(stage) + ": stage " + std::to_string(stage + 1) + " is not there: " +
                   next->stats().last_failure);
@@ -177,8 +180,7 @@ int run(const Options& o, const StageMemoryPolicy& memory, const OpenStageRunner
     StageServer server(model, *previous, kMaxStageSessions, nullptr, next.get(), say);
     ready = true;
     output.note("stage " + std::to_string(stage) + " listening on port " + std::to_string(previous->port()));
-    server.run();
-    return 0;
+    return server.run(stage > 1 ? std::optional<link::Ms>(wait) : std::nullopt) ? 0 : kFailedExit;
   }
 
   std::FILE* const file = plan.kept.file.get();
@@ -189,9 +191,10 @@ int run(const Options& o, const StageMemoryPolicy& memory, const OpenStageRunner
   const bool stream = StageOutput::ids_asked(file != nullptr);
   if (stream) g.on_token = [&](uint32_t id) { output.token(id); };
   bool failed = false;
+  OutageWait outage(*next, wait);
   for (const PairJob& job : plan.jobs) {
     if (already_answered(plan.kept.done, job)) continue;
-    if (!next->wait_up(wait)) output.note("stage 0: stage 1 is still away: " + next->stats().last_failure);
+    if (outage.gave_up()) output.note("stage 0: stage 1 is still away: " + next->stats().last_failure);
     g.max_new = job.max_new;
     const Answer a = driver.generate(job.tokens, g);
     const bool bad = a.end == Answer::End::kFailed;

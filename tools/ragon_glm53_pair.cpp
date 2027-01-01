@@ -13,7 +13,8 @@
 // reads, {"prompt_id", "effort", "ids"} (the stop token included), with the pick's gap and logit digest per token,
 // "end" ("stop" or "max_new") and timings. A failed answer (the link lost, stage 1's ERROR) goes to stderr as a
 // JSON line with "error" instead and the run goes on with the next prompt once the link is back (at most --up-wait
-// seconds, default 900: stage 1 reloads its weights after a restart); the exit code is then 3. Every line carries
+// seconds for each outage, default 900: stage 1 reloads its weights after a restart); the exit code is then 3. The last
+// of three or more stages ends with 3 too once the one before it was away for --up-wait. Every line carries
 // the run identity (advisor/pair_run.hpp: this binary's sha256, the checkpoint, the cut, the stop set, the chunk)
 // with the prompt ids' sha256 and max_new; answers already in --out are skipped and new ones appended, so a run
 // resumes, but only into an --out of the same identity: any other (a rebuilt binary, another cut, checkpoint or
@@ -226,7 +227,7 @@ PairSettings pair_settings(const std::map<std::string, std::string>& a, int cut,
   return s;
 }
 
-link::LinkConfig link_config(const std::map<std::string, std::string>& a, const Glm53StageModel& st, uint32_t stage,
+link::LinkConfig link_config(const std::map<std::string, std::string>& a, uint32_t stage,
                              const PairSettings& settings, bool next_peer = false) {
   if (!a.count("--link-key") || !a.count("--link-peers")) usage();
   link::LinkConfig c;
@@ -236,7 +237,7 @@ link::LinkConfig link_config(const std::map<std::string, std::string>& a, const 
   c.me.build = "ragon-glm53-pair " + ragon::advisor::file_sha256(ragon::advisor::image_path()).substr(0, 16);
   c.me.manifest = ragon::advisor::link_manifest(settings);
   if (!settings.stage_cuts.empty()) c.me.stages = uint32_t(settings.stage_cuts.size() + 1);
-  c.me.row_bytes = st.row_bytes();
+  c.me.row_bytes = Glm53StageModel::row_bytes_of(a.at("--ckpt"));
   c.me.stage = stage;
   return c;
 }
@@ -336,14 +337,11 @@ Addresses addresses(const std::map<std::string, std::string>& a, bool listens, b
 }
 
 int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int stage, int sessions,
-          const PairSettings& settings, const Addresses& at, std::chrono::seconds up_wait, StageOutput& output) {
-  link::LinkConfig c = link_config(a, st, stage, settings);
-  std::unique_ptr<link::Link> next;
+          const PairSettings& settings, const Addresses& at, std::chrono::seconds up_wait,
+          std::unique_ptr<link::Link> next, StageOutput& output) {
+  link::LinkConfig c = link_config(a, stage, settings);
   if (!st.has_head()) {
-    if (!a.count("--stage-cuts") || !a.count("--peer") || !a.count("--next-link-peers")) usage();
-    auto d = link_config(a, st, stage, settings, true);
-    d.host = at.peer.host, d.port = at.peer.port;
-    next = std::make_unique<link::Link>(d);
+    if (!next) usage();
     // Binding upstream advertises the entire remaining chain as ready for OPEN.
     if (!next->wait_up(up_wait)) {
       output.note(text("stage %d: downstream stage %d unavailable: %s", stage, stage + 1,
@@ -357,8 +355,8 @@ int serve(const std::map<std::string, std::string>& a, Glm53StageModel& st, int 
   output.note(text("stage %d listening on port %u", stage, unsigned(l.port())));
   const auto reuse = reuse_for(a, st, output);
   StageServer server(st, l, sessions, reuse.get(), next.get(), say_to(output));
-  server.run();
-  return 0;
+  // Stage 0 comes and goes with its questions; any other stage before this one serves as long as this one does.
+  return server.run(stage > 1 ? std::optional<link::Ms>(up_wait) : std::nullopt) ? 0 : 3;
 }
 
 int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, const Plan& plan,
@@ -368,7 +366,7 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, cons
   std::unique_ptr<link::Link> l;
   if (!st.has_head()) {
     if (!a.count("--peer")) usage();
-    link::LinkConfig c = link_config(a, st, 0, settings);
+    link::LinkConfig c = link_config(a, 0, settings);
     c.host = at.peer.host, c.port = at.peer.port;
     l = std::make_unique<link::Link>(c);
   }
@@ -389,6 +387,8 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, cons
   int left = 0;
   size_t next = 0;
   std::mutex mu;  // next, failed, left and the lines of the answers
+  std::optional<ragon::advisor::OutageWait> outage;
+  if (l) outage.emplace(*l, up_wait);
   // Each conversation takes the next question in the file's order; the answers are written as they end.
   const auto converse = [&](GenerateConfig g) {
     std::unique_lock lk(mu);
@@ -403,7 +403,7 @@ int drive(const std::map<std::string, std::string>& a, Glm53StageModel& st, cons
         continue;
       }
       lk.unlock();
-      if (l && !l->wait_up(up_wait)) {
+      if (outage && outage->gave_up()) {
         output.note(text("the link is still down after %llds: %s", (long long)up_wait.count(),
                          l->stats().last_failure.c_str()));
       }
@@ -572,6 +572,13 @@ int run(int argc, char** argv, StageOutput& output) {
     if (a.count("--preflight-only")) return 0;
     if (stage != 0) at.held = std::make_shared<link::HeldPort>(at.listen.host, at.listen.port, "--listen",
                                                               link::Addresses::every);
+    // A middle stage dials the next one before its load, which takes minutes: the next one ends without a stage before it.
+    std::unique_ptr<link::Link> next;
+    if (stage != 0 && dials) {
+      auto c = link_config(a, stage, settings, true);
+      c.host = at.peer.host, c.port = at.peer.port;
+      next = std::make_unique<link::Link>(c);
+    }
     const ragon::advisor::MemoryWatchdog guard(memory);  // from before the first weight load to the end of the run
     const auto t0 = std::chrono::steady_clock::now();
     Glm53StageModel st(start.dir, first, last, max_chunk, start.max_context, start.weights, stage, start.shards,
@@ -580,9 +587,8 @@ int run(int argc, char** argv, StageOutput& output) {
                  last, st.layers(), st.has_embed() ? ", embedding" : "", st.has_head() ? ", head" : "",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
                  st.session_bytes() / 1e9));
-    settings.chunk = st.max_rows();
     return stage == 0 ? drive(a, st, plan, settings, at, up_wait, max_seconds, output)
-                      : serve(a, st, stage, sessions, settings, at, up_wait, output);
+                      : serve(a, st, stage, sessions, settings, at, up_wait, std::move(next), output);
   } catch (const BadArguments&) {
     output.note(usage_text());
     return 64;

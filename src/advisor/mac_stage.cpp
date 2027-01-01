@@ -174,6 +174,12 @@ StageFiles read_stage_files(const std::filesystem::path& dir, int stage) {
   return out;
 }
 
+uint32_t row_bytes(const StageFiles& files) {
+  for (const auto& t : files.tensors)  // every layer has one: a value for each of a row's
+    if (t.name.ends_with(".mlp_hyper_connection.hc_norm.weight") && t.shape.size() == 1) return uint32_t(t.shape[0] * 2);
+  fail("no layer names the width of a row");
+}
+
 StageWeights read_stage_weights(const std::filesystem::path& dir, int stage) {
   const StageFiles files = read_stage_files(dir, stage);
   StageWeights w;

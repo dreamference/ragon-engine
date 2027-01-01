@@ -1205,7 +1205,7 @@ class StageCli(unittest.TestCase):
         self.assertIsNone(driver.poll(), "stage 0 waits for its reader")
         rc, out, stderr = self.ends(driver)
         self.assertEqual((rc, out), (3, []))
-        check(stderr, names[:1], 4)  # two more records, each behind its "the link is still down"
+        check(stderr, names[:1], 2)  # two more records; "the link is still down" came once, before the first
 
     def test_a_reader_that_reads_a_little_gets_every_token(self):
         """Less than a page in all the time that ends the run of one that reads nothing, three times over."""

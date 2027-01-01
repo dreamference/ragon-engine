@@ -38,9 +38,9 @@ bool joins_chain(const std::vector<std::string>& args);
 // Opens a tokenizer.json with the model's chat template, for --prompts.
 using OpenPrompts = std::function<PromptIds(const std::string& tokenizer_json)>;
 
-// `memory` and `open` as for stage_command. A serving stage returns only by an exception or a refusal: it is ended by a
-// signal. Exit codes: 0; 1 for a checkpoint, key or link that cannot be used; 3 when an answer failed, the next stage
-// did not come up in time, or the reader of `out` left or read nothing for 5 minutes (stage_output.hpp); 5 when --out
+// `memory` and `open` as for stage_command. A serving stage returns only by an exception, a refusal or, the last one,
+// when stage 1 was away for --up-wait: it is ended by a signal. Exit codes: 0; 1 for a checkpoint, key or link that
+// cannot be used; 3 when an answer failed, the next stage did not come up in time, stage 1 was away as above, or the reader of `out` left or read nothing for 5 minutes (stage_output.hpp); 5 when --out
 // holds another run's answers or is being written, or a prompt's render is not the one its file names; 64 for bad arguments, before anything is opened; kLowMemoryExit (75) when the stage is refused or runs short of memory.
 int chain_command(const std::vector<std::string>& args, const StageMemoryPolicy& memory,
                   const OpenStageRunner& open, const OpenPrompts& prompts, std::ostream& out,

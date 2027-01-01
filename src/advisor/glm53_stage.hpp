@@ -47,6 +47,7 @@ class Glm53StageModel : public StageModel {
   static size_t runtime_bytes(size_t device);
   ~Glm53StageModel() override;
 
+  static uint32_t row_bytes_of(const std::string& dir);  // row_bytes() before the load, from the checkpoint's config.json
   uint32_t row_bytes() const override { return row_bytes_; }
   uint32_t max_rows() const override { return max_rows_; }
   bool has_embed() const override { return embed_; }

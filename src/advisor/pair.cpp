@@ -838,8 +838,10 @@ void StageServer::handle(Event& e) {
   if (sent != Code::kNone) fail(id, e.epoch, Code::kOom, "queueing ROWS reply");
 }
 
-void StageServer::run() {
+bool StageServer::run(std::optional<Ms> most) {
   Event e;
+  bool left = false;
+  auto there = std::chrono::steady_clock::now();  // when the stage before was last seen
   while (!stop_) {
     say_releases(unreleased_, model_mu_, link_.identity().stage, say_);  // also those the link's thread closed
     // Take one event per direction per turn so a busy prefill cannot starve errors.
@@ -850,9 +852,13 @@ void StageServer::run() {
     }
     if (!link_.next(&e, downstream_ ? Ms(0) : Ms(100))) {
       if (link_.stopped()) break;
+      const auto now = std::chrono::steady_clock::now();
+      if (link_.epoch()) there = now;
+      if ((left = most && now - there >= *most)) break;
       if (downstream_ && !returned) events_->wait(Ms(100));
       continue;
     }
+    there = std::chrono::steady_clock::now();
     if (e.type != Event::Type::kMessage) continue;
     std::lock_guard running(model_mu_);
     if (e.epoch != link_.epoch()) continue;
@@ -867,7 +873,20 @@ void StageServer::run() {
     }
   }
   release_epoch(0);
-  say_releases(unreleased_, model_mu_, link_.identity().stage, say_);
+  const uint32_t stage = link_.identity().stage;
+  say_releases(unreleased_, model_mu_, stage, say_);
+  if (!left) return true;
+  const std::string why = link_.stats().last_failure;
+  say_("stage " + std::to_string(stage) + ": stage " + std::to_string(stage - 1) + " was away for " +
+       std::to_string(most->count() / 1000) + " s" + (why.empty() ? "" : ": " + why));
+  return false;
+}
+
+bool OutageWait::gave_up() {
+  std::lock_guard one(mu_);
+  if (link_.epoch() || link_.stats().connections == given_up_ || link_.wait_up(most_)) return false;
+  given_up_ = link_.stats().connections;
+  return true;
 }
 
 }  // namespace ragon::advisor

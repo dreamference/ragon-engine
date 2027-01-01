@@ -177,6 +177,20 @@ class Driver : private link::EpochOwner {
   bool releasing_ = false;  // a lost connection waits for them to end: none starts
 };
 
+// Waits for the next stage before a question, once for each outage: whoever asks meanwhile waits for the same end, and
+// after a wait in vain nobody waits again until the link has been up. Called from any thread.
+class OutageWait {
+ public:
+  OutageWait(link::Link& link, link::Ms most) : link_(link), most_(most) {}
+  bool gave_up();  // true for the one caller whose wait was in vain: it says so
+
+ private:
+  link::Link& link_;
+  const link::Ms most_;
+  std::mutex mu_;
+  std::optional<uint64_t> given_up_;  // the connections there had been when a wait was in vain
+};
+
 // A receiving stage takes OPEN, ROWS, CANCEL and CLOSE on its upstream link. An intermediate (one with `downstream`)
 // runs its layers and forwards the new rows; replies travel back over the same connections, and a failure on either
 // side ends the conversation on both. The final stage answers a chunk without FINAL by ACK and a FINAL chunk by TOKEN
@@ -201,7 +215,9 @@ class StageServer : private link::EpochOwner {
   StageServer(StageModel& stage, link::Link& link, size_t max_sessions = kMaxSessions, PrefixReuse* reuse = nullptr,
               link::Link* downstream = nullptr, Say say = [](std::string_view) {});
   ~StageServer();
-  void run();   // until stop()
+  // Serves until stop(), and then returns true. False, and `say` has said so, once the stage before was away for `most`
+  // without a break: it dials before its own load, so one that loads is there, and one that could not start is not.
+  bool run(std::optional<link::Ms> most = {});
   void stop();  // from another thread
   uint64_t rows_done() const { return rows_done_; }
   // Conversations holding speculation state. Not synchronized: read it on the server's thread (a model's run).
