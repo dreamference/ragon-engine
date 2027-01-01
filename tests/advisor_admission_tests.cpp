@@ -49,10 +49,11 @@ void expect(bool ok, const std::string& what) {
 struct Node {
   enum Type { kOther, kUint, kArray, kObject } type = kOther;
   uint64_t v = 0;
-  std::vector<std::pair<std::string, Node>> members;  // kArray: nameless
+  std::string key;  // empty for an array element or the root
+  std::vector<Node> members;
   std::vector<const Node*> named(const std::string& name) const {
     std::vector<const Node*> out;
-    for (const auto& m : members) if (m.first == name) out.push_back(&m.second);
+    for (const auto& m : members) if (m.key == name) out.push_back(&m);
     return out;
   }
 };
@@ -66,8 +67,9 @@ struct Tree : nlohmann::json_sax<nlohmann::json> {
   size_t around = 0;  // the most containers around any value
   bool put(Node n) {
     around = std::max(around, at.size());
+    n.key = std::move(name);
     if (at.empty()) root = std::move(n);
-    else at.back()->members.emplace_back(std::move(name), std::move(n));
+    else at.back()->members.push_back(std::move(n));
     name.clear();
     return true;
   }
@@ -76,7 +78,7 @@ struct Tree : nlohmann::json_sax<nlohmann::json> {
     n.type = t;
     Node* parent = at.empty() ? nullptr : at.back();
     put(std::move(n));
-    at.push_back(parent ? &parent->members.back().second : &root);
+    at.push_back(parent ? &parent->members.back() : &root);
     return true;
   }
   bool leave() { return at.pop_back(), true; }
@@ -173,8 +175,8 @@ Expected oracle_fresh(const Header& h, const Bytes& p, const OpenLimits& lim) {
 bool u32s(const Node& a, Ids* out) {
   if (a.type != Node::kArray) return false;
   for (const auto& m : a.members) {
-    if (m.second.type != Node::kUint || m.second.v > UINT32_MAX) return false;
-    out->push_back(m.second.v);
+    if (m.type != Node::kUint || m.v > UINT32_MAX) return false;
+    out->push_back(m.v);
   }
   return true;
 }
