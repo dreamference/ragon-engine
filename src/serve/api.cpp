@@ -4,8 +4,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <mutex>
 #include <optional>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -150,12 +153,15 @@ bool continues_final(const json& body) {
   return true;
 }
 
-json canonical_tools(const json& tools, const json& tool_choice) {
+json canonical_tools(const json& tools, const json& tool_choice, std::set<std::string>& dropped) {
   const std::string only = named_tool(tool_choice);
   json out = json::array();
   for (const json& t : tools) {
     if (!t.is_object()) continue;
-    if (t.contains("type") && t["type"].is_string() && t["type"] != "function") continue;
+    if (t.contains("type") && t["type"].is_string() && t["type"] != "function") {
+      dropped.insert(t["type"].get<std::string>());
+      continue;
+    }
     const json& f = t.contains("function") && t["function"].is_object() ? t["function"] : t;
     json fn = json::object();
     fn["description"] = f.contains("description") && f["description"].is_string() ? f["description"] : json();
@@ -180,6 +186,22 @@ void read_response_format(const json& body, Request& r) {
 }
 
 }  // namespace
+
+void log_dropped_tools(const Request& r, const std::string& route) {
+  constexpr size_t kMaxNamed = 32, kMaxLength = 40;
+  static std::mutex mutex;
+  static std::set<std::string> named;
+  std::string types;
+  std::lock_guard<std::mutex> lock(mutex);
+  for (const std::string& type : r.dropped_tools) {
+    // Escaped to ASCII, so no type breaks the line; a cut inside a character is replaced.
+    const std::string quoted = json(type.substr(0, kMaxLength)).dump(-1, ' ', true, json::error_handler_t::replace);
+    if (named.size() < kMaxNamed && named.insert(route + quoted).second) types += (types.empty() ? "" : ", ") + quoted;
+  }
+  if (!types.empty())
+    std::fprintf(stderr, "%s: tools of these types are not offered to the model: %s (each is named once)\n", route.c_str(),
+                 types.c_str());
+}
 
 uint64_t share_scope_of(const std::string& value) {
   if (value.empty()) return 0;
@@ -436,7 +458,8 @@ Request parse_request(const json& sent, bool chat, bool vision, const char* unsu
       if (!opts.enable_thinking.has_value()) opts.enable_thinking = false;
     }
     if (body.contains("tools") && body["tools"].is_array() && body.value("tool_choice", json("auto")) != "none")
-      r.tools = canonical_tools(body["tools"], body.contains("tool_choice") ? body["tool_choice"] : json("auto"));
+      r.tools = canonical_tools(body["tools"], body.contains("tool_choice") ? body["tool_choice"] : json("auto"),
+                                r.dropped_tools);
     read_response_format(body, r);
     const json tool_choice = body.contains("tool_choice") ? body["tool_choice"] : json("auto");
     r.tool_choice_required = tool_choice == "required";
@@ -1290,6 +1313,7 @@ Request parse_responses_request(const json& sent, bool vision, bool namespaces, 
   std::vector<std::string> custom;
   std::vector<Request::CustomFormat> formats;
   std::map<std::string, std::string> tool_namespaces;
+  std::set<std::string> dropped;
   if (body.contains("tools") && body["tools"].is_array()) {
     for (std::size_t i = 0; i < body["tools"].size(); ++i) {
       const json& t = body["tools"][i];
@@ -1334,7 +1358,10 @@ Request parse_responses_request(const json& sent, bool vision, bool namespaces, 
         const std::string ns = t.value("name", "");
         if (t.contains("tools") && t["tools"].is_array())
           for (const json& f : t["tools"]) {
-            if (!f.is_object() || f.value("type", "") != "function" || f.value("name", "").empty()) continue;
+            if (!f.is_object()) continue;
+            const std::string inner = f.value("type", "");
+            if (inner != "function") dropped.insert(inner);
+            if (inner != "function" || f.value("name", "").empty()) continue;
             json fn = {{"name", f.value("name", "")}};
             fn["description"] = f.contains("description") ? f["description"] : json();
             fn["parameters"] = f.contains("parameters") ? f["parameters"] : json();
@@ -1344,7 +1371,10 @@ Request parse_responses_request(const json& sent, bool vision, bool namespaces, 
           }
         continue;
       }
-      if (type != "function") continue;
+      if (type != "function") {
+        dropped.insert(type);
+        continue;
+      }
       json fn = {{"name", t.value("name", "")}};
       fn["description"] = t.contains("description") ? t["description"] : json();
       fn["parameters"] = t.contains("parameters") ? t["parameters"] : json();
@@ -1379,6 +1409,7 @@ Request parse_responses_request(const json& sent, bool vision, bool namespaces, 
   r.custom_tools = std::move(custom);
   r.tool_namespaces = std::move(tool_namespaces);
   if (!r.tools.empty()) r.custom_formats = std::move(formats);
+  if (body.value("tool_choice", json("auto")) != "none") r.dropped_tools = std::move(dropped);
   // `text.format` (json_schema with a flat `schema`, json_object; `text` asks for nothing) as a response_format.
   if (body.contains("text") && body["text"].is_object() && body["text"].contains("format") &&
       body["text"]["format"].is_object()) {

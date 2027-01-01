@@ -5,6 +5,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -91,6 +92,7 @@ struct Request {
   std::vector<std::string> custom_tools;  // Responses `type: custom` tools, offered as one-parameter functions
   // Responses `type: namespace` function tools (parse_responses_request with `namespaces`): name -> namespace.
   std::map<std::string, std::string> tool_namespaces;
+  std::set<std::string> dropped_tools;  // the types of the tools sent that the prompt does not offer (log_dropped_tools)
   // Logprobs, in vLLM's shapes (API §3): chat `logprobs: true` with `top_logprobs: k`; completions
   // `logprobs: k`. k is 0 .. kMaxTopLogprobs.
   bool logprobs = false;
@@ -209,6 +211,10 @@ Request parse_request(const json& body, bool chat, bool vision = false, const ch
 // <system-reminder>, so a message added in the middle of a session leaves the prompt before it as it was.
 Request parse_responses_request(const json& body, bool vision = false, bool namespaces = false,
                                 const char* unsupported_backend = nullptr, bool late_reminders = false);
+
+// Says on stderr which types of tools `r` was sent and does not offer to the model. Each route names a type once in the
+// server's life, and at most 32 types are named in all: the type is the client's text.
+void log_dropped_tools(const Request& r, const std::string& route);
 
 struct ToolCall {
   std::string name;

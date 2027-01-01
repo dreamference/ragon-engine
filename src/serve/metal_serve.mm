@@ -1323,6 +1323,7 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
     if (!job->images.empty())
       job->picture_rows = [tower = S.tower, images = job->images](const ragon::PictureSpan& s) { return tower->rows(images[size_t(s.image)]); };
     Request& q = job->req;
+    log_dropped_tools(q, route);
     identify(q, identity_of([&](std::string name) {
       for (char& ch : name) ch = char(std::tolower(static_cast<unsigned char>(ch)));
       return hr.one(name);

@@ -106,7 +106,6 @@ function(add_request_span_test)
     add_test(NAME responses_completed_call COMMAND ragon-request-span-tests stop)
     add_test(NAME responses_unfinished_call COMMAND ragon-request-span-tests unfinished)
     add_test(NAME responses_dropped_tools COMMAND ragon-request-span-tests dropped)
-    set_tests_properties(responses_dropped_tools PROPERTIES WILL_FAIL TRUE)  # bug #5308
     # The test holds the sender's lock.
     target_link_options(ragon-request-span-tests PRIVATE -Wl,--wrap=pthread_mutex_trylock,--wrap=pthread_mutex_lock,--wrap=pthread_mutex_unlock)
     # Its folder cannot be written: one line with the path and the reason.

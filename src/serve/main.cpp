@@ -2319,6 +2319,7 @@ class Handler : public proxygen::RequestHandler {
       std::string text = take_body();
       json body = json::parse(text);
       job.req = parse_request(body, chat, ctx_.vision, ctx_.unsupported_image_backend);
+      log_dropped_tools(job.req, "chat");
       identify(job.req, identity_);
       job.lora = resolve_adapter(job.req);
       choose_drafter(job);
@@ -2650,6 +2651,7 @@ class Handler : public proxygen::RequestHandler {
       std::string text = take_body();
       job.req = parse_responses_request(json::parse(text), ctx_.vision, false, ctx_.unsupported_image_backend,
                                         ctx_.late_reminders);
+      log_dropped_tools(job.req, "responses");
       identify(job.req, identity_);
       job.lora = resolve_adapter(job.req);
       choose_drafter(job);

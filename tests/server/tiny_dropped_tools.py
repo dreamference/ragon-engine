@@ -12,8 +12,6 @@ GROUP = {"type": "namespace", "name": "multi_agent", "description": "Agents.", "
     {"type": "function", "name": "spawn_agent", "parameters": {"type": "object", "properties": {}}}]}
 WEB_SEARCH = {"type": "web_search"}
 
-BUG = pytest.mark.xfail(strict=True, reason="bug #5308: a tool that is left out is not logged")
-
 
 @pytest.fixture
 def server(tmp_path, pytestconfig, settings_server):
@@ -39,7 +37,6 @@ def dropped(client):
     return [line for line in client.log().splitlines() if "not offered to the model" in line]
 
 
-@pytest.mark.xfail("not config.getoption('--metal')", strict=True, reason="bug #5308: the group is left out and not logged")
 def test_a_tool_group_is_offered_or_named_in_the_log(server):
     plain = respond(server, FUNCTION)
     assert not dropped(server)
@@ -48,7 +45,6 @@ def test_a_tool_group_is_offered_or_named_in_the_log(server):
     assert offered or '"namespace"' in dropped(server)[0]
 
 
-@BUG
 def test_each_route_names_a_type_once(server):
     for _ in range(3):
         respond(server, FUNCTION, WEB_SEARCH)
@@ -58,7 +54,6 @@ def test_each_route_names_a_type_once(server):
     assert all('"web_search"' in line for line in lines)
 
 
-@BUG
 def test_only_what_a_prompt_for_the_model_leaves_out_is_named(server):
     chat(server, WEB_SEARCH, path=TOKENIZE)  # counted and not run
     chat(server, WEB_SEARCH, tool_choice="none")  # the client wants no tools
@@ -68,7 +63,6 @@ def test_only_what_a_prompt_for_the_model_leaves_out_is_named(server):
     assert len(dropped(server)) == 1
 
 
-@BUG
 def test_a_client_cannot_fill_or_forge_the_log(server):
     chat(server, {"type": "a\nforged line: " + "x" * 5000})
     line, = dropped(server)
