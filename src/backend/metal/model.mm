@@ -2236,7 +2236,9 @@ std::vector<uint32_t> Model::lookup(const std::vector<uint32_t>& history, uint32
   seq.push_back(int(anchor));
   const LookupProposal p = lookup_propose(seq, kLookupMax);
   if (p.match < kLookupMatch) return {};
-  return std::vector<uint32_t>(p.tokens.begin(), p.tokens.end());
+  // A picture is never written: a copy stops before its ids.
+  const auto end = std::find_if(p.tokens.begin(), p.tokens.end(), [](int t) { return t >= kImageTokenBase; });
+  return std::vector<uint32_t>(p.tokens.begin(), end);
 }
 
 int Model::speculate(uint32_t anchor, int pos, int B, const std::vector<int>& banned, uint32_t* out,

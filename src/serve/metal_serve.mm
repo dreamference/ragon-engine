@@ -84,6 +84,7 @@
 #include "backend/metal/model.hpp"
 #include "core/constraint.hpp"
 #include "core/mac_memory.hpp"
+#include "core/picture_rope.hpp"
 #include "core/sampling.hpp"
 #include "core/session_start.hpp"
 #include "core/walk.hpp"
@@ -459,6 +460,7 @@ class Engine {
       return;
     }
     std::vector<uint32_t> ids(j.prompt.begin(), j.prompt.end());
+    std::vector<ragon::PictureSpan> pictures = ragon::picture_spans(j.prompt, m_.vocab(), j.images);
     // The start (eng-metal-sessions-1, core/session_start.hpp): the session slot whose sequence the prompt extends,
     // or the latest snapshot at or below the longest common prefix with any slot (restored in place, or copied into
     // another slot: a fork), or a new sequence. Snapshots are taken where the prompt starts feeding (the branch point
@@ -563,10 +565,13 @@ class Engine {
           mid = i;
           break;
         }
-    if (reuse) {
-      feed(ids.data(), int(reuse), P, pre.read_to, mid);
+    // Whatever the slot held: its rows turn as this prompt's pictures say, also where only an answer is written.
+    const bool pictured = !pictures.empty();
+    m_.pictures(std::move(pictures));
+    if (!reuse) m_.reset();
+    if (reuse || pictured) {
+      feed(ids.data(), int(reuse), P, pre.read_to, mid, j.picture_rows);
     } else {
-      m_.reset();
       m_.prefill(ids.data(), mid);
       pre.read_to = mid;
       if (mid < P) {
@@ -846,14 +851,14 @@ class Engine {
   // A feed of 64 rows or more lets a waiting request take a step once it has held the model kFeedHold seconds (a
   // fork's short instruction runs to its first token at once).
   // read_to follows the forwards that finished.
-  void feed(const uint32_t* ids, int from, int to, int& read_to, int at = 0) {
+  void feed(const uint32_t* ids, int from, int to, int& read_to, int at = 0, const Model::PictureRows& rows = nullptr) {
     const int me = cs_;
     for (int s = from; s < to;) {
       const int n = std::min(chunk_, to - s);
       if (at == s) save_snap(at, reopen_ && s > from);  // after a forward: its last row's logits are at's
       if (at > s && at < s + n)  // inside a forward: no logits row at at
         if (const int k = snap_for(at); k >= 0) mark_snap(k, at, false), m_.snap_within(at - s, k);
-      m_.forward(ids + s, n, s, false);
+      m_.forward(ids + s, n, s, false, nullptr, rows);
       read_to = s += n;
       if (s < to && to - from >= 64 && contended() && now_s() - held_since_ > kFeedHold) yield(me);
     }
@@ -1229,6 +1234,8 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
         c->req.n = 1;
         c->req.sampling.seed = choice_seed(job->req.sampling.seed, i);
         c->prompt = job->prompt;
+        c->images = job->images;
+        c->picture_rows = job->picture_rows;  // its start may be gone by then: it reads the prompt itself
         c->route = route;
         c->cancelled = job->cancelled;
         c->fork = true;
