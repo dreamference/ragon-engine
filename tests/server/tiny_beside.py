@@ -25,6 +25,9 @@ TEXT = "/v1/completions"
 RECORDS = blocks(1)
 PREFIX = prompt(RECORDS, 4160, 37)
 TAIL = dict(RECORDS)["A"] + "x" * 64
+# Unlike the tool grammar, which leaves an argument's text free, this binds on every token: a row without its mask
+# goes on with the walk instead of the next quote or comma.
+SCHEMA = {"type": "array", "items": {"enum": list(SYMBOLS)}, "minItems": TOKENS}
 TOOL = {"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}
 
 
@@ -37,6 +40,8 @@ class Case:
     partners: int
     prefix: str
     host_draw: bool = False
+    penalized_partners: bool = False
+    schema: bool = False
 
     @property
     def pool_mb(self):
@@ -46,7 +51,9 @@ class Case:
 
     def name(self):
         return "-".join((self.store, "draft" if self.draft else "plain", "tool" if self.grammar else "text",
-                         "sample" if self.sampled else "greedy", str(self.partners), self.prefix)) + ("-host-draw" if self.host_draw else "")
+                         "sample" if self.sampled else "greedy", str(self.partners), self.prefix)
+                        + ("host-draw",) * self.host_draw + ("penalized-partners",) * self.penalized_partners
+                        + ("schema",) * self.schema)
 
 
 def pytest_generate_tests(metafunc):
@@ -62,9 +69,14 @@ def pytest_generate_tests(metafunc):
         cases.extend(Case("tight", *args, "separate") for args in itertools.product(
             (False, True), (False, True), (False, True), (1, 3, 7)))
         cases.append(Case("paged", False, False, True, 1, "shared", host_draw=True))
+        cases.append(Case("paged", True, False, False, 3, "separate", penalized_partners=True))
     else:
         cases = [Case("paged", False, False, False, 1, "shared"),
                  Case("flat", True, True, True, 3, "separate")]
+    # Partners with other pages and other sampling settings than the subject: a row that takes either from its
+    # neighbour shows here. Shared pages and equal settings would hide it.
+    cases.append(Case("paged", False, False, False, 3, "separate", penalized_partners=True))
+    cases.extend(Case("paged", draft, False, False, 3, "shared", schema=True) for draft in (False, True))
     metafunc.parametrize("case", cases, ids=Case.name)
 
 
@@ -85,6 +97,8 @@ def subject_body(client, case):
         body["presence_penalty"] = 1e-20
     if case.grammar:
         body.update(tools=[TOOL], tool_choice="required")
+    if case.schema:
+        body["response_format"] = {"type": "json_schema", "json_schema": {"name": "symbols", "schema": SCHEMA}}
     return body
 
 
@@ -110,6 +124,9 @@ def check_output(response, case):
         while prefix and prefix[0] == ord("\n"):
             prefix.pop(0)
         assert prefix[:len(header)] == list(header), prefix
+    elif case.schema:
+        items = json.loads("".join(chr(token) for token, _ in rows).rpartition(",")[0] + "]")
+        assert items and set(items) <= set(SYMBOLS), items
     else:
         following = dict(RECORDS)
         symbol = "A"
@@ -137,13 +154,27 @@ def prepare(client, case, count):
     for i in range(count):
         key = f"partner-{i}"
         if case.prefix == "shared":
-            start = parent
+            start, records = parent, RECORDS
         else:
-            start = exact_prompt(cycle(i + 11), split, i)
+            records = cycle(i + 11)
+            start = exact_prompt(records, split, i)
         ids = start + [ord("x")] * 64 + [ord(SYMBOLS[i + 1])]
+        # A penalty on what a row has written parts the two spellings, so greedy rows under it alternate.
         partners.append((key, request_body(client, ids, 192 + 8 * i, temperature=int(case.sampled),
-                                           seed=101 + i, top_k=2)))
+                                           seed=101 + i, top_k=2, presence_penalty=int(case.penalized_partners)),
+                         dict(records)))
     return body, partners
+
+
+def check_partner(text, ask, following, case):
+    """A partner's answer is known too: its own records, walked from its own symbol."""
+    assert len(text) == ask["max_tokens"]
+    symbol = chr(ask["prompt"][-1])
+    for token in text:
+        symbol = following[symbol]
+        twin = TWINS[SYMBOLS.index(symbol)]
+        assert token == symbol or (token == twin and (case.sampled or case.penalized_partners)), (token, symbol)
+    assert not case.penalized_partners or set(text) & set(TWINS), "the partner's penalty moved no token"
 
 
 def decode_started(trace, offset, subject):
@@ -171,7 +202,7 @@ def run_requests(client, body, partners, trace, offset, case):
             barrier = threading.Barrier(len(partners))
 
             def partner(item):
-                key, ask = item
+                key, ask, _ = item
                 barrier.wait(timeout=15)
                 return client.post(TEXT, ask, headers={"thread-id": key})
 
@@ -182,10 +213,11 @@ def run_requests(client, body, partners, trace, offset, case):
                     if state["num_queue_reqs"] and 0 < state["num_running_reqs"] < 8 and state["kv_pages_free"] < 64:
                         waited = True
                         break
-            for (key, ask), future in zip(partners, others, strict=True):
+            for (key, ask, following), future in zip(partners, others, strict=True):
                 answer = future.result()
                 assert answer["usage"]["completion_tokens"] == ask["max_tokens"]
                 assert answer["choices"][0]["finish_reason"] == "length"
+                check_partner(answer["choices"][0]["text"], ask, following, case)
                 cached = answer["usage"]["prompt_tokens_details"]["cached_tokens"]
                 assert (cached >= 4096) == (case.prefix == "shared"), (key, cached)
         return subject.result(), waited
@@ -282,7 +314,7 @@ def bits(score):
 
 
 def test_subject_beside_partners(model, tmp_path, case, isolated):
-    key = case.store, case.pool_mb, case.draft, case.grammar, case.sampled, case.host_draw
+    key = case.store, case.pool_mb, case.draft, case.grammar, case.sampled, case.host_draw, case.schema
     if key not in isolated:
         isolated[key] = run_arm(model, tmp_path, case, 0)[0]
     beside, evidence, widths = run_arm(model, tmp_path, case, case.partners)
@@ -298,9 +330,9 @@ def test_subject_beside_partners(model, tmp_path, case, isolated):
     assert diff["finish"][0] == diff["finish"][1], diff
     assert diff["max_ulps"] <= 4, diff
     if diff["different_ids"]:
-        # sample_topk documents the host/device tie order. Only a joint plain step can exchange
-        # the two equivalent spellings here; the full-row control must stay exact.
-        assert case.sampled and not (case.draft or case.grammar or case.host_draw), diff
+        # sample_topk documents the host/device tie order: the top K on the device puts the lower of two equal ids
+        # first, the host's sort the other way round here. The same draw then names the other spelling on every joint
+        # plain step and on no other, so a wrong seed or generator (a swap on some of the steps) still fails.
+        assert case.sampled and not (case.draft or case.grammar or case.host_draw or case.schema), diff
         for (a, pa), (b, pb), width in zip(isolated[key][0], beside[0], widths, strict=True):
-            if a != b:
-                assert width > 1 and pa == pb, (a, pa, b, pb, width)
+            assert pa == pb and (a != b) == (width > 1), (a, pa, b, pb, width)
