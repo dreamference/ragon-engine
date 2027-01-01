@@ -24,6 +24,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
+#ifdef __APPLE__
+#include <libproc.h>
+#endif
 #endif
 
 #include <array>
@@ -482,6 +485,21 @@ struct Answer {
   long rise_mb = 0;        // how far the process's peak memory rose
 };
 
+#if defined(__APPLE__)
+// What macOS charges this process, in MiB, blocks it freed and macOS has not taken back included: now, or the most so far.
+long charged_mb(bool most) {
+  rusage_info_v4 r{};
+  if (proc_pid_rusage(getpid(), RUSAGE_INFO_V4, reinterpret_cast<rusage_info_t*>(&r)) != 0) return -1;
+  return long((most ? r.ri_lifetime_max_phys_footprint : r.ri_phys_footprint) >> 20);
+}
+#elif !defined(_WIN32)
+long charged_mb(bool) {
+  rusage r{};
+  getrusage(RUSAGE_SELF, &r);
+  return r.ru_maxrss >> 10;  // KiB, the most so far
+}
+#endif
+
 // One image through the server's path (attach_images), in a process of its own that may take `room` more bytes than it has.
 Answer send_image(const std::string& bytes, bool pixels = true, size_t room = size_t(256) << 20) {
   const std::vector<std::string> urls = {"data:image/png;base64," + b64(bytes)};  // the request's text is not in `room`
@@ -518,16 +536,13 @@ Answer send_image(const std::string& bytes, bool pixels = true, size_t room = si
       const rlimit lim{most, most};
       setrlimit(RLIMIT_AS, &lim);
     }
-    rusage before{}, after{};
-    getrusage(RUSAGE_SELF, &before);
+    // The request's text is the parent's; its pages count for this process once it reads them, so it does before the count.
+    volatile char read = 0;
+    for (size_t i = 0; i < urls[0].size(); i += 1024) read = urls[0][i];
+    const long before = charged_mb(false);
     const Answer a = attempt();
-    getrusage(RUSAGE_SELF, &after);
-#ifdef __APPLE__
-    constexpr long rss_units_a_mib = 1 << 20;  // macOS counts bytes, Linux KiB
-#else
-    constexpr long rss_units_a_mib = 1024;
-#endif
-    const std::string line = std::to_string((after.ru_maxrss - before.ru_maxrss) / rss_units_a_mib) + "\n" + a.code + "\n" + a.text;
+    const long after = charged_mb(true);
+    const std::string line = std::to_string(before < 0 || after < 0 ? 1L << 30 : after - before) + "\n" + a.code + "\n" + a.text;
     _exit(write(fd[1], line.data(), line.size()) == ssize_t(line.size()) ? 0 : 1);
   }
   close(fd[1]);
@@ -589,7 +604,8 @@ void test_claimed_sizes() {
 
 // A Mac's plan has room for one picture's decoding (kPictureDecodeBytes). The JPEG that takes the most and the two kinds of
 // WebP, in a process that may not take more than that room: on Linux every allocation counts against it, touched or not.
-// macOS sets no such limit; there the memory in use counts.
+// macOS sets no such limit; there the most it charged the process counts, which must also show the JPEG's RGB and coefficients
+// (1,032 MiB, all written), or the count sees nothing.
 void test_decoding_fits_its_room() {
   std::string jpeg = jpeg_claiming(59970, 2001, true);  // its missing rows are grey; neither side is a whole number of blocks
   size_t at = 2;
@@ -606,6 +622,9 @@ void test_decoding_fits_its_room() {
     expect(a.code.empty() && a.rise_mb <= long(kPictureDecodeBytes >> 20),
            std::string(what) + " decodes in the room the plan has for it (got " + a.code + ": " + a.text + "; " +
                std::to_string(a.rise_mb) + " MB)");
+#ifndef _WIN32
+    if (bytes == jpeg) expect(a.rise_mb >= 1000, "the count sees what the JPEG's decoder holds (got " + std::to_string(a.rise_mb) + " MB)");
+#endif
   }
 }
 
