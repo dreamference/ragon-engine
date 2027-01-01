@@ -56,6 +56,14 @@ def post(server, path, body):
         return error.code, error.headers, error.read()
 
 
+def take(mb):
+    """A mapping of `mb` MB that is in host memory."""
+    ballast = mmap.mmap(-1, mb << 20)
+    for offset in range(0, len(ballast), mmap.PAGESIZE):
+        ballast[offset] = 1
+    return ballast
+
+
 def test_start_refused(checkpoint):
     argv = server_argv(checkpoint, "--port", UNTAKEN_PORT, "--sessions", "1", "--max-context", "256", "--no-kv-pages",
                        "--prefix-kv-mb", "0", "--host-reserve-mb", str(available_mb() + 1024))
@@ -67,14 +75,15 @@ def test_start_refused(checkpoint):
 def test_requests_refused_then_served(checkpoint):
     before = available_mb()
     assert before >= BALLAST_MB + KEEP_FREE_MB, f"{before} MB available: too little to hold the ballast safely"
-    ballast = mmap.mmap(-1, BALLAST_MB << 20)
+    ballast = [take(BALLAST_MB)]
     try:
-        for offset in range(0, len(ballast), mmap.PAGESIZE):
-            ballast[offset] = 1
         reserve = available_mb() + MARGIN_MB
         with running_server(checkpoint, "--sessions", "1", "--max-context", "256", "--no-kv-pages", "--prefix-kv-mb", "0",
                             "--host-reserve-mb", "0", "--admit-reserve-mb", str(reserve)) as server:
             for refused, (path, body) in enumerate(ROUTES, start=1):
+                # Another process may have let memory go (#2595): the ballast takes it, back to what the reserve was set by.
+                if (spare := available_mb() - (reserve - MARGIN_MB)) > 0:
+                    ballast.append(take(spare))
                 status, headers, raw = post(server, path, body)
                 assert status == 503, (path, status, raw[:500])
                 assert int(headers["Retry-After"]) > 0
@@ -85,7 +94,8 @@ def test_requests_refused_then_served(checkpoint):
             assert server.post("/tokenize", CHAT)["count"] > 0  # counting takes no session
             assert refusals(server) == len(ROUTES)
 
-            ballast.close()
+            for held in ballast:
+                held.close()
             deadline = time.monotonic() + 20
             while available_mb() < reserve and time.monotonic() < deadline:
                 time.sleep(0.2)
@@ -97,4 +107,5 @@ def test_requests_refused_then_served(checkpoint):
             assert choice["message"]["content"] == "OK"
             assert refusals(server) == len(ROUTES)
     finally:
-        ballast.close()
+        for held in ballast:
+            held.close()

@@ -3,8 +3,6 @@
 import re
 from pathlib import Path
 
-import pytest
-
 ROOT = Path(__file__).resolve().parents[1]
 # What CMake looks for, and the Ubuntu package that has it. A new name needs its line here.
 PACKAGE = {"ICU": "libicu-dev", "JPEG": "libjpeg-dev", "OpenSSL": "libssl-dev", "PCRE2": "libpcre2-dev",
@@ -24,7 +22,6 @@ def looked_for():
     return names
 
 
-@pytest.mark.xfail(strict=True, reason="bug #3836: the apt line leaves out the image libraries")
 def test_the_recipe_installs_what_the_build_looks_for():
     line, = re.findall(r"^sudo apt install (.+)$", (ROOT / "docs/V0.md").read_text(encoding="utf-8"), re.M)
     names = looked_for()

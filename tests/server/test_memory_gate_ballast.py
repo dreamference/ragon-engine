@@ -79,7 +79,6 @@ def test_a_quiet_host(monkeypatch):
     run(monkeypatch, Machine(38188))
 
 
-@pytest.mark.xfail(strict=True, reason="bug #2595: memory that another process lets go ends the refusals")
 @pytest.mark.parametrize("after", range(1, len(gate.ROUTES)))
 @pytest.mark.parametrize("free_mb", [gate.BALLAST_MB + gate.KEEP_FREE_MB, 38188])
 def test_another_process_lets_memory_go(monkeypatch, free_mb, after):
