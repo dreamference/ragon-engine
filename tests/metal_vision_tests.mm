@@ -13,10 +13,12 @@
 
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <mutex>
 #include <new>
 #include <string>
 #include <thread>
@@ -512,11 +514,47 @@ class Swap {
   IMP fake_;
 };
 
-enum class Fault { none, no_memory, no_buffer, no_encoder, failed };
+enum class Fault { none, no_memory, no_buffer, no_encoder, failed, no_commit, no_wait };
+struct FaultCase {
+  Fault kind;
+  const char* text;        // what the caller is told
+  const char* where = "";  // tells two cases of one text apart
+};
+
+// Ends a wait that nothing else would end, for a buffer that Metal never took: hands it over 2 s after it was refused.
+class Watchdog {
+ public:
+  void start(std::function<void()> hand_over) {
+    stopped_ = late_ = false;
+    thread_ = std::thread([this, hand_over = std::move(hand_over)] {
+      std::unique_lock lock(mutex_);
+      if (wake_.wait_for(lock, std::chrono::seconds(2), [this] { return stopped_; })) return;
+      late_ = true;
+      hand_over();
+    });
+  }
+  // Whether it had to.
+  bool stop() {
+    if (!thread_.joinable()) return false;
+    {
+      const std::lock_guard lock(mutex_);
+      stopped_ = true;
+    }
+    wake_.notify_one();
+    thread_.join();
+    return late_;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable wake_;
+  std::thread thread_;
+  bool stopped_ = false, late_ = false;
+};
 
 // Fails a whole picture at its first command buffer, at its second, and so on to the last. The buffer before that one is
 // held on the GPU for 50 ms, so that work nobody waited for is still unfinished when the error arrives.
-void test_faults(const std::string& dir, const std::vector<std::pair<Fault, const char*>>& faults) {
+void test_faults(const std::string& dir, const std::vector<FaultCase>& faults) {
   const int side = 184;  // attention in 2 parts, the MLP in 5 and the merger in 2
   const Row large = pixels(size_t(side) * side, 61), small_one = pixels(140, 62);
   Queue caller;
@@ -535,18 +573,24 @@ void test_faults(const std::string& dir, const std::vector<std::pair<Fault, cons
   __block std::vector<id<MTLCommandBuffer>> committed;
   __block std::vector<std::thread> releases;
   __block uint64_t held = 0;
+  __block bool waits_raise = false;
+  Watchdog watchdog;
+  Watchdog* const dog = &watchdog;
   id<MTLSharedEvent> event = [caller.dev newSharedEvent];
   id<MTLCommandBuffer> any = [caller.q commandBuffer];
   const Class queue_class = object_getClass(caller.q), buffer_class = object_getClass(any);
   const SEL make = @selector(commandBuffer), encode = @selector(computeCommandEncoderWithDispatchType:), commit = @selector(commit),
-            status = @selector(status), error = @selector(error);
-  __block IMP make_ = nullptr, encode_ = nullptr, commit_ = nullptr, status_ = nullptr, error_ = nullptr;
+            status = @selector(status), error = @selector(error), wait = @selector(waitUntilCompleted);
+  __block IMP make_ = nullptr, encode_ = nullptr, commit_ = nullptr, status_ = nullptr, error_ = nullptr, wait_ = nullptr;
   const auto victim = ^bool(id b) {
     return fault == Fault::failed && committed.size() >= size_t(point) && committed[size_t(point) - 1] == b;
   };
   const Swap s1(queue_class, make, ^id(id self) {
     ++made;
-    if (made == point && fault == Fault::no_memory) throw std::bad_alloc();
+    if (made == point && (fault == Fault::no_memory || fault == Fault::no_wait)) {
+      waits_raise = fault == Fault::no_wait;  // from here on only the cleanup waits
+      throw std::bad_alloc();
+    }
     if (made == point && fault == Fault::no_buffer) return nil;
     return reinterpret_cast<id (*)(id, SEL)>(make_)(self, make);
   });
@@ -557,6 +601,11 @@ void test_faults(const std::string& dir, const std::vector<std::pair<Fault, cons
   });
   encode_ = s2.before;
   const Swap s3(buffer_class, commit, ^void(id self) {
+    if (fault == Fault::no_commit && committed.size() + 1 == size_t(point)) {
+      const IMP real = commit_;
+      dog->start([self, real] { reinterpret_cast<void (*)(id, SEL)>(real)(self, @selector(commit)); });
+      throw std::bad_alloc();
+    }
     committed.push_back(self);
     if (fault != Fault::none && committed.size() + 1 == size_t(point)) {
       const uint64_t value = ++held;
@@ -579,12 +628,17 @@ void test_faults(const std::string& dir, const std::vector<std::pair<Fault, cons
     return reinterpret_cast<NSError* (*)(id, SEL)>(error_)(self, error);
   });
   error_ = s5.before;
+  const Swap s6(buffer_class, wait, ^void(id self) {
+    if (waits_raise) throw std::runtime_error("a wait of the cleanup raised");
+    reinterpret_cast<void (*)(id, SEL)>(wait_)(self, wait);
+  });
+  wait_ = s6.before;
 
   tower.forward(large.data(), side, side, out);
   const int buffers = made;
   check(buffers == 1 + 3 * (2 + 5) + 2 && committed.size() == size_t(buffers) && encoders == buffers,
         "a picture of 184 x 184 takes " + std::to_string(buffers) + " command buffers of one encoder");
-  for (const auto& [kind, text] : faults) {
+  for (const auto& [kind, text, where] : faults) {
     int reported = 0, finished = 0, right = 0;
     for (point = 1; point <= buffers; ++point) {
       @autoreleasepool {
@@ -593,7 +647,8 @@ void test_faults(const std::string& dir, const std::vector<std::pair<Fault, cons
         fault = kind;
         const std::string why = refusal([&] { tower.forward(large.data(), side, side, out); });
         fault = Fault::none;
-        reported += why.find(text) != std::string::npos;
+        waits_raise = false;
+        reported += !dog->stop() && why.find(text) != std::string::npos;
         bool all = true;
         for (id<MTLCommandBuffer> b : committed) all &= [b status] == MTLCommandBufferStatusCompleted;
         finished += all;
@@ -602,7 +657,7 @@ void test_faults(const std::string& dir, const std::vector<std::pair<Fault, cons
         releases.clear();
       }
     }
-    const std::string name = std::string("a picture that ends with \"") + text + "\" at any of its " + std::to_string(buffers) + " buffers: ";
+    const std::string name = std::string("a picture that ends with \"") + text + "\"" + where + " at any of its " + std::to_string(buffers) + " buffers: ";
     check(reported == buffers, name + "the caller gets the error, " + std::to_string(reported) + " times");
     check(finished == buffers, name + "all that was submitted has finished by then, " + std::to_string(finished) + " times");
     check(right == buffers, name + "the next picture has the right bits, " + std::to_string(right) + " times");
@@ -640,6 +695,8 @@ int main() {
   test_largest(wide);
   test_no_queue(dir);
   test_faults(dir, {{Fault::no_memory, std::bad_alloc().what()}, {Fault::no_buffer, "no command buffer"}, {Fault::no_encoder, "no encoder"}});
+  test_faults(dir, {{Fault::no_commit, std::bad_alloc().what(), " out of the commit"},
+                    {Fault::no_wait, std::bad_alloc().what(), ", and whose cleanup's waits raise too,"}});
   test_faults(dir, {{Fault::failed, "command buffer: made to fail"}});
   std::filesystem::remove_all(dir);
   std::filesystem::remove_all(wide);
