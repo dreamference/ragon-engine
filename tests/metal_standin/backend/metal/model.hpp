@@ -7,6 +7,8 @@
 // A slot's KV rows are its token ids, so the drive tier (--reopen DIR) writes and reads real bytes: a state restored over
 // the wrong rows is refused. Two prompts cannot be saved: with <|image_pad|> in it the snapshot keeps no logits row, and
 // with the byte 1 the KV rows cannot be read (it throws). Each forward of a slot that holds the byte 2 takes a second.
+// A row also keeps the three positions it was written at: a forward or a block over rows whose ids or positions are not
+// where the prompt's pictures put them is refused.
 #pragma once
 
 #include <algorithm>
@@ -16,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -26,6 +29,7 @@
 
 #include "../../../load_gate.hpp"
 #include "backend/metal/slot_plan.hpp"
+#include "core/picture_rope.hpp"
 #define read_mac_memory read_mac_memory_host_os  // macOS has its own
 #include "core/mac_memory.hpp"
 #undef read_mac_memory
@@ -46,6 +50,8 @@ struct Queue {
   void open() {}
   static inline size_t wire_refused_bytes = 0;
 };
+
+struct View {};
 
 class RowMasks {
  public:
@@ -82,7 +88,10 @@ class Model {
     const char* ane = std::getenv("RAGON_METAL_ANE");
     ane_channels_ = !ane || std::atoi(ane) != 0 ? 2048 : 0;
   }
-  void slots_init(int n, int snaps, bool) { slots_.assign(size_t(n), Slot{{}, std::vector<State>(size_t(snaps)), std::vector<uint32_t>(max_ctx_)}), nsnap_ = snaps; }
+  void slots_init(int n, int snaps, bool) {
+    slots_.assign(size_t(n), Slot{{}, std::vector<State>(size_t(snaps)), std::vector<uint32_t>(max_ctx_), std::vector<Turn>(max_ctx_), {}});
+    nsnap_ = snaps;
+  }
   int slots() const { return int(slots_.size()); }
   int snaps() const { return nsnap_; }
   int vocab() const { return kVocab; }
@@ -91,24 +100,35 @@ class Model {
 
   void use_slot(int s) { cur_ = size_t(s); }
   void reset() { at() = {}; }
-  void forward(const uint32_t* ids, int T, int pos0, bool) {
+  void pictures(std::vector<PictureSpan> spans) { slots_[cur_].pictures = std::move(spans); }
+  using Dump = std::function<void()>;
+  using PictureRows = std::function<View(const PictureSpan&)>;
+  void forward(const uint32_t* ids, int T, int pos0, bool, const Dump& = nullptr, const PictureRows& rows = nullptr) {
     if (at().tokens != pos0) throw std::logic_error("stand-in: a forward does not go on from the slot's state");
     for (int i = 0; i < T; ++i) {
       if (ids[i] == uint32_t(kFails)) throw std::runtime_error("stand-in: a failed forward");
-      slots_[cur_].rows.at(size_t(pos0 + i)) = ids[i];
+      write(pos0 + i, ids[i]);
       if (i + 1 == within_) slots_[cur_].snaps[size_t(within_k_)] = {pos0 + i + 1, int(ids[i]), 0};
     }
     if (holds(cur_, pos0 + T, kSlow)) std::this_thread::sleep_for(std::chrono::seconds(1));
+    for (const PictureSpan& s : slots_[cur_].pictures)
+      if (s.start < pos0 + T && s.end() > pos0) rows(s);  // none given: std::bad_function_call
+    right(pos0 + T);
     within_ = 0;
     at() = {pos0 + T, int(ids[T - 1]), 0};
     pick();
   }
-  void prefill(const uint32_t* ids, int P) { forward(ids, P, 0, false); }
+  void prefill(const uint32_t* ids, int P) {
+    if (!slots_[cur_].pictures.empty()) throw std::logic_error("stand-in: a prompt with pictures read layer by layer");
+    forward(ids, P, 0, false);
+  }
   const float* logits() const { return logits_.data(); }
 
   void copy_kv(int src, int rows) {
     const std::vector<uint32_t>& from = slots_[size_t(src)].rows;
     std::copy(from.begin(), from.begin() + rows, slots_[cur_].rows.begin());
+    const std::vector<Turn>& turns = slots_[size_t(src)].turns;
+    std::copy(turns.begin(), turns.begin() + rows, slots_[cur_].turns.begin());
   }
   void snap_save(int k, bool logits = false) {
     State& p = slots_[cur_].snaps[size_t(k)];
@@ -139,7 +159,11 @@ class Model {
   }
   std::vector<Bytes> snap_state(int s, int k, bool make) {
     State& p = slots_[size_t(s)].snaps[size_t(k)];
-    if (make) p.logits = 1;
+    if (make) {  // from the drive, where no conversation with a picture goes
+      p.logits = 1;
+      std::vector<Turn>& turns = slots_[size_t(s)].turns;
+      for (size_t r = 0; r < turns.size(); ++r) turns[r] = {int(r), int(r), int(r)};
+    }
     if (const char* why = snap_lacks(s, k)) {
       std::fprintf(stderr, "stand-in: snap_state: %s\n", why);
       std::exit(2);
@@ -174,6 +198,7 @@ class Model {
                 const std::vector<uint32_t>*, RowMasks* masks) {
     if (!has_draft_ || masks || !defer || at().tokens != pos || B < 1 || B > kBlock)
       throw std::logic_error("stand-in: a block that the server does not ask for");
+    right(pos);
     const bool longer = last == uint32_t(kLong) || holds(cur_, pos, kLong);
     logits_.assign(size_t(B) * size_t(kVocab), 0.f);
     block_.clear();
@@ -188,7 +213,7 @@ class Model {
   }
   void spec_commit(int k) {
     if (k < 1 || size_t(k) > block_.size()) throw std::logic_error("stand-in: a commit of rows that no block has");
-    for (int i = 0; i < k; ++i) slots_[cur_].rows.at(size_t(at().tokens + i)) = block_[size_t(i)];
+    for (int i = 0; i < k; ++i) write(at().tokens + i, block_[size_t(i)]);
     at() = {at().tokens + k, int(block_[size_t(k - 1)]), 0};
     block_.clear();
     pick();
@@ -202,11 +227,32 @@ class Model {
     int tokens = 0, last = 0;  // how many tokens the state holds, and the last of them
     int logits = 0;            // a snapshot with its logits row
   };
+  using Turn = std::array<int, 3>;
   struct Slot {
     State state;
     std::vector<State> snaps;
     std::vector<uint32_t> rows;  // the KV cache: the token id of each position
+    std::vector<Turn> turns;     // and the three rotary positions it was written at
+    std::vector<PictureSpan> pictures;
   };
+  Turn turn(int row) const {
+    std::vector<int> t;
+    rope_rows(slots_[cur_].pictures, row, row + 1, t);
+    return {t[0], t[1], t[2]};
+  }
+  void write(int row, uint32_t id) {
+    slots_[cur_].rows.at(size_t(row)) = id;
+    slots_[cur_].turns.at(size_t(row)) = turn(row);
+  }
+  void right(int n) const {
+    const Slot& s = slots_[cur_];
+    for (int r = 0; r < n; ++r) {
+      bool in = false;
+      for (const PictureSpan& p : s.pictures) in = in || (r >= p.start && r < p.end());
+      if (in != (s.rows[size_t(r)] >= uint32_t(kVocab)) || s.turns[size_t(r)] != turn(r))
+        throw std::logic_error("stand-in: row " + std::to_string(r) + " is not where the prompt's pictures put it");
+    }
+  }
   bool holds(size_t s, int n, int id) const {
     const auto from = slots_[s].rows.begin();
     return std::find(from, from + n, uint32_t(id)) != from + n;

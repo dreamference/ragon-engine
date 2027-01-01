@@ -310,6 +310,8 @@ struct Sink {
 struct Job {
   Request req;
   std::vector<int> prompt;
+  std::vector<ragon::PromptImage> images;  // the pictures whose ids the prompt holds, and where their rows come from
+  Model::PictureRows picture_rows;
   Sink sink;
   std::shared_ptr<std::atomic<bool>> cancelled = std::make_shared<std::atomic<bool>>(false);
   std::string route;

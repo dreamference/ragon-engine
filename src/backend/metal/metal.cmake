@@ -164,6 +164,14 @@ add_executable(ragon-metal-picture-rows-tests tests/metal_picture_rows_tests.mm)
 target_compile_options(ragon-metal-picture-rows-tests PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(ragon-metal-picture-rows-tests PRIVATE ragon_metal nlohmann_json::nlohmann_json)
 add_test(NAME metal_picture_rows COMMAND ragon-metal-picture-rows-tests)
+# The server's engine over them (tests/metal_serve_pictures_tests.cpp; over the stand-in model on every host).
+add_executable(ragon-metal-serve-pictures-tests tests/metal_serve_pictures_tests.cpp src/serve/session_store.cpp
+               src/serve/host_memory.cpp src/serve/request_span.cpp src/link/port.cpp)
+target_compile_definitions(ragon-metal-serve-pictures-tests PRIVATE
+  METAL_SERVE_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/serve/metal_serve.mm")
+target_compile_options(ragon-metal-serve-pictures-tests PRIVATE -xobjective-c++ -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
+target_link_libraries(ragon-metal-serve-pictures-tests PRIVATE ragon_metal ragon_api_host)
+add_test(NAME metal_serve_pictures COMMAND ragon-metal-serve-pictures-tests)
 # Whether a stage of the three-Mac advisor chain may load, from the shard headers: host only, no GPU.
 add_executable(ragon-mac-stage-tests tests/mac_stage_tests.cpp src/advisor/mac_stage.cpp)
 target_compile_features(ragon-mac-stage-tests PRIVATE cxx_std_20)

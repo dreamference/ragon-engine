@@ -17,6 +17,14 @@ add_executable(ragon-metal-serve-standin ${metal_serve} src/serve/api.cpp src/se
 target_compile_definitions(ragon-metal-serve-standin PRIVATE RAGON_API_HOST_ONLY)
 target_include_directories(ragon-metal-serve-standin BEFORE PRIVATE tests/metal_standin src)
 target_link_libraries(ragon-metal-serve-standin PRIVATE ragon_tokenizer Threads::Threads)
+# The engine with pictures in its prompts, which no route brings yet: its source inside the test.
+add_executable(ragon-metal-serve-pictures-standin tests/metal_serve_pictures_tests.cpp src/serve/api.cpp
+               src/serve/session_store.cpp src/serve/host_memory.cpp src/serve/request_span.cpp src/core/sampling.cpp
+               src/link/port.cpp $<$<PLATFORM_ID:Linux>:${CMAKE_CURRENT_SOURCE_DIR}/tests/standin_listen.cpp>)
+target_compile_definitions(ragon-metal-serve-pictures-standin PRIVATE RAGON_API_HOST_ONLY METAL_SERVE_SOURCE="${metal_serve}")
+target_include_directories(ragon-metal-serve-pictures-standin BEFORE PRIVATE tests/metal_standin src)
+target_link_libraries(ragon-metal-serve-pictures-standin PRIVATE ragon_tokenizer Threads::Threads)
+add_test(NAME metal_serve_pictures_standin COMMAND ragon-metal-serve-pictures-standin)
 add_test(NAME metal_serve_log COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_serve_log_test.py
          $<TARGET_FILE:ragon-metal-serve-standin>)
 add_test(NAME metal_reopen COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_reopen_test.py
