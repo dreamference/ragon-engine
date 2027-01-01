@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <numeric>
 
 namespace ragon::metal {
 
@@ -936,14 +937,17 @@ void Model::attention(Layer& L, int T, int pos0, const Dump& dump, const std::st
   norm(kb_, L.k_norm, View{}, kb_, T * KV_, D_, KV_, kw, D_, kw, D_, 0);
   id<MTLComputeCommandEncoder> e = q_->encoder();
   [e setComputePipelineState:q_->pipe(tree_on_ ? "rope_rows_tree" : "rope_rows")];
-  RopeArgs rq{uint32_t(H_), uint32_t(qw), uint32_t(2 * D_), uint32_t(rot_ / 2), uint32_t(pos0)};
-  bind(e, {qg_, cos_, sin_});
+  // Each row turns by its position: its index, moved by the pictures before it, or a row of its own where a picture is read.
+  const View &cs = turns_ ? pcos_ : cos_, &sn = turns_ ? psin_ : sin_;
+  const uint32_t turn0 = turns_ ? 0 : uint32_t(pos0 + rope_delta(pictures_, pos0));
+  RopeArgs rq{uint32_t(H_), uint32_t(qw), uint32_t(2 * D_), uint32_t(rot_ / 2), turn0};
+  bind(e, {qg_, cs, sn});
   bind_args(e, 3, rq);
   [e setBuffer:tree_.buf offset:tree_.off atIndex:4];
   [q_->pre(e) dispatchThreads:MTLSizeMake(rot_ / 2, T * H_, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
-  RopeArgs rk{uint32_t(KV_), uint32_t(kw), uint32_t(D_), uint32_t(rot_ / 2), uint32_t(pos0)};
+  RopeArgs rk{uint32_t(KV_), uint32_t(kw), uint32_t(D_), uint32_t(rot_ / 2), turn0};
   q_->overlap();  // k's rope is independent of q's
-  bind(e, {kb_, cos_, sin_});
+  bind(e, {kb_, cs, sn});
   bind_args(e, 3, rk);
   [q_->pre(e) dispatchThreads:MTLSizeMake(rot_ / 2, T * KV_, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
   if (kv8_) {
@@ -1379,9 +1383,65 @@ void Model::layer(size_t i, int T, int pos0, const Dump& dump) {
   }
 }
 
-void Model::pictures(std::vector<PictureSpan>) {}
+void Model::pictures(std::vector<PictureSpan> spans) {
+  pictures_ = std::move(spans);
+  if (pictures_.empty() || !prow_.empty()) return;
+  if (rot_ != 64) fail("pictures need 64 rotary values a head");
+  const size_t rows = size_t(pad64(Ct_));
+  pcos_ = q_->alloc(rows * size_t(rot_ / 2) * 4);
+  psin_ = q_->alloc(rows * size_t(rot_ / 2) * 4);
+  prow_ = q_->alloc(rows * 4);
+}
 
-void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const Dump& dump, const PictureRows&) {
+bool Model::reads_pictures(const uint32_t* ids, int T, int pos0) const {
+  if (!ids) return false;  // greedy_step: the token before it was picked from the vocabulary
+  size_t k = 0;
+  bool any = false;
+  for (int r = pos0; r < pos0 + T; ++r) {
+    while (k < pictures_.size() && pictures_[k].end() <= r) ++k;
+    const bool in = k < pictures_.size() && pictures_[k].start <= r;
+    if (in != (ids[r - pos0] >= uint32_t(V_))) fail("forward: the ids and the places of the prompt's pictures differ");
+    any = any || in;
+  }
+  return any;
+}
+
+void Model::picture_rows(int T, int pos0, const PictureRows& rows) {
+  if (!rows) fail("forward: a picture's ids without its rows");
+  const uint32_t dim = uint32_t(hidden_);
+  bool first = true;
+  for (const PictureSpan& s : pictures_) {
+    const int from = std::max(pos0, s.start), to = std::min(pos0 + T, s.end());
+    if (from >= to) continue;
+    if (!first) q_->sync();  // the last picture's rows may lie where these come
+    first = false;
+    const View v = rows(s);
+    if ([v.buf length] < v.off + size_t(s.len) * dim * 2) fail("forward: a picture's buffer is shorter than its rows");
+    const View at = prow_.at(size_t(from - pos0) * 4);
+    std::iota(at.host<uint32_t>(), at.host<uint32_t>() + (to - from), uint32_t(from - s.start));
+    id<MTLComputeCommandEncoder> e = q_->encoder();
+    [e setComputePipelineState:q_->pipe("embed_bf16")];
+    bind(e, {at, v, h_.at(size_t(from - pos0) * dim * 4)});
+    [e setBytes:&dim length:4 atIndex:3];
+    [q_->pre(e) dispatchThreads:MTLSizeMake(dim, to - from, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  }
+}
+
+void Model::picture_turns(int T, int pos0) {
+  std::vector<int> at;
+  rope_rows(pictures_, pos0, pos0 + T, at);
+  const int n = rot_ / 2;
+  const float *c = cos_.host<float>(), *s = sin_.host<float>();
+  float *pc = pcos_.host<float>(), *ps = psin_.host<float>();
+  for (int r = 0; r < T; ++r)
+    for (int i = 0; i < n; ++i) {
+      const size_t from = size_t(at[size_t(r) * 3 + size_t(rope_axis(i))]) * n + i, to = size_t(r) * n + i;
+      pc[to] = c[from], ps[to] = s[from];
+    }
+}
+
+void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const Dump& dump,
+                    const PictureRows& rows) {
   if (T > (all_logits ? C_ : Ct_)) fail("forward: T exceeds the chunk");
   if (pos0 + T > max_ctx_) fail("forward: context exceeds max_ctx");
   if (all_logits && T > logit_rows_) fail("forward: more rows of logits than loaded for (load with full_logits)");
@@ -1391,12 +1451,14 @@ void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const
     if (cut < 0 || cut >= T || !ids || verify_ || all_logits || dump || (has_draft() && T > cap_rows_))
       fail("forward: bad snap_within row");
     if (gdn_min_ && T >= gdn_min_) {  // the chunked recurrence has no state between its rows: two forwards
-      forward(ids, cut, pos0, false);
+      forward(ids, cut, pos0, false, nullptr, rows);
       snap_save(ck);
-      forward(ids + cut, T - cut, pos0 + cut, false);
+      forward(ids + cut, T - cut, pos0 + cut, false, nullptr, rows);
       return;
     }
   }
+  const bool pictured = reads_pictures(ids, T, pos0);
+  // A picture's id reads row 0 of the embedding, which its own row then covers. Null: the ids are already on the device.
   if (ids) std::transform(ids, ids + T, ids_.host<uint32_t>(), [&](uint32_t id) { return id < uint32_t(V_) ? id : 0; });
   if (ids && !verify_) {
     sh_observe(ids, cut ? cut : T, pos0);
@@ -1418,6 +1480,10 @@ void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const
   const uint32_t dim = uint32_t(hidden_);
   [e setBytes:&dim length:4 atIndex:3];
   [q_->pre(e) dispatchThreads:MTLSizeMake(hidden_, T, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  if (pictured) {
+    picture_rows(T, pos0, rows);
+    picture_turns(T, pos0);
+  }
   if (dump) {
     q_->sync();
     dump("embed", h_, {T, hidden_});
@@ -1425,12 +1491,14 @@ void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const
   const bool flush = flush_ > 0 && T < mm_min_ && !prof_ && !dump;
   cap_lo_ = std::max(pos0, pos0 + T - cap_rows_);  // a prompt's last chunk may run past the capture rows
   cap_hi_ = pos0 + T;
+  turns_ = pictured;
   cut_ = cut, cut_k_ = ck;  // gdn() saves each layer's state at row cut
   for (size_t i = 0; i < layers_.size(); ++i) {
     layer(i, T, pos0, dump);
     if (flush && (i + 1) % size_t(flush_) == 0) q_->flush();
   }
   cut_ = 0, cut_k_ = -1;
+  turns_ = false;
   if (has_draft() && !verify_) {  // verify rows: the commit writes the accepted ones
     draft_materialize(cut ? cut : cap_hi_ - cap_lo_, cap_lo_);
     if (cut) {
@@ -1438,15 +1506,15 @@ void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const
       draft_materialize(T - cut, pos0 + cut, cut);
     }
   }
-  const int r0 = all_logits ? 0 : T - 1, rows = all_logits ? T : 1;
+  const int r0 = all_logits ? 0 : T - 1, nrows = all_logits ? T : 1;
   View hr = h_.at(size_t(r0) * hidden_ * 4);
   fold_in_ = fold_ && T == 1 && !dump;  // the last down GEMV wrote fxw_ and fpart_ with the final norm's weight
-  if (!fold_in_) norm(hr, final_norm_, View{}, xn_, rows, hidden_, 1, hidden_, 0, hidden_, 0, 0);
+  if (!fold_in_) norm(hr, final_norm_, View{}, xn_, nrows, hidden_, 1, hidden_, 0, hidden_, 0, 0);
   if (dump) {
     q_->sync();
-    dump("final_norm", xn_, {rows, hidden_});
+    dump("final_norm", xn_, {nrows, hidden_});
   }
-  gemv(head_, xn_, logits_, rows, hidden_, V_, false);
+  gemv(head_, xn_, logits_, nrows, hidden_, V_, false);
   fold_in_ = false;
   q_->concurrent = q_->strict = false;  // the encoder in use keeps its kind
   if (verify_) {  // the target's greedy pick of every row, on the GPU
@@ -1454,7 +1522,7 @@ void Model::forward(const uint32_t* ids, int T, int pos0, bool all_logits, const
       uint32_t n, nb, banned[8];
     } a{uint32_t(V_), uint32_t(gban_.size()), {}};
     std::copy(gban_.begin(), gban_.end(), a.banned);
-    for (int r = 0; r < rows; ++r) {
+    for (int r = 0; r < nrows; ++r) {
       id<MTLComputeCommandEncoder> e2 = q_->encoder();
       [e2 setComputePipelineState:q_->pipe("top2_ban")];
       bind(e2, {logits_.at(size_t(r) * V_ * 4), vout_.at(size_t(vmax_) * 12 + size_t(r) * 4), vout_.at(size_t(r) * 12)});
@@ -1505,6 +1573,7 @@ void Model::greedy_wait(int k) {
 }
 
 void Model::prefill(const uint32_t* ids, int P) {
+  if (!pictures_.empty()) fail("prefill: a prompt with pictures is read by forward()");
   // Chunks of C_ rows; the last one takes the rest up to Ct_ rows when the rows past C_ are at least fold_min: a tail
   // that long runs the matmul, chunked-GDN and flash-attention paths as a chunk of its own would, row for row, so the
   // fold leaves the output bit for bit. A shorter tail stays a chunk of its own: its rows take the GEMV, token-loop
@@ -2557,8 +2626,10 @@ void Model::use_slot(int s) {
   if (s == cur_) return;
   if (pend_n_) fail("use_slot: a deferred speculate step is not committed");
   sh_get(slots_[size_t(cur_)].sh);
+  slots_[size_t(cur_)].pictures = std::move(pictures_);
   cur_ = s;
   Slot& S = slots_[size_t(s)];
+  pictures_ = std::move(S.pictures);
   for (size_t i = 0; i < layers_.size(); ++i) {
     Layer& L = layers_[i];
     if (L.attn) {

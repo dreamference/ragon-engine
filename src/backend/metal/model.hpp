@@ -285,6 +285,9 @@ class Model {
   bool mm_fused(const Lin& l, int T) const { return !mm_old_ && use_mm(l, T); }
   bool use_mm(const Lin& l, int T) const;
   void attention_mm(Layer& L, int T, int pos0);
+  bool reads_pictures(const uint32_t* ids, int T, int pos0) const;  // rows pos0 .. touch one; the ids and the places agree
+  void picture_rows(int T, int pos0, const PictureRows& rows);      // the pictures' rows over h_'s
+  void picture_turns(int T, int pos0);                              // pcos_ and psin_ for these rows
   id<MTLComputeCommandEncoder> pm_sync(id<MTLComputeCommandEncoder> e, int k);
   // next/T: when next takes the matmul path over these T tokens, the norm also writes out's half copy into xh_
   // (no x_half pass for it); out must be [T][ldo_t] with next.K == ldo_t.
@@ -353,9 +356,13 @@ class Model {
     View mask;
     ShHost sh;
     std::vector<Snap> snaps;
+    std::vector<PictureSpan> pictures;
   };
   std::vector<Slot> slots_;
   int cur_ = 0, nsnap_ = 0;
+  std::vector<PictureSpan> pictures_;  // the current slot's
+  bool turns_ = false;                 // the forward running reads a picture: its rows turn by pcos_ and psin_
+  View pcos_, psin_, prow_;            // a chunk's turns [row][half_rot], and which row of its picture each one is
   int cut_ = 0, cut_k_ = -1;  // snap_within: armed for the next forward, then the forward's own (gdn() reads it)
   Snap& snap_buf(int k);       // the current slot's snapshot k, its buffers allocated on first use
   size_t snap_gdn_off(size_t li) const;  // where GDN layer li's conv state (then its S) sits in Snap::gdn

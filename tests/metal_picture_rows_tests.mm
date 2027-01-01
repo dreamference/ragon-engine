@@ -15,10 +15,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "backend/metal/model.hpp"
+#include "backend/metal/vision.hpp"
 #include "core/picture_rope.hpp"
 #include "made_text_model.hpp"
 #include "temp_dir.hpp"
@@ -128,6 +130,13 @@ void start(Made& md, const Prompt& p) {
   md.m.reset();
   md.m.pictures(p.spans());
 }
+// Rows [from, cuts.back()) in chunks that end at each of cuts, and after kChunk rows.
+void go(Made& md, const Prompt& p, int from, const std::vector<int>& cuts) {
+  for (int to : cuts) {
+    for (; to - from > kChunk; from += kChunk) read(md, p, from, from + kChunk);
+    read(md, p, from, to), from = to;
+  }
+}
 Rows logit_bits(Made& md, int rows = 1) {
   const uint16_t* l = reinterpret_cast<const uint16_t*>(md.m.logits());
   return Rows(l, l + size_t(rows) * made::kVocab * 2);
@@ -219,6 +228,12 @@ void test_positions(Made& md) {
   plain_key.assign(t["l0.k"].begin(), t["l0.k"].begin() + 64);
 
   const Prompt two = fixture(md.embedding(kOne, 6), md.embedding(kOne, 4));
+  const size_t before = Queue::wired_bytes;
+  start(md, two);
+  const size_t took = Queue::wired_bytes - before;
+  start(md, two);
+  check(took > 0 && took <= 3 * 16384 + size_t(kChunk) * 260 && Queue::wired_bytes == before + took,
+        "the first picture takes " + std::to_string(took) + " bytes, the next one none");
   for (const std::vector<int>& cuts : {std::vector<int>{18}, std::vector<int>{5, 14, 18}}) {
     Taken got;
     start(md, two);
@@ -301,6 +316,30 @@ void test_one_row(Made& md) {
   }
 }
 
+// The tower's own output buffer, of another queue, is read where it lies: the same bits as its rows copied. What the model
+// keeps for pictures is a chunk's turns and row numbers, taken with the first one.
+void test_tower(Made& md, const std::string& dir) {
+  ragon::VisionConfig c;
+  c.depth = 1, c.hidden = 144, c.heads = 2, c.inter = 528, c.out = kHidden;
+  std::filesystem::create_directories(dir + "/tower");
+  vision_reference::write_tower(dir + "/tower", c);
+  VisionTower tower(dir + "/tower", {.max_patches = 256, .config = c});
+  const Rows patches = vision_reference::noise(size_t(8 * 12) * size_t(c.patch_dim()), 0.5f, 71);
+  const View out = md.q.alloc(size_t(64) * kHidden * 2);
+  tower.forward(patches.data(), 8, 12, out);
+  const uint16_t* r = out.host<uint16_t>();
+  const Prompt p = Prompt().say(text(30, 72)).picture(4, 6, Rows(r, r + size_t(24) * kHidden)).say(text(50, 73));
+  start(md, p);
+  md.m.forward(p.ids.data(), p.size(), 0, false, nullptr, [&](const PictureSpan&) {
+    tower.forward(patches.data(), 8, 12, out);
+    return out;
+  });
+  const Rows got = logit_bits(md);
+  start(md, p);
+  read(md, p, 0, p.size());
+  check(got == logit_bits(md), "the tower's rows, encoded when the chunk asks for them: the logits of the same rows copied");
+}
+
 // Where the chunks of a prompt end changes its sums as it does without pictures, and no more.
 void test_cuts(Made& md) {
   Prompt with, without;
@@ -319,15 +358,224 @@ void test_cuts(Made& md) {
       read(md, p, 0, 64), read(md, p, 64, n - 40), read(md, p, n - 40, n);
       const Rows whole = logit_bits(md);
       start(md, p);
-      int from = 0;
-      for (int to : cuts) {
-        for (; to - from > kChunk; from += kChunk) read(md, p, from, from + kChunk);
-        read(md, p, from, to), from = to;
-      }
+      go(md, p, 0, cuts);
       d[k] = distance(logit_bits(md), whole);
     }
     check(d[1] <= 0.02, "a picture with " + name + ": the logits move by " + number(d[1]) + ", text by " + number(d[0]) + " (at most 0.02)");
   }
+}
+
+// ---- what the server does with a slot
+
+// The next n greedy ids after the prompt (the last one is not fed): from logits() on, or from `first`.
+Ids written(Made& md, int at, int n, std::optional<uint32_t> first = {}) {
+  const float* l = md.m.logits();
+  Ids v{first ? *first : uint32_t(std::max_element(l, l + made::kVocab) - l)};
+  md.m.greedy_begin(v[0], {}, n);
+  for (int i = 0; i + 1 < n; ++i) md.m.greedy_step(at + i);
+  if (n > 1) md.m.greedy_wait(n - 2);
+  for (int i = 0; i + 1 < n; ++i) v.push_back(md.m.greedy_out(i)[0]);
+  return v;
+}
+
+// Every row of slot s's first n: its own token's key (found by reading that token alone at position 0), turned as the
+// prompt's pictures say. Uses the last slot.
+void placed(Made& md, int s, const Prompt& p, const Ids& after, const std::string& what) {
+  Ids ids = p.ids;
+  ids.insert(ids.end(), after.begin(), after.end());
+  const int n = int(ids.size());
+  const std::vector<float> got = keys(md, s, n);
+  std::vector<int> want;
+  ragon::rope_rows(p.spans(), 0, n, want);
+  std::map<uint32_t, std::vector<float>> plain;
+  md.m.use_slot(2);
+  md.m.pictures({});
+  int same = 0, rows = 0;
+  double worst = 0;
+  for (int r = 0; r < n; ++r) {
+    const uint32_t id = ids[size_t(r)];
+    if (id >= uint32_t(made::kVocab)) continue;
+    if (!plain.count(id)) {
+      md.m.reset();
+      md.m.forward(&id, 1, 0, false);
+      const std::vector<float> k = keys(md, 2, 1);
+      plain[id].assign(k.begin(), k.begin() + 64);
+    }
+    Position at{};
+    fit(got.data() + size_t(r) * 256, plain[id], at, worst);
+    ++rows;
+    same += at == Position{want[size_t(r) * 3], want[size_t(r) * 3 + 1], want[size_t(r) * 3 + 2]};
+  }
+  md.m.use_slot(s);
+  check(rows > 0 && same == rows && worst <= 0.02,
+        what + ": " + std::to_string(same) + " of " + std::to_string(rows) + " text rows in place, the worst fit " + number(worst));
+}
+
+Prompt one_picture() {  // rows 100 .. 147 of 228
+  return Prompt().say(text(100, 31)).picture(6, 8, vision_reference::noise(size_t(48) * kHidden, 1, 33)).say(text(80, 32));
+}
+
+// Two slots, one moved by -3 and one by nothing, take turns in the middle of their prompts and of their answers.
+void test_turns(Made& md) {
+  Prompt a = fixture(vision_reference::noise(size_t(6) * kHidden, 1, 11), vision_reference::noise(size_t(4) * kHidden, 1, 12)), b;
+  a.say(text(70, 41));
+  b.say(text(88, 42));
+  const std::vector<int> cuts = {5, 14, 88};
+  Rows alone[2];
+  Ids said[2];
+  for (int k = 0; k < 2; ++k) {
+    md.m.use_slot(k);
+    start(md, k ? b : a);
+    go(md, k ? b : a, 0, cuts);
+    alone[k] = logit_bits(md);
+    said[k] = written(md, 88, 12);
+  }
+  for (int k = 0; k < 2; ++k) md.m.use_slot(k), start(md, k ? b : a);
+  int from = 0;
+  Rows got[2];
+  for (int to : cuts) {
+    for (int k = 0; k < 2; ++k) {
+      md.m.use_slot(k);
+      read(md, k ? b : a, from, to);
+      got[k] = logit_bits(md);
+    }
+    from = to;
+  }
+  check(got[0] == alone[0] && got[1] == alone[1], "two slots that take turns inside a picture: each one's logits as alone, bit for bit");
+  Ids out[2] = {{said[0][0]}, {said[1][0]}};
+  for (int i = 0; i < 11; ++i)
+    for (int k = 0; k < 2; ++k) {
+      md.m.use_slot(k);
+      md.m.forward(&out[k].back(), 1, 88 + i, false);
+      const float* l = md.m.logits();
+      out[k].push_back(uint32_t(std::max_element(l, l + made::kVocab) - l));
+    }
+  check(out[0] == said[0] && out[1] == said[1], "and their answers, a token each in turn, as alone");
+  for (int k = 0; k < 2; ++k) {
+    out[k].pop_back();
+    md.m.use_slot(k);
+    placed(md, k, k ? b : a, out[k], k ? "and the text's, moved by nothing" : "the answers written in turns: the one moved by -3");
+  }
+}
+
+// A state kept in front of a picture, inside it and behind it goes on as if it had never been left: in place, in another
+// slot, and after the slot held something else. The same chunks give the same bits.
+void test_states(Made& md) {
+  const Prompt p = one_picture(), other = Prompt().say(text(90, 51));
+  const int n = p.size();
+  for (const auto& [cut, where] : std::map<int, std::string>{{90, "in front of the picture"}, {120, "inside it"}, {160, "behind it"}}) {
+    const std::vector<int> head = {cut}, rest = {n};
+    md.m.use_slot(0);
+    start(md, p);
+    go(md, p, 0, head);
+    md.m.snap_save(0);
+    go(md, p, cut, rest);
+    const Rows want = logit_bits(md);
+    const Ids said = written(md, n, 10);
+    md.m.snap_load(0, 0);
+    go(md, p, cut, rest);
+    check(logit_bits(md) == want && written(md, n, 10) == said, "a state kept " + where + " restored: the same logits and answer");
+    md.m.use_slot(1);
+    start(md, other);
+    go(md, other, 0, {90});
+    md.m.pictures(p.spans());
+    md.m.copy_kv(0, cut);
+    md.m.snap_load(0, 0);
+    go(md, p, cut, rest);
+    check(logit_bits(md) == want && written(md, n, 10) == said, "  forked into a slot that held text: the same");
+    md.m.use_slot(0);
+    start(md, p);
+    go(md, p, 0, {64});
+    md.m.snap_within(cut - 64, 1);  // the chunked recurrence: two forwards
+    go(md, p, 64, {n - 40});
+    go(md, p, n - 40, rest);
+    const Rows within = logit_bits(md);
+    start(md, other), go(md, other, 0, {90});  // the slot goes to another conversation in the middle
+    start(md, p), go(md, p, 0, {64, cut, n - 40, n});
+    check(logit_bits(md) == within, "  kept within a chunk, and the whole prompt again after the slot was taken: the same");
+  }
+  md.m.use_slot(0);
+  start(md, p);
+  go(md, p, 0, {96});
+  md.m.snap_within(20, 0);  // below 64 rows: one forward that saves its state at the picture's 17th row
+  go(md, p, 96, {136, n});
+  const Rows want = logit_bits(md);
+  start(md, p), go(md, p, 0, {96, 136, n});
+  check(logit_bits(md) == want, "a state kept inside a picture within a short chunk leaves the run as it was");
+  md.m.snap_load(0, 0);
+  go(md, p, 116, {136, n});
+  const double d = distance(logit_bits(md), want);
+  check(d <= 0.02, "  and goes on from there: the logits move by " + number(d) + " (at most 0.02, another chunk)");
+}
+
+// Drafting behind a picture: each token is what the model writes one row at a time after the same tokens, and never a
+// picture's. Verify rows take other kernels, whose sums differ, so where two tokens nearly tie either may come: the token's
+// logit is at most 0.05 standard deviations of the row below the highest.
+void test_drafting(Made& md) {
+  const Ids passage = text(40, 81);
+  Prompt p = Prompt().say(passage).say(text(60, 31)).picture(6, 8, vision_reference::noise(size_t(48) * kHidden, 1, 33));
+  p.say(text(50, 82)).say(Ids(passage.begin(), passage.begin() + 20));
+  const int n = p.size(), many = 60;
+  const uint32_t first = passage[20];  // the next token of the passage the prompt ends in the middle of
+  const auto read_prompt = [&] {
+    md.m.use_slot(0);
+    start(md, p);
+    go(md, p, 0, {128, n});
+  };
+  read_prompt();
+  const Ids plain = written(md, n, many + 16, first);
+  const char* names[] = {"drafted", "the lookup's copies first", "handed the right tokens and a wrong one"};
+  for (int mode = 0; mode < 3; ++mode) {
+    read_prompt();
+    Ids history = p.ids, said{first};
+    const long looked = md.m.lookup_steps;
+    bool words = true;
+    int steps = 0, kept = 0;
+    while (int(said.size()) < many) {
+      uint32_t out[32];
+      Ids copy;
+      if (mode == 1) copy = Model::lookup(history, said.back());
+      if (mode == 2 && std::equal(said.begin(), said.end(), plain.begin())) {
+        copy.assign(plain.begin() + long(said.size()), plain.begin() + long(said.size()) + 6);
+        copy.push_back((plain[said.size() + 6] + 1) % made::kVocab);
+      }
+      const int k = md.m.speculate(said.back(), int(history.size()), md.m.draft_block(), {}, out, nullptr, false, copy.empty() ? nullptr : &copy);
+      if (k < 1) break;
+      history.push_back(said.back());
+      history.insert(history.end(), out, out + k - 1);
+      for (int i = 0; i < k; ++i) said.push_back(out[i]), words = words && out[i] < uint32_t(made::kVocab);
+      ++steps;
+      kept = std::max(kept, k);
+    }
+    const long copies = md.m.lookup_steps - looked;
+    placed(md, 0, p, Ids(history.begin() + n, history.end()), std::string(names[mode]) + ": the rows its steps left");
+    read_prompt();
+    double most = 0;
+    for (size_t i = 0; i + 1 < said.size(); ++i) {
+      md.m.forward(&said[i], 1, n + int(i), false);
+      const float* l = md.m.logits();
+      double top = -INFINITY, sum = 0, square = 0;
+      for (int v = 0; v < made::kVocab; ++v) top = std::max<double>(top, l[v]), sum += l[v], square += double(l[v]) * l[v];
+      const double mean = sum / made::kVocab;
+      most = std::max(most, (top - l[said[i + 1]]) / std::sqrt(square / made::kVocab - mean * mean));
+    }
+    check(words && int(said.size()) >= many && most <= 0.05 && (mode == 0 || copies > 0) && (mode != 2 || kept > 1),
+          "  " + std::to_string(said.size()) + " tokens in " + std::to_string(steps) + " steps, at most " + std::to_string(kept) +
+              " a step, " + std::to_string(copies) + " from a copy; the furthest from the top by " + number(most) + " (at most 0.05)");
+  }
+
+  // The lookup: 9 tokens that stood before two pictures' ids stand again.
+  const uint32_t x = uint32_t(ragon::kImageTokenBase), y = x + 1;
+  const Ids mark = text(9, 61);
+  const auto proposed = [&](const Ids& behind) {
+    Ids h = mark;
+    h.insert(h.end(), behind.begin(), behind.end());
+    h.insert(h.end(), mark.begin(), mark.end() - 1);
+    return Model::lookup(h, mark.back());
+  };
+  check(proposed({x, y, 7, 8}).empty(), "the lookup proposes nothing where a picture comes next");
+  check(proposed({7, 8, x, x, y, 9}) == Ids({7, 8}), "and stops in front of one");
+  check(proposed({7, 8, 9}).size() >= 3, "text is proposed whole");
 }
 
 // What ends the process with one line: run as a child, `this program dir refuse N`.
@@ -366,7 +614,11 @@ int main(int argc, char** argv) {
     test_positions(md);
     test_scatter(md);
     test_one_row(md);
+    test_tower(md, dir);
     test_cuts(md);
+    test_turns(md);
+    test_states(md);
+    test_drafting(md);
     test_refusals(argv[0], dir);
   }
   std::filesystem::remove_all(dir);
