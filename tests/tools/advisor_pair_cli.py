@@ -1217,25 +1217,20 @@ class StageCli(unittest.TestCase):
             os.close(writer)
         limit = threading.Timer(60, driver.kill)
         limit.start()
-        data, answer_reads = bytearray(), 0
-        pause = 0.125
+        data, start, running = bytearray(), time.monotonic(), None
         try:
-            # Read immediately. Pace the answers themselves, however large the initial pipe or slow the producer.
-            while True:
-                remaining_junk = junk - len(data)
-                size = min(4096, remaining_junk) if remaining_junk > 0 else 256
-                piece = os.read(reader, size)
-                if not piece:
-                    break
+            # Read at once, and slowly while the old bytes are in the way: the answers go in behind them, a page a read.
+            while piece := os.read(reader, 4096):
                 data.extend(piece)
-                if remaining_junk <= 0:
-                    answer_reads += 1
-                time.sleep(pause)
+                if time.monotonic() - start < 2 * stall:
+                    time.sleep(0.375)
+                if running is None and time.monotonic() - start > stall + 1:
+                    running = driver.poll() is None
             driver.wait()
         finally:
             limit.cancel()
         self.assertEqual(driver.returncode, 0, driver.stderr.read())
-        self.assertGreater((answer_reads - 1) * pause, 2 * stall)
+        self.assertTrue(running, "the program did not have to wait for its reader past the stall limit")
         self.check_stream(data[junk:].decode().splitlines(), count)
 
     def test_a_stopped_stage_0_frees_the_last_stage(self):
