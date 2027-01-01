@@ -40,7 +40,7 @@ int b64v(unsigned char c) {
 
 std::string b64decode(const std::string& s, size_t from, size_t max_bytes) {
   std::string out;
-  out.reserve((s.size() - from) * 3 / 4);
+  out.reserve(std::min((s.size() - from) * 3 / 4, max_bytes));  // never grows: a Mac's plan counts max_bytes for the file
   uint32_t acc = 0;
   int bits = 0;
   for (size_t i = from; i < s.size(); ++i) {
@@ -53,9 +53,9 @@ std::string b64decode(const std::string& s, size_t from, size_t max_bytes) {
     bits += 6;
     if (bits >= 8) {
       bits -= 8;
-      out.push_back(static_cast<char>((acc >> bits) & 0xff));
-      if (out.size() > max_bytes)
+      if (out.size() == max_bytes)
         throw ImageError("the image is larger than " + std::to_string(max_bytes >> 20) + " MB", "image_too_large");
+      out.push_back(static_cast<char>((acc >> bits) & 0xff));
     }
   }
   return out;

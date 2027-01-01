@@ -50,16 +50,30 @@ std::string text(const Shape& shape) {
   return s + "]";
 }
 
-// Parses a JSON object that names tensors. A name of the tower in it twice is refused: a parser keeps one of the two, and
-// the loader's need not keep the same one.
-nlohmann::json parse(const std::string& json, const std::string& file) {
+// Parses the JSON of `file`, whose tensors are the members of its object `in`, or of the whole when that is empty. A name of
+// the tower twice among them is refused: a parser keeps one of the two, and the loader's need not keep the same one.
+nlohmann::json parse(const std::string& json, const std::string& file, const std::string& in) {
   std::set<std::string> seen;
-  return nlohmann::json::parse(json, [&](int, nlohmann::json::parse_event_t event, nlohmann::json& key) {
-    if (event == nlohmann::json::parse_event_t::key && key.get_ref<const std::string&>().starts_with(kTower) &&
-        !seen.insert(key.get<std::string>()).second)
-      throw std::runtime_error("vision: " + key.get<std::string>() + " is listed twice in " + file);
+  std::string member;  // the member of the whole that is being read
+  return nlohmann::json::parse(json, [&](int depth, nlohmann::json::parse_event_t event, nlohmann::json& key) {
+    if (event != nlohmann::json::parse_event_t::key) return true;
+    const std::string& name = key.get_ref<const std::string&>();
+    if (depth == 1) member = name;
+    if ((in.empty() ? depth == 1 : depth == 2 && member == in) && name.starts_with(kTower) && !seen.insert(name).second)
+      throw std::runtime_error("vision: " + name + " is listed twice in " + file);
     return true;
   });
+}
+
+// The header of a shard that Checkpoint has opened, so its length is right: 8 bytes of it, low byte first, then the JSON.
+std::string header(const std::string& path) {
+  std::ifstream f(path, std::ios::binary);
+  uint64_t n = 0;
+  f.read(reinterpret_cast<char*>(&n), 8);
+  std::string json(f ? n : 0, '\0');
+  f.read(json.data(), std::streamsize(json.size()));
+  if (!f) throw std::runtime_error("vision: cannot read the header of " + path);
+  return json;
 }
 
 // The tower's tensors, each from the shard the index names for it, as the loader looks for them (model.mm,
@@ -71,7 +85,7 @@ std::map<std::string, TensorView> find_tower(const std::string& dir) {
   std::ifstream f(dir + "/" + index);
   const bool indexed = bool(f);
   if (indexed) {
-    const nlohmann::json names = parse(std::string(std::istreambuf_iterator<char>(f), {}), index);
+    const nlohmann::json names = parse(std::string(std::istreambuf_iterator<char>(f), {}), index, "weight_map");
     for (const auto& [name, file] : names.at("weight_map").items()) {
       files.insert(file.get<std::string>());
       if (name.starts_with(kTower)) listed[name] = file.get<std::string>();
@@ -82,6 +96,7 @@ std::map<std::string, TensorView> find_tower(const std::string& dir) {
   std::map<std::string, TensorView> found;
   for (const std::string& file : files) {
     const Checkpoint ck(dir, file);
+    parse(header(dir + "/" + file), file, "");
     for (const auto& [name, t] : ck.tensors()) {
       if (!name.starts_with(kTower)) continue;
       const auto at = listed.find(name);
