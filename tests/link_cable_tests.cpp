@@ -650,6 +650,73 @@ void test_sleeps_while_it_cannot_report() {
   ask.join();
 }
 
+// The same stop with a neighbor that reads on after it: the report goes out as soon as TLS takes bytes again and not
+// with the next PING, and however late it is, no more writes come than there are slots.
+void test_reports_when_tls_takes_bytes_again() {
+  static std::atomic<bool> freeze, blocked;
+  static std::atomic<uint32_t> epoch;
+  static bool begun;            // the listener's I/O thread: a record of PONGs that TLS has not taken whole
+  static uint32_t last, added;  // the dialer's: the link's own last frame, and the PONGs put between
+  freeze = blocked = begun = false;
+  epoch = last = added = 0;
+  constexpr uint32_t kOurs = 77;
+  Pair p;
+  p.front_cfg.chunk_rows = 2048;
+  p.c1.ping_every = Ms(3000);
+  p.c0.dead_after = p.c1.dead_after = Ms(20000);
+  p.start(
+      decode,
+      [](SSL* ssl, const void* from, int n) {
+        static uint8_t pongs[400 * kHeaderBytes];
+        while (freeze || begun) {  // ahead of the link's own bytes, until the socket is full
+          Header h;
+          h.kind = Kind::Pong;
+          h.session = kOurs;
+          for (size_t i = 0; i < sizeof(pongs); i += kHeaderBytes) encode(h, pongs + i);
+          const int wrote = SSL_write(ssl, pongs, sizeof(pongs));
+          begun = wrote <= 0;
+          if (begun) {
+            blocked = true;
+            return wrote;
+          }
+        }
+        return SSL_write(ssl, from, n);
+      },
+      [](const uint8_t* in, Header* h) {
+        while (freeze) std::this_thread::sleep_for(Ms(1));
+        if (!decode(in, h)) return false;
+        if (h->session == kOurs) {
+          h->session = 0;
+          h->epoch = epoch;
+          h->seq = last + ++added;
+        } else {
+          last = h->seq;
+          h->seq += added;
+        }
+        return true;
+      });
+  expect(p.in_use(), "again: the cable is in use");
+  epoch = p.l0->epoch();
+  p.wire.hold(true);
+  std::thread ask([&] { p.answers("again", 2000); });  // 32 fragments
+  expect(until([&] { return p.wire.written() >= 16; }), "again: all the slots are used");
+  freeze = true;
+  expect(until([&] { return blocked.load(); }), "again: TLS takes nothing more");
+  p.wire.hold(false);
+  const auto read = [&] { return p.l1->stats().cable_bytes_received / (256u << 10); };
+  expect(until([&] { return read() >= 8; }), "again: half the slots are read");
+  std::this_thread::sleep_for(Ms(100));
+  expect(read() == 8 && p.wire.written() == 16, "again: and no more before they are reported");
+  const auto t = Clock::now();
+  freeze = false;
+  expect(until([&] { return read() >= 31; }, 1500), "again: the rest follows without waiting for a PING");
+  std::printf("  the rest after %.0f ms\n", since_ms(t));
+  ask.join();
+  expect(p.l1->stats().connections == 1, "again: on the same connection");
+  std::lock_guard lk(p.wire.mu);
+  expect(p.wire.unread <= 16, "again: no more than the slots");
+}
+
 // A frame that says its bytes came by the cable where no cable was agreed ends the connection.
 void test_cable_frame_without_a_cable() {
   Pair p;
@@ -721,6 +788,7 @@ int main(int argc, char** argv) {
       {"writes_without_frames", test_writes_without_frames},
       {"read_ones_are_forgotten", test_read_ones_are_forgotten},
       {"sleeps_while_it_cannot_report", test_sleeps_while_it_cannot_report},
+      {"reports_when_tls_takes_bytes_again", test_reports_when_tls_takes_bytes_again},
       {"cable_frame_without_a_cable", test_cable_frame_without_a_cable},
       {"the_ends_text", test_the_ends_text},
       {"no_such_card_here", test_no_such_card_here},
