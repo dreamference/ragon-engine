@@ -1,9 +1,14 @@
 #include "backend/metal/vision_weights.hpp"
 
 #include <cstdint>
+#include <fstream>
+#include <iterator>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include "core/safetensors.hpp"
 #include "core/vision_config.hpp"
@@ -45,25 +50,71 @@ std::string text(const Shape& shape) {
   return s + "]";
 }
 
+// Parses a JSON object that names tensors. A name of the tower in it twice is refused: a parser keeps one of the two, and
+// the loader's need not keep the same one.
+nlohmann::json parse(const std::string& json, const std::string& file) {
+  std::set<std::string> seen;
+  return nlohmann::json::parse(json, [&](int, nlohmann::json::parse_event_t event, nlohmann::json& key) {
+    if (event == nlohmann::json::parse_event_t::key && key.get_ref<const std::string&>().starts_with(kTower) &&
+        !seen.insert(key.get<std::string>()).second)
+      throw std::runtime_error("vision: " + key.get<std::string>() + " is listed twice in " + file);
+    return true;
+  });
+}
+
+// The tower's tensors, each from the shard the index names for it, as the loader looks for them (model.mm,
+// Checkpoint::open): a tensor in any other shard is one the loader would not find, or a second one of its name.
+std::map<std::string, TensorView> find_tower(const std::string& dir) {
+  const std::string index = "model.safetensors.index.json";
+  std::map<std::string, std::string> listed;
+  std::set<std::string> files;
+  std::ifstream f(dir + "/" + index);
+  const bool indexed = bool(f);
+  if (indexed) {
+    const nlohmann::json names = parse(std::string(std::istreambuf_iterator<char>(f), {}), index);
+    for (const auto& [name, file] : names.at("weight_map").items()) {
+      files.insert(file.get<std::string>());
+      if (name.starts_with(kTower)) listed[name] = file.get<std::string>();
+    }
+  } else {
+    files.insert("model.safetensors");
+  }
+  std::map<std::string, TensorView> found;
+  for (const std::string& file : files) {
+    const Checkpoint ck(dir, file);
+    for (const auto& [name, t] : ck.tensors()) {
+      if (!name.starts_with(kTower)) continue;
+      const auto at = listed.find(name);
+      if (indexed && (at == listed.end() || at->second != file))
+        throw std::runtime_error("vision: " + name + " is in " + file + ", where the index does not list it");
+      found[name] = t;  // its data is gone with `ck`; only its header is read below
+    }
+  }
+  for (const auto& [name, file] : listed)
+    if (!found.count(name)) throw std::runtime_error("vision: the checkpoint has no " + name);
+  return found;
+}
+
 }  // namespace
 
 VisionWeights check_vision_weights(const std::string& dir) {
-  const Checkpoint ck(dir);
+  const std::map<std::string, TensorView> found = find_tower(dir);
   const std::map<std::string, Shape> want = tower(VisionConfig{});
   VisionWeights w;
   for (const auto& [name, shape] : want) {
-    if (!ck.has(name)) throw std::runtime_error("vision: the checkpoint has no " + name);
-    const TensorView& t = ck.get(name);
+    const auto at = found.find(name);
+    if (at == found.end()) throw std::runtime_error("vision: the checkpoint has no " + name);
+    const TensorView& t = at->second;
     if (t.dtype != "BF16") throw std::runtime_error("vision: " + name + " is " + t.dtype + ", expected BF16");
     if (t.shape != shape) throw std::runtime_error("vision: " + name + " is " + text(t.shape) + ", expected " + text(shape));
     if (t.bytes != size_t(t.numel()) * 2)
       throw std::runtime_error("vision: " + name + " has " + std::to_string(t.bytes) + " bytes for " + text(shape));
     ++w.tensors;
     w.bytes += t.bytes;
-    if (t.offset % 16) w.copied_bytes += t.bytes;  // as the Metal loader decides (model.mm, Checkpoint::get)
+    if (t.offset % 16) w.copied_bytes += t.bytes;  // the loader never wraps these (model.mm, Checkpoint::get)
   }
-  for (const auto& [name, t] : ck.tensors())
-    if (name.starts_with(kTower) && !want.count(name))
+  for (const auto& [name, t] : found)
+    if (!want.count(name))
       throw std::runtime_error("vision: " + name + " is no part of the tower this build reads");
   return w;
 }

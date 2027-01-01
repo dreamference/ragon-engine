@@ -109,13 +109,24 @@ inline std::string refuse_start(const MemoryPlan& p, long avail_mb, long reserve
 inline constexpr size_t kPictureTowerBytes = size_t(1098) << 20;
 // Its output for that picture: 16,384 rows of 5,120 BF16 values.
 inline constexpr size_t kPictureRowsBytes = size_t(16384) * 5120 * 2;
-// Decoding the largest file that is accepted, 120 megapixels: 3 bytes a pixel of RGB and, in a progressive JPEG without
-// chroma subsampling, 6 of coefficients. Resizing it takes less: the RGB, 4.5 bytes a pixel of FP32 rows and the result.
-inline constexpr size_t kPictureDecodeBytes = size_t(9) * 120000000;
+// The pixels of the largest picture with `pad` more on both sides: of all shapes within the limits, the longest side adds most.
+constexpr uint64_t padded_pixels(uint64_t pad) {
+  return kMaxImagePixels + pad * (kMaxImageSide + kMaxImagePixels / kMaxImageSide + 1) + pad * pad;
+}
+// A progressive JPEG: 3 bytes a pixel of RGB and, without chroma subsampling, 6 of coefficients. libjpeg keeps whole blocks
+// of 8 pixels, and up to 3 blocks more a side for the sampling factor.
+inline constexpr uint64_t kJpegDecodeBytes = 3 * kMaxImagePixels + 6 * padded_pixels(31);
+// A lossy WebP with a lossless alpha (libwebp 1.3.2 and 1.6.0): RGB, the alpha plane and the alpha's 4 bytes a pixel; three
+// images of 4 bytes for every 4 x 4 pixels; and the codes, which a file of 300 KB can make the largest: 65,536 groups, each
+// of 5,004 table entries of 4 bytes and 568 bytes more.
+inline constexpr uint64_t kWebpDecodeBytes = 8 * kMaxImagePixels + 3 * padded_pixels(3) / 4 + 65536 * (5004 * 4 + 568);
+// Decoding the picture that takes the most: one of these, its file, and 16 MiB for the decoder's rows and small tables (8 MB
+// measured). A PNG takes less, and so does resizing: the RGB, 4.5 bytes a pixel of FP32 rows and the result.
+inline constexpr size_t kPictureDecodeBytes = std::max(kJpegDecodeBytes, kWebpDecodeBytes) + kMaxImageFile + (size_t(16) << 20);
 inline size_t metal_picture_patches(int context) { return size_t(context) * kImageTokenBytes; }
 
-// Adds pictures to a Mac's plan, for a start that reads them. `copied`: the tower's weights that cannot be read in place
-// (metal::check_vision_weights); the others are in p.weights, which is the size of the checkpoint's files. The patches of
+// Adds pictures to a Mac's plan, for a start that reads them. `copied`: the tower's weights that cannot be read in place, as
+// far as their headers tell (metal::check_vision_weights); the others are in p.weights, which is the size of the checkpoint's files. The patches of
 // all requests share one room as large as one context (serve/image_input.hpp, ImageRoom), so it does not grow with the
 // sessions. No start calls this yet: ragon-serve on a Mac has no option that turns pictures on, and only tests do.
 inline void metal_plan_pictures(MemoryPlan& p, size_t copied, int context) {
@@ -210,14 +221,14 @@ inline int metal_tier_sessions(uint64_t memsize) {
 // than four 262,144-token sessions with 24,576 MB kept free need, and starts four; with applications holding ~6 GB
 // more it starts three. An explicit count (--sessions N) drops the same way (owner ruling 12-09: shrink and say so, no
 // refusal; metal_sessions_note); a start is refused only when one session does not fit. --host-reserve-mb sets its own
-// headroom (with --sessions, 0 disables the check).
+// headroom (with --sessions, 0 disables the check, but not for a plan with pictures: it must fit).
 inline std::string metal_session_plan(MemoryPlan& p, uint64_t memsize, long avail_mb, int requested,
                                       long start_reserve_mb) {
   if (!memsize || avail_mb < 0) return "could not read macOS physical or available memory to size the Metal plan";
   p.session_count = requested ? requested : metal_tier_sessions(memsize);
   for (;;) {
     p.sessions = size_t(p.session_count) * p.per_session;
-    if (requested && start_reserve_mb == 0) return "";
+    if (requested && start_reserve_mb == 0 && !p.vision) return "";
     const auto why = refuse_start(p, avail_mb, start_reserve_mb, "host memory", true);
     if (why.empty() || p.session_count == 1) return why;
     --p.session_count;

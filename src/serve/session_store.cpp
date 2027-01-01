@@ -108,13 +108,13 @@ uint64_t total(const std::vector<IoSpan>& v) {
   return n;
 }
 
-// Jobs 0..n-1 on up to `threads` threads; the first failure's reason, or "".
 // A picture's id counts the pictures of one process: after a restart the same id may be another picture. The state after
 // such an id, and every state after that one, is therefore never kept on the drive.
 bool holds_picture(const uint32_t* ids, size_t n) {
   return std::any_of(ids, ids + n, [](uint32_t id) { return id >= uint32_t(kImageTokenBase); });
 }
 
+// Jobs 0..n-1 on up to `threads` threads; the first failure's reason, or "".
 std::string run_jobs(int n, int threads, const std::function<std::string(int)>& job) {
   std::atomic<int> next{0};
   std::mutex mu;

@@ -22,4 +22,11 @@ struct PromptImage {
 // Host memory of a prepared picture, a token of it: 4 patches of 1536 BF16 values.
 constexpr size_t kImageTokenBytes = 4 * 1536 * sizeof(uint16_t);  // 12,288
 
+// The largest picture that is decoded, whatever its format. The model sees at most 16.8 megapixels of any picture (a
+// larger one is scaled down), so the limit is about memory: 120 megapixels are 360 MB of RGB. It is above what people
+// send: a phone's photo has 12 to 50 megapixels, its largest mode and a medium-format camera 100 to 108; a
+// 200-megapixel one is refused.
+constexpr uint64_t kMaxImagePixels = 120000000, kMaxImageSide = 65536;
+constexpr size_t kMaxImageFile = size_t(20) << 20;  // and its largest file
+
 }  // namespace ragon

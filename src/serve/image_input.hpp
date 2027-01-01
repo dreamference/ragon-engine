@@ -18,7 +18,7 @@
 
 namespace ragon::serve {
 
-using ragon::kImageTokenBytes;  // core/prompt_image.hpp
+using ragon::kImageTokenBytes, ragon::kMaxImageFile, ragon::kMaxImagePixels, ragon::kMaxImageSide;  // core/prompt_image.hpp
 
 // A request error about an image: the handler answers 400 with this message and code.
 struct ImageError : std::invalid_argument {
@@ -33,7 +33,7 @@ struct DecodedImage {
 
 // The bytes of a `data:<mime>;base64,<payload>` URL or of bare base64. http(s), file:// and paths: ImageError
 // (image_url_not_supported). Payloads above max_bytes decoded: ImageError (image_too_large).
-std::string image_bytes_from_url(const std::string& url, size_t max_bytes = 20u << 20);
+std::string image_bytes_from_url(const std::string& url, size_t max_bytes = kMaxImageFile);
 
 enum class ImageFormat { Unknown, Png, Jpeg, Webp, Gif, Bmp, Tiff, Heif };
 ImageFormat sniff_image_format(const std::string& bytes);
@@ -47,12 +47,6 @@ void set_jpeg_decoder(JpegDecoder d);
 // the picture's size unless another plane is larger; such a file goes to the CPU's decoder, which reads the true size (a
 // 20,000 x 20,000 one took 1.8 GB on nvJPEG).
 bool nvjpeg_takes(int planes, const int* w, const int* h);
-
-// The largest picture that is decoded, whatever its format. The model sees at most 16.8 megapixels of any picture (a
-// larger one is scaled down), so the limit is about memory: 120 megapixels are 360 MB of RGB. It is above what people
-// send: a phone's photo has 12 to 50 megapixels, its largest mode and a medium-format camera 100 to 108; a
-// 200-megapixel one is refused.
-constexpr uint64_t kMaxImagePixels = 120000000, kMaxImageSide = 65536;
 
 // Decodes PNG, JPEG or WebP to 8-bit RGB as production's loader leaves it (alpha dropped, not composited; no EXIF
 // rotation). Anything else: ImageError (unsupported_image_format); a corrupt file, or one whose header claims more than

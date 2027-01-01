@@ -11,12 +11,14 @@ namespace ragon::metal {
 struct VisionWeights {
   int tensors = 0;
   size_t bytes = 0;         // of the tensors, in the mapped shards
-  size_t copied_bytes = 0;  // of those that do not start on 16 bytes of their file: the loader copies them into a buffer
+  // Of those that do not start on 16 bytes of their file, which the loader copies into a buffer. A minimum: it also copies
+  // a tensor whose mapping Metal refuses, which a header cannot tell. The loader must charge such a copy before it makes it.
+  size_t copied_bytes = 0;
 };
 
-// The tower of the checkpoint in `dir`: every tensor there, BF16 and of its exact shape, and none beside them. An equal
-// number of values is not enough: a transposed matrix has it too. Throws std::runtime_error with the first tensor that
-// is wrong.
+// The tower of the checkpoint in `dir`: every tensor once, in the shard its index names (or in the one file of a checkpoint
+// without an index), BF16 and of its exact shape, and none beside them. An equal number of values is not enough: a
+// transposed matrix has it too. Throws an exception that names the first tensor that is wrong.
 VisionWeights check_vision_weights(const std::string& dir);
 
 }  // namespace ragon::metal
