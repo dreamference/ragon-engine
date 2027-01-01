@@ -264,6 +264,8 @@ void Engine::alloc_drafter() {
   set_draft_block(opts_.draft_block);
   // Tree verification (BACKLOG 26).
   if (const char* e = std::getenv("RAGON_TREE")) opts_.tree_nodes = std::atoi(e);
+  // The bulk-copy attention has no tree verify, and a step that asks it for one fails its request.
+  if (opts_.attention_bulk) opts_.tree_nodes = 0;
   if (const char* e = std::getenv("RAGON_TREE_T")) opts_.tree_temp = std::atof(e);
   if (const char* e = std::getenv("RAGON_TREE_W")) opts_.tree_width = std::atoi(e);
   if (const char* e = std::getenv("RAGON_TREE_DEPTH")) opts_.tree_max_depth = std::atoi(e);

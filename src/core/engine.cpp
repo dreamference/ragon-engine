@@ -400,6 +400,7 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : Engine(opts) 
   bool bulk = opts_.attention_bulk;
   if (const char* e = std::getenv("RAGON_ATTN_BULK")) bulk = std::atoi(e) != 0;
   kernels::set_attention_bulk(bulk);
+  opts_.attention_bulk = bulk;
   if (bulk) std::fprintf(stderr, "attention: bulk-copy tiles\n");
   int prefetch = opts_.attention_prefetch;
   if (const char* e = std::getenv("RAGON_ATTN_PREFETCH")) prefetch = std::atoi(e);

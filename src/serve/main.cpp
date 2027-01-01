@@ -83,7 +83,8 @@
 //
 // --graphs runs each speculative step's draft, verify and commit as captured CUDA graphs (M3); --pdl launches
 // the rows path's kernels with programmatic dependent launch (M3); --attn-bulk loads the rows path's attention
-// tiles with bulk copies (M3); --attn-prefetch N sets how many KV tiles ahead its attention prefetches into L2
+// tiles with bulk copies (M3) and drafts the chain alone, without --tree; --attn-prefetch N sets how many KV tiles
+// ahead its attention prefetches into L2
 // (default 2, 0 off; M3). --keepalive-seconds N (default 15, 0 off; RAGON_KEEPALIVE_SECONDS overrides it) is
 // the longest a streamed answer goes without a write: a keep-alive mark then (serve/marks.hpp; API §3, §4).
 // --telemetry ENDPOINT (off without it) sends one record per generation request, its span, to the local telemetry
