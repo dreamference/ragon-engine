@@ -82,6 +82,7 @@ target_link_libraries(ragon-tokenize PRIVATE ragon_api_host)
 # The kernels whose correctness depends on the GPU generation (tensor-op tile layout, per-pipeline thread limits)
 # against CPU references on synthetic inputs; needs a Metal device, no model.
 enable_testing()
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
 add_executable(ragon-metal-kernel-tests tests/metal_kernel_tests.mm)
 target_compile_options(ragon-metal-kernel-tests PRIVATE -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(ragon-metal-kernel-tests PRIVATE ragon_metal)
@@ -196,7 +197,4 @@ add_test(NAME metal_flash_next_layers COMMAND ragon-metal-flash-next-layer-tests
 
 # The serving gate's quick check (bench/gate/gate_test.py: the pass rule, the ballast's arithmetic, macOS's memory
 # readings), the same test the CUDA build runs; no GPU, no weights.
-find_package(Python3 COMPONENTS Interpreter)
-if(Python3_Interpreter_FOUND)
-  add_test(NAME serving_gate COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/gate/gate_test.py)
-endif()
+add_test(NAME serving_gate COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/bench/gate/gate_test.py)
