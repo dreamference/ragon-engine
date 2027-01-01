@@ -25,7 +25,7 @@ uint64_t get64(const uint8_t* p) {
 bool is_link_kind(Kind k) { return uint16_t(k) < uint16_t(Kind::Open); }
 
 bool is_known_kind(uint16_t k) {
-  return (k >= uint16_t(Kind::Hello) && k <= uint16_t(Kind::Bye)) ||
+  return (k >= uint16_t(Kind::Hello) && k <= uint16_t(Kind::Cable)) ||
          (k >= uint16_t(Kind::Open) && k <= uint16_t(Kind::Error));
 }
 
@@ -37,6 +37,7 @@ const char* kind_name(Kind k) {
     case Kind::Pong: return "PONG";
     case Kind::Credit: return "CREDIT";
     case Kind::Bye: return "BYE";
+    case Kind::Cable: return "CABLE";
     case Kind::Open: return "OPEN";
     case Kind::Rows: return "ROWS";
     case Kind::Ack: return "ACK";
@@ -128,8 +129,9 @@ std::string Checker::check(const Header& h) {
     return std::string(kind_name(h.kind)) + " in the wrong direction";
   }
   const bool more = (h.flags & flag::kMore) != 0;
-  const uint32_t flags = h.flags & ~flag::kMore;
+  const uint32_t flags = h.flags & ~(flag::kMore | flag::kCable);  // a message may change to the cable on its way
   const bool rows = h.kind == Kind::Rows;
+  if (!rows && (h.flags & flag::kCable)) return std::string(kind_name(h.kind)) + " by the cable";
   if (rows && (h.rows == 0 || uint64_t(h.rows) * row_bytes_ != h.bytes)) {
     return "ROWS of " + std::to_string(h.rows) + " rows in " + std::to_string(h.bytes) + " bytes";
   }

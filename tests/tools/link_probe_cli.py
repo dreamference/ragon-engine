@@ -64,6 +64,20 @@ class LinkProbe(unittest.TestCase):
         self.assertNotIn("ping_idle", got)
         self.assertNotIn("reconnect", got)
 
+    def test_a_cable_that_is_not_there_leaves_the_check_on_tls(self):
+        cable = ["--cable", "192.0.2.1"]  # an address no machine has
+        for serve, check in ((cable, cable), ([], cable), (cable, [])):
+            with self.subTest(serve=serve, check=check):
+                done = self.measured(serve, check)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                got = json.loads(done.stdout)
+                self.assertGreater(got["step_1row"]["wire_bytes"], 32768)
+                if check:
+                    self.assertEqual((got["cable"]["in_use"], got["cable"]["bytes"]), (False, 0))
+                    self.assertTrue(got["cable"]["why"])
+                else:
+                    self.assertNotIn("cable", got)
+
     def test_a_stage_that_ends_is_a_loss(self):
         stage = subprocess.Popen(
             [PROBE, "serve", "--listen", "127.0.0.1:0", *self.side(1)], stdout=subprocess.PIPE, text=True

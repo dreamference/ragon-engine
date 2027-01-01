@@ -11,7 +11,8 @@ the design note; where they differ, this note is the protocol.
 
 - TCP, `TCP_NODELAY`, keep-alive, inside **mutual TLS 1.3 from the first byte** (OpenSSL 3; AES-256-GCM or
   ChaCha20-Poly1305). There is no plain-text mode, in tests either (owner ruling: the link is always encrypted;
-  this replaces the design note's "M1 without TLS").
+  this replaces the design note's "M1 without TLS"). One exception: between two DGX
+  Sparks the bytes of `ROWS` may go over a direct cable, unencrypted (section 8). Everything else stays in TLS.
 - Each stage proves an Ed25519 key, the node pairing's kind (`ssh-ed25519`, OpenSSH private key file); its TLS
   certificate is made in memory from that key at start. Each stage pins its peers' raw public keys (a file of
   `ssh-ed25519 AAAA...` lines). The handshake fails, before one application byte is read, when the peer's key is not
@@ -50,7 +51,7 @@ Every frame is a 40-byte little-endian header and `bytes` of payload (the design
 | 0 | `magic u32` | `'GLMS'` |
 | 4 | `ver u16` | 1; a different version is refused at `HELLO` |
 | 6 | `kind u16` | below |
-| 8 | `flags u32` | `MORE` (another fragment of the message follows), `FINAL` (stage N-1 runs the head and samples), `DRAFT` (rows after the first are drafts), `EOS`, `STOP`, `RESUME` (an `OPEN` whose first chunk may start at any position up to its `step`) |
+| 8 | `flags u32` | `MORE` (another fragment of the message follows), `FINAL` (stage N-1 runs the head and samples), `DRAFT` (rows after the first are drafts), `EOS`, `STOP`, `RESUME` (an `OPEN` whose first chunk may start at any position up to its `step`), `CABLE` (`ROWS`: the payload does not follow, it comes by the direct cable, section 8) |
 | 12 | `session u32` | 0 for link frames |
 | 16 | `epoch u32` | the connection's number, set by the dialer's `HELLO`; every frame of the connection carries it |
 | 20 | `seq u32` | frame counter per direction, from 0 on each connection: a lost, repeated or reordered frame is a protocol error |
@@ -60,7 +61,7 @@ Every frame is a 40-byte little-endian header and `bytes` of payload (the design
 
 Link frames (never fragmented, no credit): `HELLO`, `HELLO_ACK` (identity: wire version, build, manifest sha256, row
 bytes, stage index and count, session window, largest message; any mismatch closes the link with
-`pair_version_mismatch`), `PING`, `PONG`, `CREDIT` (session, `step` = bytes returned), `BYE`.
+`pair_version_mismatch`), `PING`, `PONG`, `CREDIT` (session, `step` = bytes returned), `BYE`, `CABLE` (section 8; only to a peer whose `HELLO` named the cable).
 Session frames: `OPEN` (one JSON object, `step` = the starting position, 0 without `RESUME`: the pair sends `{"prompt_tokens":N}`, with
 drafts `{"prompt_tokens":N,"draft":K,"context":C}`, a newline and the N prompt ids `u32` LE, where C is the driver's
 context, so the head drafts only what fits in the smaller of its own and C; the top-level members `prompt_tokens`,
@@ -358,3 +359,54 @@ storing ends that answer with `oom` and empties that box's store.
 A reused prompt's chunks must start on stage 1's chunk grid and be full, but for the
 one that ends the prompt, and none runs past `prompt_tokens` (`ERROR` protocol otherwise): a stored point is only right for runs of its chunk history.
 The manifest names reuse and the chunk (`reuse 8192 chunk 512`), so stages that differ in either do not pair.
+
+## 8. The direct cable of two DGX Sparks (`src/link/cable.hpp`)
+
+`LinkConfig::cable` gives the link a card (`verbs_card(ADDR)`, ADDR this box's address on the cable). Then the bytes of
+`ROWS` go by RDMA from one link's memory into the other's, and every header, token, credit and `PING` stays in TLS. So
+the order, the receive check and the liveness of sections 2 to 4 hold unchanged. Without it nothing here happens.
+
+**What is not encrypted, and why.** The `ROWS` bytes on the cable are neither encrypted nor signed: the card moves them
+past the processor, and nothing in the link would notice that somebody read or changed them on the way. That the cable
+joins the two boxes directly is all that protects them, so whoever sets `cable` must have shown that it does; the link
+cannot see a switch. It asks for a hop limit of 1, so no router carries a packet on. Who the other end is, is proven by
+TLS: it gets a queue number, an address and a key only after its pinned key was checked, over that connection. No socket
+is opened for it.
+
+**The agreement.** `HELLO` and `HELLO_ACK` carry `"cable":1` from an end that has a card configured; a stage without one
+ignores the member and is sent no `CABLE` frame, so the wire version stays 1. When both named it, the ends open their
+cards, which is when libibverbs is loaded. The link already works meanwhile, over TLS. What a `CABLE` frame says is in `rows`:
+
+| `rows` | from | payload | |
+|---|---|---|---|
+| 1 `OFFER` | dialer | 40 bytes: queue, first packet, packet size, key (`u32` each), address `u64`, port GID | its card is open |
+| 2 `ACCEPT` | listener | the same of its own | it has joined the offer and takes writes |
+| 3 `GO` | dialer | | it has joined too; from here on both may write |
+| 4 `REFUSE` | either | the reason in words | no cable on this connection: both close what they opened |
+| 5 `TAKEN` | either | | `step`: how many slots it has read on this connection |
+
+The dialer alone has a clock: after `cable_wait` (5 s) it refuses. The listener writes only after `GO`, so a dialer that
+refuses can close its memory at once. An `OFFER`, `ACCEPT` or `REFUSE` that crosses a refusal is dropped; any other frame
+out of turn ends the connection.
+
+**The bytes.** Each end has 16 slots of one fragment for what goes out and 16 for what comes in (4 MiB each way, 8 MiB of
+locked memory and the card's queues, host memory: a DGX Spark has no GPUDirect RDMA). Only the second range is open to
+the other end, for writing. A fragment of `ROWS` is written into the next slot with its frame number, and its header goes
+over TLS with the flag `CABLE`. The receiver handles the frame once both are there and the numbers and sizes agree; the
+frames after it wait meanwhile. A slot is used again when the receiver has reported it read and the card has reported it
+sent. While none is free `ROWS` wait and other messages go on. So up to 4 MiB are past the order of section 3, 0.3 ms at
+100 Gbit/s.
+
+**What ends it.** The keys end with the connection, also when it was ended for another reason; the next connection agrees
+anew with new ones. A write that the card reports failed (a pulled cable: within about 2 s), or bytes that have not
+followed their header after `dead_after`, end the connection: the running answers fail once with `advisor_peer_lost`, as
+on any lost connection. That link does not use the cable again: each later connection starts with a `REFUSE` that names
+the failure, and the rows go over TLS until the stage is started again. A lost peer is not always told from a lost
+cable, so a box that lost its power can have the same effect.
+
+**What the engine offers setup, the status line and the unit.** `LinkStats::cable` is `kOff`, `kAgreeing` or `kInUse`,
+`cable_why` the reason while it is not in use, in words, at both ends; `cable_bytes_sent` and `cable_bytes_received` count
+what really went over it. `ragon-link-probe --cable ADDR` on both sides is the check of section 6 over the cable. The
+account needs to open `/dev/infiniband/uverbs*` and a limit on locked memory above 8 MiB, the default of a systemd unit:
+16 MiB (`LimitMEMLOCK=16M`) hold the slots and the queues. Root is not needed. A build without `infiniband/verbs.h`
+(Ubuntu's `libibverbs-dev`), a box without `libibverbs.so.1` and every other system have the whole link, on TLS.

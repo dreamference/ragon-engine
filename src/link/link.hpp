@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <thread>
@@ -178,6 +179,26 @@ class Link {
     Identity peer;
     Ed25519Key peer_key{};
     uint64_t peer_window = 0;
+    bool peer_cable = false;  // its HELLO named the direct cable
+  };
+  // One connection's cable with the memory it may use; the keys end before the memory goes.
+  struct Lane {
+    struct Pages {
+      void operator()(uint8_t* p) const { ::operator delete(p, std::align_val_t(4096)); }
+    };
+    std::unique_ptr<uint8_t, Pages> out, in;
+    std::unique_ptr<Cable> cable;
+  };
+  // Work for the cable's thread, and its answer. `turn` tells whether the connection still waits for it.
+  struct CableJob {
+    uint64_t turn = 0;
+    std::unique_ptr<Lane> lane;     // none: open the card first
+    std::optional<CableEnd> peer;   // then join this end
+    std::string why;                // the answer: why not
+  };
+  struct Control {
+    Header h;
+    std::string text;
   };
   struct OutMsg {
     Header h;
@@ -239,6 +260,26 @@ class Link {
   void handle_frame(const Header& h, const uint8_t* payload);
   void wake();
   static void close_conn(Conn& c);
+  void take_frames();
+  void cable_loop();
+  void cable_begin_locked();
+  void cable_end_locked(std::string why);
+  void cable_job_locked(std::unique_ptr<Lane> lane, std::optional<CableEnd> peer);
+  void cable_in_use();
+  void cable_say(CableSays what, std::string text = {});
+  void cable_refuse(std::string why);
+  void cable_lost(const std::string& why);
+  void cable_answered();
+  void cable_heard(const Header& h, const uint8_t* payload);
+  bool cable_poll();
+  bool cable_agreeing() const {  // the dialer's side, which gives up after cable_wait
+    return !cfg_.listen && cable_at_ != CableAt::kOff && cable_at_ != CableAt::kInUse;
+  }
+  // Half the slots are read and the peer does not know: it is told before more is read, so it never runs out of them.
+  bool tells_slots() const { return taken_slots_ - told_slots_ >= kCableSlots / 2; }
+  // 1 MiB of frames waits behind one whose bytes are still on the cable: no more is read before they come.
+  bool holds_back() const { return awaits_bytes_ && rbuf_.size() - roff_ >= (1u << 20); }
+  bool cable_full() const { return sent_slots_ - std::min(returned_slots_, written_slots_) >= kCableSlots; }
 
   LinkConfig cfg_;
   Write write_;
@@ -294,7 +335,7 @@ class Link {
   // The I/O thread's own state.
   Conn conn_;
   std::unique_ptr<Checker> checker_;
-  std::deque<Header> ctrl_;  // PONGs to send
+  std::deque<Control> ctrl_;  // PONGs and what is said about the cable
   std::vector<uint8_t> wbuf_;
   size_t woff_ = 0;
   uint32_t send_seq_ = 1;
@@ -304,7 +345,27 @@ class Link {
   std::list<Answer> answers_;
   std::chrono::steady_clock::time_point last_rx_, next_ping_;
 
-  std::thread io_, helper_, lifecycle_;
+  // The direct cable (docs/stage-link.md section 8). Where the agreement stands is the I/O thread's; a card that is
+  // slow to open, and the look-up of the peer's address, keep only the cable's own thread.
+  enum class CableAt { kOff, kAwaitsOffer, kOpening, kOffered, kAccepted, kJoining, kInUse };
+  static constexpr uint32_t kCableSlots = 16;  // 4 MiB each way: 0.3 ms of a 100 Gbit/s port
+  CableAt cable_at_ = CableAt::kOff;
+  std::unique_ptr<Lane> lane_;
+  std::string cable_fault_;  // the cable failed once: this link does not use it again, and says this
+  std::chrono::steady_clock::time_point cable_until_;  // dialer, while agreeing: then it refuses
+  std::vector<Arrival> arrivals_;
+  size_t arrived_ = 0;                                  // of arrivals_: read already
+  uint64_t sent_slots_ = 0, written_slots_ = 0, returned_slots_ = 0;  // ours: given to the card, done by it, read there
+  uint64_t taken_slots_ = 0, told_slots_ = 0;           // the peer's: read here, and what it was told of that
+  std::optional<std::chrono::steady_clock::time_point> awaits_bytes_;  // since when a header is here without its bytes
+  std::atomic<uint64_t> cable_sent_{0}, cable_received_{0};
+  // Under mu_:
+  uint64_t cable_turn_ = 0;
+  std::optional<CableJob> cable_work_, cable_done_;
+  LinkStats::CableUse cable_use_ = LinkStats::CableUse::kOff;
+  std::string cable_why_;
+
+  std::thread io_, helper_, lifecycle_, cable_thread_;
 };
 
 }  // namespace ragon::link

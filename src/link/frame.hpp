@@ -16,8 +16,18 @@ inline constexpr uint16_t kWireVersion = 1;
 inline constexpr size_t kHeaderBytes = 40;
 
 enum class Kind : uint16_t {
-  Hello = 1, HelloAck = 2, Ping = 3, Pong = 4, Credit = 5, Bye = 6,  // link frames
+  Hello = 1, HelloAck = 2, Ping = 3, Pong = 4, Credit = 5, Bye = 6, Cable = 7,  // link frames
   Open = 16, Rows = 17, Ack = 18, Token = 19, Cancel = 20, Close = 21, Error = 22,  // session frames
+};
+
+// What a CABLE frame says, in its `rows` (docs/stage-link.md section 8). Each end sends its first one only to a peer
+// whose HELLO named the cable, so a stage without one never sees the kind.
+enum class CableSays : uint32_t {
+  kOffer = 1,   // the dialer's CableEnd
+  kAccept = 2,  // the listener's CableEnd: it has joined the offer and takes writes
+  kGo = 3,      // the dialer has joined too: both may write
+  kRefuse = 4,  // no cable on this connection; the payload is the reason in words
+  kTaken = 5,   // `step`: the slots of this connection read so far, free again
 };
 
 namespace flag {

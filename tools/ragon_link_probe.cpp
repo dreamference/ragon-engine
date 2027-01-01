@@ -1,15 +1,17 @@
 // ragon-link-probe: the link check advisor setup runs between two stage boxes (docs/stage-link.md section 6).
 //
-//   ragon-link-probe serve --listen [ADDR:]PORT --key FILE --peers FILE [--row-bytes 32768]
+//   ragon-link-probe serve --listen [ADDR:]PORT --key FILE --peers FILE [--row-bytes 32768] [--cable ADDR]
 //       on the box of stage 1: a stand-in last stage on the same link code, until stopped.
 //   ragon-link-probe check --to HOST:PORT --key FILE --peers FILE [--steps 400] [--seconds 5] [--json]
-//                          [--row-bytes 32768] [--idle SECONDS] [--reconnects N]
+//                          [--row-bytes 32768] [--idle SECONDS] [--reconnects N] [--cable ADDR]
 //       on the box of stage 0: measures the encrypted link and says good, usable or refused.
 //
 // --row-bytes is the same on both sides: 32,768 for GLM-5.3-Flash (4 streams of 4,096 BF16), 20,480 for Qwen3.8-Flash-Next
 // (4 of 2,560). A goodput chunk is the whole rows in 4 MiB. --idle first sends nothing for so long, for the idle round trip.
 // --reconnects ends the connection so often at the end and times the return of the next one; over 10 s is a loss.
 // --idle and --seconds are 0 to 900: the link keeps the last 4,096 PING round trips, one each 0.5 s, so 2,048 s in all.
+// --cable, on both sides, moves the rows by the direct cable: this box's own address on it (an IPv6 address may name
+// its interface, fe80::1%eth0). When that cannot be, the check runs over TLS and says why.
 // --key is this box's OpenSSH Ed25519 private key, --peers a file of the other box's ssh-ed25519 lines.
 // Exit codes of check: 0 good or usable, 4 refused, 2 no connection (unreachable, key not pinned, other build).
 #ifdef _WIN32
@@ -27,6 +29,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -45,9 +48,10 @@ constexpr double kMaxSeconds = 900;
 
 [[noreturn]] void usage() {
   std::fprintf(stderr,
-               "usage: ragon-link-probe serve --listen [ADDR:]PORT --key FILE --peers FILE [--row-bytes N]\n"
+               "usage: ragon-link-probe serve --listen [ADDR:]PORT --key FILE --peers FILE [--row-bytes N] "
+               "[--cable ADDR]\n"
                "       ragon-link-probe check --to HOST:PORT --key FILE --peers FILE [--steps N] [--seconds S] "
-               "[--idle S] [--reconnects N] [--row-bytes N] [--json]\n"
+               "[--idle S] [--reconnects N] [--row-bytes N] [--cable ADDR] [--json]\n"
                "       S: seconds, a number from 0 to %g\n",
                kMaxSeconds);
   std::exit(64);
@@ -88,6 +92,7 @@ LinkConfig base(const std::map<std::string, std::string>& a, uint32_t stage) {
   c.me.row_bytes = row_bytes(a);
   c.me.stage = stage;
   c.me.stages = 2;
+  if (a.count("--cable")) c.cable = verbs_card(a.at("--cable"));
   return c;
 }
 
@@ -166,7 +171,12 @@ int check(const std::map<std::string, std::string>& a) {
     std::printf("link: no connection: %s\n", link.stats().last_failure.c_str());
     return 2;
   }
+  for (int i = 0; i < 10000 && link.stats().cable == LinkStats::CableUse::kAgreeing; ++i) {
+    std::this_thread::sleep_for(Ms(1));
+  }
   CheckResult r = measure(link, row, cfg);
+  const LinkStats after = link.stats();
+  const bool by_cable = after.cable == LinkStats::CableUse::kInUse;
   Judgement j = judge(r);
   double p50_1 = percentile(r.step1_ms, 0.5), p99_1 = percentile(r.step1_ms, 0.99);
   double p50_4 = percentile(r.step4_ms, 0.5), p99_4 = percentile(r.step4_ms, 0.99);
@@ -188,6 +198,7 @@ int check(const std::map<std::string, std::string>& a) {
     };
     if (cfg.idle_seconds > 0) out["ping_idle"] = round_trip(r.ping_idle_ms);
     if (cfg.reconnects > 0) out["reconnect"] = round_trip(r.reconnect_ms);
+    if (c.cable) out["cable"] = {{"in_use", by_cable}, {"why", after.cable_why}, {"bytes", after.cable_bytes_sent}};
     std::printf("%s\n", out.dump(2).c_str());
   } else {
     std::printf("step, 1 row  (%u B out): p50 %.2f ms  p99 %.2f ms  (%zu steps)  %llu B on the wire per step\n",
@@ -207,6 +218,9 @@ int check(const std::map<std::string, std::string>& a) {
                 r.goodput_MBps, r.wire_MBps, prefill_chunk_s);
     std::printf("per token: decode %.2f ms (p99 %.2f); drafted 4-row step %.2f ms (1 kept) to %.2f ms (4 kept)\n",
                 p50_1, p99_1, p50_4, p50_4 / 4);
+    if (c.cable) {
+      std::printf("direct cable: %s%s\n", by_cable ? "in use, not encrypted" : "not in use: ", after.cable_why.c_str());
+    }
     std::printf("link: %s (%s)\n", verdict_name(j.verdict), j.reason.c_str());
   }
   return j.verdict == Verdict::kRefused ? 4 : 0;

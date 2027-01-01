@@ -12,8 +12,7 @@ target_link_libraries(ragon_stage_model PUBLIC ragon_prefix_kv Threads::Threads)
 # runs CTest names them when its configuration ends. tests/advisor_tests_named.py keeps the list whole.
 set(_advisor_tests advisor_admission advisor_packed_load advisor_packed_ops advisor_packed_scripts advisor_pair
     advisor_pair_night advisor_pair_switch link_cable link_certificate link_probe_cli stage_link_service
-    ragon-packed-chain-tests
-    ragon-packed-half-tests ragon-packed-half-tests-long shared_memory_probe windows_memory)
+    ragon-packed-chain-tests ragon-packed-half-tests ragon-packed-half-tests-long shared_memory_probe windows_memory)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   list(APPEND _advisor_tests advisor_pair_recovery)
 endif()
@@ -64,6 +63,18 @@ target_link_libraries(ragon_link PUBLIC OpenSSL::SSL OpenSSL::Crypto nlohmann_js
 if(WIN32)
   target_compile_definitions(ragon_link PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX)
   target_link_libraries(ragon_link PUBLIC ws2_32)
+endif()
+# The direct cable of two DGX Sparks needs libibverbs' header here (package libibverbs-dev) and its library only where
+# the cable is used. Without the header the build is complete and its link stays on TLS.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  include(CheckIncludeFileCXX)
+  check_include_file_cxx(infiniband/verbs.h RAGON_LINK_VERBS)
+  if(RAGON_LINK_VERBS)
+    target_compile_definitions(ragon_link PRIVATE RAGON_LINK_VERBS)
+    target_link_libraries(ragon_link PUBLIC ${CMAKE_DL_LIBS})
+  else()
+    message(STATUS "The stage link is built without RDMA: no infiniband/verbs.h")
+  endif()
 endif()
 add_executable(ragon-link-certificate-tests tests/link_certificate_tests.cpp)  # on Windows too
 target_link_libraries(ragon-link-certificate-tests PRIVATE ragon_link)
@@ -233,6 +244,8 @@ if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
   target_link_libraries(ragon-link-cable-tests PRIVATE ragon_link)
   add_test(NAME link_cable COMMAND ragon-link-cable-tests)
   set_tests_properties(link_cable PROPERTIES TIMEOUT 120)
+  add_executable(ragon-link-cable-bench bench/link_cable_bench.cpp)
+  target_link_libraries(ragon-link-cable-bench PRIVATE ragon_link)
   add_test(NAME link_temp_dir COMMAND ${CMAKE_COMMAND} -DPROG=$<TARGET_FILE:ragon-link-tests> -DARG=keys
            -DWORK=${CMAKE_CURRENT_BINARY_DIR}/temp_dir_link -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/temp_dir_check.cmake)
 endif()

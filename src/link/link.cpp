@@ -76,10 +76,10 @@ bool read_all(SSL* ssl, uint8_t* p, size_t n) {
 // that comes twice the last value counts, so one of the wrong type is refused also after a right one.
 struct HelloReader : nlohmann::json_sax<nlohmann::json> {
   Identity peer;
-  uint64_t row_bytes = 0, stage = 0, stages = 0, window = 0, fragment = 0, message = 0;
+  uint64_t row_bytes = 0, stage = 0, stages = 0, window = 0, fragment = 0, message = 0, cable = 0;
   bool read(const std::string& text) {
-    return nlohmann::json::sax_parse(text, this) && seen_ == 0xff && row_bytes <= UINT32_MAX && stage <= UINT32_MAX &&
-           stages <= UINT32_MAX;
+    return nlohmann::json::sax_parse(text, this) && (seen_ & 0xff) == 0xff && row_bytes <= UINT32_MAX &&
+           stage <= UINT32_MAX && stages <= UINT32_MAX;
   }
 
   bool null() override { return true; }
@@ -88,8 +88,8 @@ struct HelloReader : nlohmann::json_sax<nlohmann::json> {
   bool number_float(number_float_t, const string_t&) override { return true; }
   bool binary(binary_t&) override { return true; }
   bool number_unsigned(number_unsigned_t v) override {
-    uint64_t* const to[] = {&row_bytes, &stage, &stages, &window, &fragment, &message};
-    if (depth_ == 1 && member_ >= 2 && member_ < 8) *to[member_ - 2] = v, seen_ |= 1u << member_;
+    uint64_t* const to[] = {&row_bytes, &stage, &stages, &window, &fragment, &message, &cable};
+    if (depth_ == 1 && member_ >= 2 && member_ < 9) *to[member_ - 2] = v, seen_ |= 1u << member_;
     return true;
   }
   bool string(string_t& v) override {
@@ -98,9 +98,9 @@ struct HelloReader : nlohmann::json_sax<nlohmann::json> {
   }
   bool key(string_t& k) override {
     static constexpr const char* names[] = {"build", "manifest", "row_bytes", "stage",
-                                            "stages", "window", "fragment_bytes", "max_message"};
+                                            "stages", "window", "fragment_bytes", "max_message", "cable"};
     if (depth_ != 1) return true;
-    for (member_ = 0; member_ < 8 && k != names[member_]; ++member_) {}
+    for (member_ = 0; member_ < 9 && k != names[member_]; ++member_) {}
     seen_ &= ~(1u << member_);  // until its value turns out to be of the right type
     return true;
   }
@@ -112,7 +112,7 @@ struct HelloReader : nlohmann::json_sax<nlohmann::json> {
 
  private:
   int depth_ = 0;
-  unsigned member_ = 8, seen_ = 0;  // seen_: one bit a member of the right type
+  unsigned member_ = 9, seen_ = 0;  // seen_: one bit a member of the right type; the last, cable, may be missing
 };
 
 // HELLO payloads are small; anything larger is not a stage.
@@ -205,6 +205,7 @@ Link::Link(LinkConfig cfg, Write write, Decode decode_header)
   }
   try {
     lifecycle_ = std::thread([this] { lifecycle_loop(); });
+    if (cfg_.cable) cable_thread_ = std::thread([this] { cable_loop(); });
     io_ = std::thread([this] { io_loop(); });
     helper_ = std::thread([this, serves] { serves ? service_loop() : cfg_.listen ? acceptor_loop() : connector_loop(); });
   } catch (...) {
@@ -244,6 +245,7 @@ void Link::stop() {
   wake();
   if (io_.joinable()) io_.join();
   if (helper_.joinable()) helper_.join();
+  if (cable_thread_.joinable()) cable_thread_.join();
   {
     std::lock_guard lk(mu_);
     io_finished_ = true;
@@ -278,6 +280,7 @@ Link::Conn& Link::Conn::operator=(Conn&& other) noexcept {
   peer = std::move(other.peer);
   peer_key = other.peer_key;
   peer_window = other.peer_window;
+  peer_cable = other.peer_cable;
   return *this;
 }
 
@@ -357,6 +360,10 @@ LinkStats Link::stats() const {
   s.ping_rtt_ms.assign(rtt_ms_.begin(), rtt_ms_.end());
   s.frames_sent = frames_sent_;
   s.frames_received = frames_received_;
+  s.cable = cable_use_;
+  s.cable_why = cable_why_;
+  s.cable_bytes_sent = cable_sent_;
+  s.cable_bytes_received = cable_received_;
 #ifdef __linux__
   if (conn_fd_ != net::invalid) {
     tcp_info ti{};
@@ -579,7 +586,8 @@ std::string Link::own_hello() const {
   const auto text = [](const std::string& s) { return nlohmann::json(s).dump(); };
   const auto field = [](const char* name, uint64_t v) { return std::string(",\"") + name + "\":" + std::to_string(v); };
   // The members in name order, as every released stage writes them.
-  return "{\"build\":" + text(cfg_.me.build) + field("fragment_bytes", cfg_.fragment_bytes) +
+  return "{\"build\":" + text(cfg_.me.build) + (cfg_.cable ? field("cable", 1) : "") +
+         field("fragment_bytes", cfg_.fragment_bytes) +
          ",\"manifest\":" + text(cfg_.me.manifest) + field("max_message", cfg_.max_message) +
          field("row_bytes", cfg_.me.row_bytes) + field("stage", cfg_.me.stage) + field("stages", cfg_.me.stages) +
          field("window", cfg_.window) + "}";
@@ -600,6 +608,7 @@ bool Link::read_hello(Conn& c, const std::string& text, std::string* err) const 
   c.peer.stage = uint32_t(hello.stage);
   c.peer.stages = uint32_t(hello.stages);
   c.peer_window = hello.window;
+  c.peer_cable = hello.cable == 1;
   *err = identity_mismatch(c.peer, c.peer_window);
   return err->empty();
 }
@@ -941,9 +950,10 @@ void Link::write_answer() {
 
 // The I/O thread's sleep: until the connection, a caller, or (when the link has nothing to write) an answer can go on.
 void Link::wait_io(short conn_events, int timeout, bool idle) {
-  net::Poll fds[2 + kMaxAskers] = {{wake_.reader(), POLLIN, 0}};
+  net::Poll fds[3 + kMaxAskers] = {{wake_.reader(), POLLIN, 0}};
   int n = 1;
   if (conn_.fd != net::invalid) fds[n++] = {conn_.fd, conn_events, 0};
+  if (cable_at_ == CableAt::kInUse) fds[n++] = {lane_->cable->ready(), POLLIN, 0};
   const int first = n;
   if (idle)
     for (const Answer& a : answers_) fds[n++] = {a.c.fd, a.wants, 0};
@@ -1011,6 +1021,7 @@ void Link::drop_oom() {
 }
 
 void Link::drop_locked(Code code, const std::string& why) {
+  cable_end_locked({});
   close_conn(conn_);
   checker_.reset();
   wbuf_.clear();
@@ -1090,6 +1101,7 @@ void Link::adopt_locked(Conn c) {
   assembling_.clear();
   ctrl_.clear();
   conn_ = std::move(c);
+  if (cfg_.cable) cable_begin_locked();
   if (event_signal_) event_signal_->notify();
   cv_.notify_all();
 }
@@ -1097,11 +1109,20 @@ void Link::adopt_locked(Conn c) {
 bool Link::fill_write_buffer() {
   Header h;
   size_t take = 0;
-  const uint8_t* src = nullptr;
+  std::string cable_why;
   std::unique_lock lk(mu_, std::defer_lock);
   if (!ctrl_.empty()) {
-    h = ctrl_.front();
+    h = ctrl_.front().h;
+    const std::string& text = ctrl_.front().text;
+    take = text.size();
+    wbuf_.resize(kHeaderBytes + take);
+    std::copy(text.begin(), text.end(), wbuf_.begin() + kHeaderBytes);
     ctrl_.pop_front();
+  } else if (taken_slots_ != told_slots_) {
+    h.kind = Kind::Cable;
+    h.rows = uint32_t(CableSays::kTaken);
+    h.step = told_slots_ = taken_slots_;
+    wbuf_.resize(kHeaderBytes);
   } else {
     lk.lock();
     auto due = std::find_if(received_.begin(), received_.end(), [](const auto& kv) { return kv.second.due > 0; });
@@ -1109,6 +1130,7 @@ bool Link::fill_write_buffer() {
       h.kind = Kind::Credit;
       h.session = due->first;
       h.step = due->second.due;
+      wbuf_.resize(kHeaderBytes);
       due->second.due = 0;
       if (due->second.held == 0) received_.erase(due);
     } else {
@@ -1122,7 +1144,8 @@ bool Link::fill_write_buffer() {
       for (auto it = out_.begin(); it != out_.end(); ++it) {
         if (it->second.q.empty()) continue;
         const OutMsg& m = it->second.q.front();
-        const bool held = opening && m.h.kind == Kind::Open;
+        const bool held = (opening && m.h.kind == Kind::Open) ||
+                          (cable_at_ == CableAt::kInUse && m.h.kind == Kind::Rows && cable_full());
         opening = opening || it->second.opening;
         if (held) continue;
         size_t left = m.payload.size() - m.off;
@@ -1147,10 +1170,18 @@ bool Link::fill_write_buffer() {
         take = std::min<size_t>(total - m.off, cfg_.fragment_bytes);
       }
       if (m.off + take < total) h.flags |= flag::kMore;
-      h.bytes = uint32_t(take);
-      wbuf_.resize(kHeaderBytes + take);
-      if (take) std::memcpy(wbuf_.data() + kHeaderBytes, m.payload.data() + m.off, take);
-      src = wbuf_.data();
+      const uint8_t* const src = m.payload.data() + m.off;
+      if (cable_at_ == CableAt::kInUse && h.kind == Kind::Rows) {
+        const uint32_t slot = sent_slots_++ % kCableSlots;
+        h.flags |= flag::kCable;
+        std::memcpy(lane_->out.get() + size_t(slot) * cfg_.fragment_bytes, src, take);
+        cable_sent_ += take;
+        lane_->cable->write(slot, uint32_t(take), send_seq_, &cable_why);
+        wbuf_.resize(kHeaderBytes);
+      } else {
+        wbuf_.resize(kHeaderBytes + take);
+        if (take) std::memcpy(wbuf_.data() + kHeaderBytes, src, take);
+      }
       m.off += take;
       if (m.off == total) {
         if (h.kind == Kind::Open) best->second.opening = false;
@@ -1160,11 +1191,12 @@ bool Link::fill_write_buffer() {
     }
     lk.unlock();
   }
-  ++frames_sent_;
-  if (!src) {
-    h.bytes = 0;
-    wbuf_.resize(kHeaderBytes);
+  if (!cable_why.empty()) {
+    cable_lost(cable_why);
+    return false;
   }
+  ++frames_sent_;
+  h.bytes = uint32_t(take);
   h.epoch = conn_.epoch;
   h.seq = send_seq_++;
   encode(h, wbuf_.data());
@@ -1178,7 +1210,7 @@ void Link::handle_frame(const Header& h, const uint8_t* payload) {
       Header pong;
       pong.kind = Kind::Pong;
       pong.step = h.step;
-      ctrl_.push_back(pong);
+      ctrl_.push_back({pong, {}});
       return;
     }
     case Kind::Pong: {
@@ -1200,6 +1232,9 @@ void Link::handle_frame(const Header& h, const uint8_t* payload) {
     }
     case Kind::Bye:
       drop(Code::kPeerLost, "the peer stopped");
+      return;
+    case Kind::Cable:
+      cable_heard(h, payload);
       return;
     default:
       break;
@@ -1226,7 +1261,7 @@ void Link::handle_frame(const Header& h, const uint8_t* payload) {
   m.h.bytes += h.bytes;
   m.h.rows = h.kind == Kind::Rows ? m.h.rows + h.rows : h.rows;
   if (h.flags & flag::kMore) return;
-  m.h.flags = h.flags;
+  m.h.flags = h.flags & ~flag::kCable;  // how it came is the link's own matter
   Event e;
   e.type = Event::Type::kMessage;
   e.epoch = conn_.epoch;
@@ -1235,6 +1270,225 @@ void Link::handle_frame(const Header& h, const uint8_t* payload) {
   events_.push_back(std::move(e));
   if (event_signal_) event_signal_->notify();
   cv_.notify_all();
+}
+
+// Every whole frame that is here, as far as its bytes are: a header whose bytes are still on the cable keeps the frames
+// after it waiting, so the order stays the one of TLS.
+void Link::take_frames() {
+  while (conn_.fd != net::invalid && rbuf_.size() - roff_ >= kHeaderBytes) {
+    Header h;
+    if (!decode_header_(rbuf_.data() + roff_, &h)) return drop(Code::kProtocol, "bad magic");
+    if (h.bytes > cfg_.fragment_bytes) return drop(Code::kProtocol, "frame of " + std::to_string(h.bytes) + " bytes");
+    const bool by_cable = h.kind == Kind::Rows && (h.flags & flag::kCable);
+    const size_t here = kHeaderBytes + (by_cable ? 0 : h.bytes);
+    if (rbuf_.size() - roff_ < here) return;
+    if (by_cable) {
+      if (cable_at_ != CableAt::kInUse) return drop(Code::kProtocol, "protocol error: ROWS by a cable not in use");
+      if (arrived_ == arrivals_.size()) cable_poll();
+      if (conn_.fd == net::invalid) return;
+      if (arrived_ == arrivals_.size()) {
+        if (!awaits_bytes_) awaits_bytes_ = Clock::now();
+        return;
+      }
+      awaits_bytes_.reset();
+    }
+    std::string bad = checker_->check(h);
+    if (bad.empty() && by_cable && (arrivals_[arrived_].seq != h.seq || arrivals_[arrived_].bytes != h.bytes)) {
+      bad = "the cable brought other bytes than the frame's";
+    }
+    if (!bad.empty()) return drop(Code::kProtocol, "protocol error: " + bad);
+    ++frames_received_;
+    const uint8_t* payload = rbuf_.data() + roff_ + kHeaderBytes;
+    if (by_cable) payload = lane_->in.get() + size_t(taken_slots_ % kCableSlots) * cfg_.fragment_bytes;
+    handle_frame(h, payload);
+    if (conn_.fd == net::invalid) return;
+    roff_ += here;
+    if (!by_cable) continue;
+    cable_received_ += h.bytes;
+    ++taken_slots_;
+    if (++arrived_ == arrivals_.size()) {
+      arrivals_.clear();
+      arrived_ = 0;
+    }
+    if (tells_slots()) return;
+  }
+}
+
+// ---- The direct cable (docs/stage-link.md section 8). All but cable_loop() runs on the I/O thread.
+
+void Link::cable_loop() {
+  std::unique_lock lk(mu_);
+  for (;;) {
+    cv_.wait(lk, [&] { return stopping_ || cable_work_; });
+    if (stopping_) return;
+    CableJob job = std::move(*cable_work_);
+    cable_work_.reset();
+    lk.unlock();
+    try {
+      if (!job.lane) {
+        auto lane = std::make_unique<Lane>();
+        const size_t bytes = size_t(kCableSlots) * cfg_.fragment_bytes;
+        for (auto* pages : {&lane->out, &lane->in}) {
+          pages->reset(static_cast<uint8_t*>(::operator new(bytes, std::align_val_t(4096))));
+          std::memset(pages->get(), 0, bytes);  // what is opened to the peer holds nothing of ours
+        }
+        lane->cable = cfg_.cable->open({lane->out.get(), lane->in.get(), cfg_.fragment_bytes, kCableSlots}, &job.why);
+        if (lane->cable) job.lane = std::move(lane);
+      }
+      if (job.lane && job.peer && !job.lane->cable->join(*job.peer, &job.why)) job.lane.reset();
+    } catch (const std::bad_alloc&) {
+      job.lane.reset();
+      job.why = "out of memory";  // fits a string's own storage
+    }
+    lk.lock();
+    if (job.turn == cable_turn_) cable_done_ = std::move(job);
+    wake();
+  }
+}
+
+void Link::cable_job_locked(std::unique_ptr<Lane> lane, std::optional<CableEnd> peer) {
+  cable_work_ = CableJob{cable_turn_, std::move(lane), peer, {}};
+  cv_.notify_all();
+}
+
+// A new connection: the dialer opens its card and offers it, the listener waits for that.
+void Link::cable_begin_locked() {
+  if (!conn_.peer_cable) {
+    cable_why_ = "the other end has no direct cable set up";
+    return;
+  }
+  if (!cable_fault_.empty()) {
+    cable_say(CableSays::kRefuse, cable_fault_);
+    cable_why_ = cable_fault_;
+    return;
+  }
+  cable_use_ = LinkStats::CableUse::kAgreeing;
+  cable_why_ = "not agreed yet";
+  cable_at_ = cfg_.listen ? CableAt::kAwaitsOffer : CableAt::kOpening;
+  cable_until_ = Clock::now() + cfg_.cable_wait;
+  if (!cfg_.listen) cable_job_locked(nullptr, std::nullopt);
+}
+
+// Ends the keys, and whatever the cable's thread still does for this connection is for nobody.
+void Link::cable_end_locked(std::string why) {
+  if (!cfg_.cable) return;
+  ++cable_turn_;
+  cable_at_ = CableAt::kOff;
+  lane_.reset();
+  cable_work_.reset();
+  cable_done_.reset();
+  arrivals_.clear();
+  arrived_ = 0;
+  sent_slots_ = written_slots_ = returned_slots_ = taken_slots_ = told_slots_ = 0;
+  awaits_bytes_.reset();
+  cable_use_ = LinkStats::CableUse::kOff;
+  cable_why_ = std::move(why);
+}
+
+void Link::cable_say(CableSays what, std::string text) {
+  Header h;
+  h.kind = Kind::Cable;
+  h.rows = uint32_t(what);
+  ctrl_.push_back({h, std::move(text)});
+}
+
+void Link::cable_refuse(std::string why) {
+  cable_say(CableSays::kRefuse, why);
+  std::lock_guard lk(mu_);
+  cable_end_locked(std::move(why));
+}
+
+// The running answers fail with the connection, once: what was on the cable is gone, and the next connection is TLS's.
+void Link::cable_lost(const std::string& why) {
+  cable_fault_ = "the direct cable failed: " + why;
+  drop(Code::kPeerLost, cable_fault_);
+}
+
+void Link::cable_in_use() {
+  cable_at_ = CableAt::kInUse;
+  std::lock_guard lk(mu_);
+  cable_use_ = LinkStats::CableUse::kInUse;
+  cable_why_.clear();
+}
+
+// What the cable's thread has done; and the dialer's patience, which is the only clock of the agreement: the listener
+// writes only after GO, so a dialer that refuses may close its memory at once.
+void Link::cable_answered() {
+  std::optional<CableJob> done;
+  {
+    std::lock_guard lk(mu_);
+    done.swap(cable_done_);
+  }
+  if (done && !done->lane) return cable_refuse(std::move(done->why));
+  if (done) {
+    lane_ = std::move(done->lane);
+    if (cable_at_ == CableAt::kJoining) {
+      cable_say(CableSays::kGo);
+      cable_in_use();
+    } else {
+      cable_say(cfg_.listen ? CableSays::kAccept : CableSays::kOffer, cable_text(lane_->cable->end()));
+      cable_at_ = cfg_.listen ? CableAt::kAccepted : CableAt::kOffered;
+    }
+  }
+  if (cable_agreeing() && Clock::now() >= cable_until_) {
+    cable_refuse("the direct cable was not agreed within " + std::to_string(cfg_.cable_wait.count()) + " ms");
+  }
+}
+
+void Link::cable_heard(const Header& h, const uint8_t* payload) {
+  const std::string_view text(reinterpret_cast<const char*>(payload), h.bytes);
+  const CableSays says = CableSays(h.rows);
+  const bool off = conn_.peer_cable && cfg_.cable && cable_at_ == CableAt::kOff;
+  CableEnd end;
+  switch (says) {
+    case CableSays::kOffer:
+      if (off) return;  // as for the next two: it crossed our refusal
+      if (cable_at_ != CableAt::kAwaitsOffer || !read_cable_text(text, &end)) break;
+      {
+        cable_at_ = CableAt::kOpening;
+        std::lock_guard lk(mu_);
+        cable_job_locked(nullptr, end);
+      }
+      return;
+    case CableSays::kAccept:
+      if (off) return;
+      if (cable_at_ != CableAt::kOffered || cfg_.listen || !read_cable_text(text, &end)) break;
+      {
+        cable_at_ = CableAt::kJoining;
+        std::lock_guard lk(mu_);
+        cable_job_locked(std::move(lane_), end);
+      }
+      return;
+    case CableSays::kRefuse:
+      if (off) return;
+      if (cable_at_ == CableAt::kOff || cable_at_ == CableAt::kInUse) break;
+      {
+        std::string why = "the other end: " + std::string(text.substr(0, 400));
+        std::lock_guard lk(mu_);
+        cable_end_locked(std::move(why));
+      }
+      return;
+    case CableSays::kGo:
+      if (cable_at_ != CableAt::kAccepted) break;
+      return cable_in_use();
+    case CableSays::kTaken:
+      if (cable_at_ != CableAt::kInUse || h.step <= returned_slots_ || h.step > sent_slots_) break;
+      returned_slots_ = h.step;
+      return;
+  }
+  drop(Code::kProtocol, "protocol error: CABLE " + std::to_string(h.rows) + " out of turn");
+}
+
+// Whether something new came; the connection is gone when the cable failed.
+bool Link::cable_poll() {
+  const size_t came = arrivals_.size();
+  const uint64_t written = written_slots_;
+  std::string why;
+  if (!lane_->cable->poll(&arrivals_, &written_slots_, &why)) {
+    cable_lost(why);
+    return true;
+  }
+  return arrivals_.size() != came || written_slots_ != written;
 }
 
 void Link::io_loop() {
@@ -1269,12 +1523,23 @@ void Link::io_loop() {
         wait_io(0, 200, true);
         continue;
       }
+      if (cfg_.cable) {
+        cable_answered();
+        if (cable_at_ == CableAt::kInUse) {
+          cable_poll();
+          take_frames();
+        }
+        if (awaits_bytes_ && Clock::now() - *awaits_bytes_ > cfg_.dead_after) {
+          cable_lost("a frame's bytes did not come within " + std::to_string(cfg_.dead_after.count()) + " ms");
+        }
+        if (conn_.fd == net::invalid) continue;
+      }
       bool want_out = false;
       // Read what is there, then write: each side is capped per turn (4 MiB, 0.04 s at 1 GB/s) so a steady stream one
       // way never starves the PONGs and credits the other way.
       constexpr size_t kTurnBytes = 4u << 20;
       size_t turn = 0;
-      while (conn_.fd != net::invalid && turn < kTurnBytes) {
+      while (conn_.fd != net::invalid && turn < kTurnBytes && !tells_slots() && !holds_back()) {
         if (roff_ == rbuf_.size()) {
           rbuf_.clear();
           roff_ = 0;
@@ -1300,31 +1565,11 @@ void Link::io_loop() {
         }
         last_rx_ = Clock::now();
         turn += size_t(n);
-        while (conn_.fd != net::invalid && rbuf_.size() - roff_ >= kHeaderBytes) {
-          Header h;
-          if (!decode_header_(rbuf_.data() + roff_, &h)) {
-            drop(Code::kProtocol, "bad magic");
-            break;
-          }
-          if (h.bytes > cfg_.fragment_bytes) {
-            drop(Code::kProtocol, "frame of " + std::to_string(h.bytes) + " bytes");
-            break;
-          }
-          if (rbuf_.size() - roff_ < kHeaderBytes + h.bytes) break;
-          std::string bad = checker_->check(h);
-          if (!bad.empty()) {
-            drop(Code::kProtocol, "protocol error: " + bad);
-            break;
-          }
-          ++frames_received_;
-          handle_frame(h, rbuf_.data() + roff_ + kHeaderBytes);
-          if (conn_.fd == net::invalid) break;
-          roff_ += kHeaderBytes + h.bytes;
-        }
+        take_frames();
       }
       // A turn that stopped at the cap leaves work poll() cannot see (bytes TLS already decrypted, or a write the
       // socket would take): the next turn starts at once.
-      bool capped = turn >= kTurnBytes;
+      bool capped = turn >= kTurnBytes || tells_slots();
       turn = 0;
       bool idle = false;
       while (conn_.fd != net::invalid && turn < kTurnBytes) {
@@ -1350,7 +1595,7 @@ void Link::io_loop() {
         if (err == SSL_ERROR_WANT_READ) break;
         drop(Code::kPeerLost, "connection lost on write: " + tls_error() + " (" + net::message() + ")");
       }
-      capped = capped || turn >= kTurnBytes;
+      capped = (capped && !tells_slots()) || turn >= kTurnBytes;
       if (conn_.fd == net::invalid) continue;
       if (idle) write_answer();
       auto now = Clock::now();
@@ -1362,14 +1607,22 @@ void Link::io_loop() {
         Header ping;
         ping.kind = Kind::Ping;
         ping.step = now_ns();
-        ctrl_.push_back(ping);
+        ctrl_.push_back({ping, {}});
         next_ping_ = now + cfg_.ping_every;
         continue;
       }
       auto until = std::min(next_ping_, last_rx_ + cfg_.dead_after);
       for (const Answer& a : answers_) until = std::min(until, a.until);
+      if (cable_agreeing()) until = std::min(until, cable_until_);
+      if (cable_at_ == CableAt::kInUse) {
+        if (awaits_bytes_) until = std::min(until, *awaits_bytes_ + cfg_.dead_after);
+        std::string why;
+        if (!lane_->cable->arm(awaits_bytes_ || written_slots_ < returned_slots_, &why)) cable_lost(why);
+        else if (cable_poll()) capped = true;
+        if (conn_.fd == net::invalid) continue;
+      }
       int timeout = capped || until <= now ? 0 : int(std::chrono::duration_cast<Ms>(until - now).count()) + 1;
-      wait_io(short(POLLIN | (want_out ? POLLOUT : 0)), timeout, idle);
+      wait_io(short((holds_back() ? 0 : POLLIN) | (want_out ? POLLOUT : 0)), timeout, idle);
     } catch (const std::bad_alloc&) {
       drop_oom();
     }
