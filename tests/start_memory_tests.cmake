@@ -18,7 +18,8 @@ file(WRITE "${WORK}/tokenizer.json" "{\"model\": {\"type\": \"BPE\", \"vocab\": 
   \"pre_tokenizer\": {\"type\": \"Split\", \"pattern\": {\"Regex\": \"a\"}}}")
 set(integers RAGON_HOST_RESERVE_MB RAGON_ADMIT_RESERVE_MB RAGON_AUTO_SIZE RAGON_FAIR_PAIRING RAGON_FANOUT_PLAIN_ABOVE
              RAGON_FANOUT_GANG_ABOVE RAGON_FANOUT_DEFAULT RAGON_FANOUT_DRAFT_BLOCK)
-foreach(v ${integers} RAGON_KV_PAGES RAGON_PREFIX_KV_MB RAGON_DECODE_FLOOR RAGON_KEEPALIVE_SECONDS)  # the caller's would change the start
+# The caller's would change the start.
+foreach(v ${integers} RAGON_KV_PAGES RAGON_PREFIX_KV_MB RAGON_DECODE_FLOOR RAGON_KEEPALIVE_SECONDS)
   unset(ENV{${v}})
 endforeach()
 
