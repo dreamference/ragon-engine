@@ -1382,6 +1382,24 @@ class StageCli(unittest.TestCase):
                     self.assertIn("the link is still down after 3s: ", said)
                     print(f"stage 0 without its stage 1: exit {code} after {seconds:.1f} s of a wait of 3 s")
 
+    @unittest.expectedFailure  # bug #4698
+    def test_question_wait_is_independent_of_startup_wait(self):
+        # The door stays reserved with no listener for the entire question.
+        launch = self.launcher(self.stores(2, "full"), [2], shared=False, up_wait=90)
+        driver = launch(0, "--tokens", "1,2,3", switches={**OFF, STREAM: "1"})
+        try:
+            code, answers, said = self.ends(driver, 40)
+        except subprocess.TimeoutExpired as exc:
+            self.assertIn(b"stop set:", exc.stderr or b"")
+            self.fail("loaded stage held the question for more than 40 s without its peer")
+        self.assertEqual((code, answers), (3, []), said)
+        self.assertIn("the link is still down after 30s:", said)
+        records = [json.loads(line) for line in said.splitlines() if line.startswith("{")]
+        self.assertEqual(
+            [(r["prompt_id"], r["error"], r["why"], r["generated"]) for r in records],
+            [("t0", "advisor_peer_lost", "the pair is not connected", 0)],
+        )
+
     def check_outage(self, conversations):
         launch, port, code, said = self.taken(2, 1, up_wait=3)
         self.assertEqual(code, 2, said)
