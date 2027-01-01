@@ -1401,6 +1401,12 @@ class StageCli(unittest.TestCase):
             [("t0", "advisor_peer_lost", "the pair is not connected", 0)],
         )
 
+    def test_a_shorter_startup_wait_bounds_the_question_too(self):
+        launch = self.launcher(self.stores(2, "full"), [2], shared=False, up_wait=2)
+        code, seconds, said = self.ended(launch(0), 20)
+        self.assertEqual(code, 3, said)
+        self.assertIn("the link is still down after 2s: ", said)
+
     def check_outage(self, conversations):
         launch, port, code, said = self.taken(2, 1, up_wait=3)
         self.assertEqual(code, 2, said)

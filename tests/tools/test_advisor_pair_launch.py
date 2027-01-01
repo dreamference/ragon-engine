@@ -249,7 +249,7 @@ class PairLaunchTest(unittest.TestCase):
                     driver = (
                         f"{binary} --ckpt weights --stage 0 --layers 0-12 --peer receiver:18210 "
                         "--link-key k0 --link-peers peers0 --prompts prompts.jsonl --tokenizer tokenizer.json "
-                        "--efforts low,high --weights bf16 --max-seconds 0 --out pair.jsonl"
+                        "--efforts low,high --weights bf16 --question-wait 900 --max-seconds 0 --out pair.jsonl"
                     )
                     receiver = (
                         f"{binary} --ckpt weights --stage 1 --layers 13-39 --listen 18210 --weights bf16 "

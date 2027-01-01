@@ -23,10 +23,11 @@ proof() {
     python=$(sed -n 's/^_Python3_EXECUTABLE:INTERNAL=//p' "$build/CMakeCache.txt")
     output=$("${python:-python3}" tests/tools/advisor_pair_cli.py "$build/ragon-pair-cli-tests" "$keygen" \
         "$build/ragon-pair-cli-windows-tests" -- StageCli.test_question_wait_is_independent_of_startup_wait \
+        StageCli.test_a_shorter_startup_wait_bounds_the_question_too \
         StageCli.test_concurrent_questions_share_the_outage StageCli.test_an_active_last_stage_outlives_the_startup_wait 2>&1)
     status=$?
     printf '%s\n' "$output"
-    (( status == 0 )) && grep -Eq '^Ran 3 tests in ' <<<"$output" && [[ ${output##*$'\n'} == OK ]]
+    (( status == 0 )) && grep -Eq '^Ran 4 tests in ' <<<"$output" && [[ ${output##*$'\n'} == OK ]]
 }
 
 result=FAIL
