@@ -114,6 +114,36 @@ SessionStore::Options opts(const std::string& dir, uint64_t ns = 7, uint64_t quo
   return o;
 }
 
+// The image registry assigns ids in process order. After restart the same id may denote another picture.
+void test_reopen_before_picture(const std::string& dir, uint32_t image_id) {
+  const auto options = opts(dir, image_id);
+  const std::vector<uint32_t> text = seq(8, 100);
+  auto prompt = text;
+  prompt.insert(prompt.end(), 4, image_id);
+  prompt.push_back(42);
+  Mem text_state, picture_state;
+  text_state.fill(text);
+  picture_state.fill(prompt);
+  {
+    SessionStore store(options);
+    saved(store.save(text.data(), text.size(), 0, text_state.io()), "save text before picture");
+    const auto bytes = store.bytes();
+    store.save(prompt.data(), prompt.size(), 0, picture_state.io());
+    expect(store.records() == 1 && store.bytes() == bytes && !store.has(prompt.data(), prompt.size(), 0),
+           "saving through a process-local picture id must leave only the text record");
+  }
+  {
+    SessionStore restarted(options);
+    const auto hit = restarted.find(prompt, 0, 0);
+    expect(hit.pos == text.size(), "after restart the reusable prefix ends before the picture");
+    Mem restored;
+    auto io = restored.io();
+    expect(restarted.load(hit.name, prompt, io).empty() && restored.same_rows(text_state, text.size()) &&
+               restored.same_state(text_state),
+           "the restored recurrent state belongs to the text before the picture");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -124,6 +154,9 @@ int main() {
   const std::vector<uint32_t> a = seq(21, 100);  // two whole blocks and 5 rows
   Mem ma;
   ma.fill(a);
+  // The first registry id and a later one (core/engine.hpp) obey the same persistence rule.
+  test_reopen_before_picture(dir, 1000000);
+  test_reopen_before_picture(dir, 1000017);
   std::string nsdir;
   // a round trip across a restart: the same bytes, the same scalars
   {
