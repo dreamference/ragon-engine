@@ -43,9 +43,9 @@ def is_up(client) -> bool:
         return False
 
 
-def has_started(client) -> bool:
+def has_started(client, seconds=45) -> bool:
     """Waits until the server answers. False: it stopped because its port was taken. Any other end fails."""
-    deadline = time.monotonic() + 45
+    deadline = time.monotonic() + seconds
     while client.proc.poll() is None and time.monotonic() < deadline:
         if is_up(client):
             return True
@@ -57,7 +57,8 @@ def has_started(client) -> bool:
 
 
 @contextmanager
-def running_server(directory: Path, *flags: str, env: dict[str, str] | None = None, metal: bool = False):
+def running_server(directory: Path, *flags: str, env: dict[str, str] | None = None, metal: bool = False,
+                   start_seconds: int = 45):
     """Yields a client of a server on `directory`, which is stopped at the end: `client.proc` is its process and
     `client.log()` its output so far. The server sees the RAGON_ variables in `env` and none of the caller's.
     Another process can take the free port before the server binds it: then a new server gets another port."""
@@ -74,7 +75,7 @@ def running_server(directory: Path, *flags: str, env: dict[str, str] | None = No
                 server_argv(directory, "--served-model-name", client.model, "--port", str(port), *flags, metal=metal),
                 stdout=output, stderr=subprocess.STDOUT, env={**CLEAN_ENV, **(env or {})})
         try:
-            if has_started(client):
+            if has_started(client, start_seconds):
                 yield client
                 return
         finally:

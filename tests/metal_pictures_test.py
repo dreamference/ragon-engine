@@ -5,6 +5,7 @@ which tell red from blue, so on a Mac the answer depends on the picture: A for a
 server of the host builds (tests/metal_standin) has no such model: it always says OK and logs what its tower was given.
 
     python3 tests/metal_pictures_test.py SERVER [--metal]      (ctest: metal_pictures, metal_pictures_standin)
+    python3 tests/metal_pictures_test.py SERVER --metal --checkpoint DIR      the published model's own answers, and no other test
 """
 import json
 import os
@@ -277,7 +278,43 @@ def refusals_are_those_of_cuda(server):
     says(ok(server, "/v1/chat/completions", chat(part(RED))), "A")
 
 
+def published_model(checkpoint):
+    """Red, blue and the first red one again, a conversation that goes on behind a picture, and a text with pictures on and off."""
+    flags = ["--sessions", "1", "--max-context", "32768"]
+    capital = chat(words("What is the capital of France? Answer with one word."), max_tokens=16)
+
+    def said(server, body):
+        reply = ok(server, "/v1/chat/completions", body)
+        text, cached = reply["choices"][0]["message"]["content"], reply["usage"]["prompt_tokens_details"]["cached_tokens"]
+        print(f"  {cached} of {reply['usage']['prompt_tokens']} tokens reused: {text!r}", flush=True)
+        return text, cached
+    with tempfile.TemporaryDirectory() as folder:
+        for file in checkpoint.iterdir():  # the server's log is written beside them
+            (Path(folder) / file.name).symlink_to(file.resolve())
+        with running_server(Path(folder), *flags, metal=True, start_seconds=300) as server:
+            without = said(server, capital)[0]
+            assert refused(server, "/v1/chat/completions", chat(part(RED)), None) == REFUSAL
+        with running_server(Path(folder), *flags, "--vision", "on", metal=True, start_seconds=300) as server:
+            assert said(server, capital)[0] == without and "paris" in without.lower(), without
+            question = words("What colour is this image? Answer with one word.")
+            for url, colour in ((RED, "red"), (BLUE, "blue"), (RED, "red")):
+                answer = said(server, chat(part(url), question, max_tokens=16))[0]
+                assert colour in answer.lower(), answer
+            go_on = {**chat(max_tokens=16), "messages": [
+                {"role": "user", "content": [part(RED), question]}, {"role": "assistant", "content": answer},
+                {"role": "user", "content": "And which colour did the image not have, red or blue? Answer with one word."}]}
+            warm, cached = said(server, go_on)
+            assert cached >= ROWS and "blue" in warm.lower(), (warm, cached)
+            said(server, capital)  # takes the only slot, so the next one is read anew
+            cold, cached = said(server, go_on)
+            assert cached < ROWS and cold == warm, (cold, warm, cached)
+    print("published_model: ok")
+    return 0
+
+
 def main():
+    if "--checkpoint" in sys.argv:
+        return published_model(Path(sys.argv[sys.argv.index("--checkpoint") + 1]))
     failed = 0
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
