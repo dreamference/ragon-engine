@@ -57,6 +57,96 @@ kernel void vis_norm(device const bfloat* x [[buffer(0)]], device const bfloat* 
   for (uint c = lane; c < a.cols; c += 32) o[c] = bfloat((float(xr[c]) - mean) * rstd * float(w[c]) + float(b[c]));
 }
 
+// The rotary embedding of q and k: grid (2 x heads x 36, n).
+kernel void vis_rotary(device bfloat* qkv [[buffer(0)]], device const uint2* at [[buffer(1)]],
+                       device const float2* turns [[buffer(2)]], constant uint& heads [[buffer(3)]],
+                       uint2 g [[thread_position_in_grid]]) {
+  const uint d = g.x % 36;
+  const float2 t = turns[at[g.y][d / 18] * 18 + d % 18];
+  device bfloat* v = qkv + (ulong)g.y * 3 * heads * 72 + g.x / 36 * 72 + d;
+  const float a = float(v[0]), b = float(v[36]);
+  v[0] = bfloat(a * t.x + (-b) * t.y);
+  v[36] = bfloat(b * t.x + a * t.y);
+}
+
+// Attention of one head's 64 queries over all keys, a threadgroup of 8 simdgroups: the softmax runs over 64 keys at a time
+// against the largest score so far (log2 units), and the sum of the values stays in the matmul's registers. Each simdgroup
+// keeps 8 rows. The n x n scores are never stored.
+struct AttentionArgs {
+  uint n, heads, first;  // first: the query tile the grid starts at
+  float scale;           // 1 / sqrt(72) in log2 units
+};
+kernel void vis_attention(device bfloat* qkv [[buffer(0)]], device bfloat* out [[buffer(1)]],
+                          constant AttentionArgs& a [[buffer(2)]], uint2 tg [[threadgroup_position_in_grid]],
+                          uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  constexpr uint T = 64, D = 72;
+  threadgroup float S[T * T];
+  threadgroup bfloat P[T * T];
+  threadgroup float shrink[T], sum[T];
+  const uint H = a.heads * D, rows = (a.n + T - 1) / T * T, r0 = (a.first + tg.x) * T;
+  const dextents<int32_t, 2> all(D, rows);
+  const array<int32_t, 2> stride{1, int(3 * H)};
+  device bfloat* head = qkv + tg.y * D;
+  auto tQ = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(head, all, stride);
+  auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(head + H, all, stride);
+  auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(head + 2 * H, all, stride);
+  auto tP = tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline>(P, dextents<int32_t, 2>(T, T), array<int32_t, 2>{1, int(T)});
+  constexpr auto d1 = matmul2d_descriptor(T, T, static_cast<int>(dynamic_extent), false, true, false);  // fixed: multiples of 16 only
+  constexpr auto d2 = matmul2d_descriptor(T, D, T, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<d1, execution_simdgroups<8>> scores;
+  matmul2d<d2, execution_simdgroups<8>> values;
+  auto mQ = tQ.slice(0, r0);
+  auto mK0 = tK.slice(0, 0);
+  auto mV0 = tV.slice(0, 0);
+  auto s = scores.template get_destination_cooperative_tensor<decltype(mQ), decltype(mK0), float>();
+  auto o = values.template get_destination_cooperative_tensor<decltype(tP), decltype(mV0), float>();
+#pragma unroll
+  for (uint16_t i = 0; i < o.get_capacity(); ++i)
+    if (o.is_valid_element(i)) o[i] = 0;
+  float most[8], l[8];
+  for (uint r = 0; r < 8; ++r) most[r] = -INFINITY, l[r] = 0;
+  for (uint j0 = 0; j0 < a.n; j0 += T) {
+    auto mK = tK.slice(0, j0);
+    scores.run(mQ, mK, s);
+#pragma unroll
+    for (uint16_t i = 0; i < s.get_capacity(); ++i)
+      if (s.is_valid_element(i)) {
+        const auto at = s.get_multidimensional_index(i);
+        S[uint(at[1]) * T + uint(at[0])] = s[i];
+      }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = 0; r < 8; ++r) {
+      const uint row = sg * 8 + r;
+      const uint2 c(lane, lane + 32);
+      const float2 x = select(float2(-INFINITY), float2(S[row * T + c.x], S[row * T + c.y]) * a.scale, j0 + c < a.n);
+      const float m = max(most[r], simd_max(max(x.x, x.y))), k = exp2(most[r] - m);
+      const float2 p = exp2(x - m);
+      P[row * T + c.x] = bfloat(p.x);
+      P[row * T + c.y] = bfloat(p.y);
+      l[r] = l[r] * k + simd_sum(p.x + p.y);
+      most[r] = m;
+      if (lane == 0) shrink[row] = k;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+    for (uint16_t i = 0; i < o.get_capacity(); ++i)
+      if (o.is_valid_element(i)) o[i] *= shrink[o.get_multidimensional_index(i)[1]];
+    auto mV = tV.slice(0, j0);
+    values.run(tP, mV, o);
+    threadgroup_barrier(mem_flags::mem_threadgroup);  // P and S are the next tile's
+  }
+  if (lane == 0)
+    for (uint r = 0; r < 8; ++r) sum[sg * 8 + r] = 1 / l[r];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+  for (uint16_t i = 0; i < o.get_capacity(); ++i)
+    if (o.is_valid_element(i)) {
+      const auto at = o.get_multidimensional_index(i);
+      const uint r = r0 + uint(at[1]);
+      out[(ulong)r * H + tg.y * D + uint(at[0])] = r < a.n ? bfloat(o[i] * sum[at[1]]) : bfloat(0);
+    }
+}
+
 // The interpolated position embedding, added to the patch embeddings: grid (hidden, n).
 kernel void vis_add_pos(device bfloat* x [[buffer(0)]], device const bfloat* table [[buffer(1)]],
                         device const uint* idx [[buffer(2)]], device const bfloat* wt [[buffer(3)]],

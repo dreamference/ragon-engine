@@ -2,6 +2,8 @@
 
 #include <unistd.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 #include <utility>
@@ -57,8 +59,28 @@ void add_pos(Queue& q, View x, View table, View idx, View wt, uint32_t n, uint32
   [e dispatchThreads:MTLSizeMake(hidden, n, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
 }
 
-void rotary(Queue&, View, View, View, uint32_t, uint32_t) {}
-void attention(Queue&, View, View, uint32_t, uint32_t) {}
+void rotary(Queue& q, View qkv, View at, View turns, uint32_t n, uint32_t heads) {
+  id<MTLComputeCommandEncoder> e = q.encoder();
+  [e setComputePipelineState:q.pipe("vis_rotary")];
+  bind(e, {qkv, at, turns});
+  bind_args(e, 3, heads);
+  [e dispatchThreads:MTLSizeMake(2 * heads * 36, n, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+}
+
+void attention(Queue& q, View qkv, View out, uint32_t n, uint32_t heads) {
+  // A part is at most 2^19 pairs of a query tile and a key tile, over all heads; the largest picture has 2^24 a block.
+  const uint32_t rows = tiles(n), part = std::max(1u, (1u << 19) / (rows * heads));
+  for (uint32_t first = 0; first < rows; first += part) {
+    const struct { uint32_t n, heads, first; float scale; } a{n, heads, first, (1.f / std::sqrt(72.f)) * 1.4426950408889634f};
+    id<MTLComputeCommandEncoder> e = q.encoder();
+    [e setComputePipelineState:q.pipe("vis_attention")];
+    bind(e, {qkv, out});
+    bind_args(e, 2, a);
+    [e dispatchThreadgroups:MTLSizeMake(std::min(part, rows - first), heads, 1)
+        threadsPerThreadgroup:MTLSizeMake(q.threads("vis_attention", 256), 1, 1)];
+    if (first + part < rows) q.flush();
+  }
+}
 
 }  // namespace vision_kernels
 
@@ -83,10 +105,15 @@ VisionTower::VisionTower(const std::string& dir, Options o)
     return v;
   };
   x_ = alloc(P * c_.hidden * 2);
-  qkv_ = alloc(P * c_.patch_dim() * 2);
+  xn_ = alloc(P * c_.hidden * 2);
+  qkv_ = alloc(P * std::max(3 * c_.hidden, c_.patch_dim()) * 2);
   attn_ = alloc(P * c_.hidden * 2);
   pos_idx_ = alloc(4 * P * 4);
   pos_wt_ = alloc(4 * P * 2);
+  rot_pos_ = alloc(2 * P * 4);
+  const std::vector<float> turns = vision_turns(int(max_patches_ / 2));  // the longest side: the other one is at least 2
+  turns_ = alloc(turns.size() * 4);
+  std::memcpy(turns_.host<float>(), turns.data(), turns.size() * 4);
 }
 
 // Wraps every tensor of the tower in place, in the pages it covers. The others are counted, agreed to, and copied.
@@ -133,6 +160,8 @@ View VisionTower::embed(const uint16_t* patches, int gh, int gw) {
   std::vector<float> wt;
   vision_positions(gh, gw, c_.merge, c_.pos_side, idx, wt, rowcol);
   std::memcpy(pos_idx_.host<int>(), idx.data(), idx.size() * 4);
+  std::memcpy(rot_pos_.host<int>(), rowcol.data(), rowcol.size() * 4);
+  n_ = uint32_t(n);
   for (size_t i = 0; i < wt.size(); ++i) pos_wt_.host<uint16_t>()[i] = to_bf16(wt[i]);
   vision_kernels::linear(q_, qkv_, uint32_t(n), linear("patch_embed.proj", c_.hidden, c_.patch_dim()), x_);
   vision_kernels::add_pos(q_, x_, t_.at("pos_embed.weight"), pos_idx_, pos_wt_, uint32_t(n), uint32_t(c_.hidden));
@@ -140,6 +169,15 @@ View VisionTower::embed(const uint16_t* patches, int gh, int gw) {
   return x_;
 }
 
-View VisionTower::attend(int) { return attn_; }
+View VisionTower::attend(int i) {
+  const std::string b = "blocks." + std::to_string(i) + ".";
+  const uint32_t hidden = uint32_t(c_.hidden), heads = uint32_t(c_.heads);
+  vision_kernels::norm(q_, x_, t_.at(b + "norm1.weight"), t_.at(b + "norm1.bias"), xn_, n_, hidden);
+  vision_kernels::linear(q_, xn_, n_, linear(b + "attn.qkv", 3 * c_.hidden, c_.hidden), qkv_);
+  vision_kernels::rotary(q_, qkv_, rot_pos_, turns_, n_, heads);
+  vision_kernels::attention(q_, qkv_, attn_, n_, heads);
+  q_.sync();
+  return attn_;
+}
 
 }  // namespace ragon::metal
