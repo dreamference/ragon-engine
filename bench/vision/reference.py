@@ -5,7 +5,8 @@ Runs inside production's image (lmsysorg/sglang v0.5.21, Ragon's pin) on the GPU
   python3 reference.py MODEL_DIR OUT_DIR IMAGE...
 
 For each image NAME.EXT it writes OUT_DIR/NAME.json and:
-  NAME.decoded.u8        the RGB pixels production's loader gives (nvJPEG on the GPU for a JPEG, Pillow otherwise)
+  NAME.decoded.u8        the RGB pixels production's loader gives (nvJPEG on the GPU for a JPEG, Pillow otherwise),
+                         except that a PNG's or WebP's transparency is blended onto white, as the engine does (§20.6)
   NAME.resized.u8        the processor's resize of them ([3][h][w], torchvision on the GPU, antialiased bicubic)
   NAME.pixel_values.bf16 the processor's pixel_values cast to BF16 ([patches][1536], as the tower's conv receives them)
   NAME.hf_fp32.f32       transformers' tower in FP32 on those values (the truth the tolerances are measured against)
@@ -191,6 +192,7 @@ def main():
     if os.environ.get("ONLY_FP32"):
         return only_fp32(model_dir, out)
     os.makedirs(out, exist_ok=True)
+    from PIL import Image
     from transformers import AutoImageProcessor
     from sglang.srt.utils.common import load_image
     from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
@@ -214,6 +216,9 @@ def main():
             chw = img if img.shape[0] == 3 else img.expand(3, -1, -1)
             loader = "nvjpeg"
         else:
+            if img.format in ("PNG", "WEBP") and img.has_transparency_data:
+                img = img.convert("RGBA")
+                img = Image.alpha_composite(Image.new("RGBA", img.size, "white"), img)
             if img.mode != "RGB":
                 img = img.convert("RGB")
             chw = torch.from_numpy(np.asarray(img).copy()).permute(2, 0, 1).cuda()

@@ -168,12 +168,14 @@ DecodedImage decode_webp(const std::string& bytes, bool pixels) {
                          " blocks with code tables of their own, which take too much memory to decode: save it again as PNG, "
                          "JPEG or a plain WebP",
                      "invalid_image");
-  const int stride = f.width * (f.has_alpha ? 4 : 3);
+  // A lossless file (format 2) can hold alpha while its header says it has none: that bit is only a hint.
+  const bool rgba = f.format == 2 || f.has_alpha;
+  const int stride = f.width * (rgba ? 4 : 3);
   img.rgb.resize(size_t(stride) * f.height);
-  const auto decode = f.has_alpha ? WebPDecodeRGBAInto : WebPDecodeRGBInto;
+  const auto decode = rgba ? WebPDecodeRGBAInto : WebPDecodeRGBInto;
   if (!decode(p, bytes.size(), img.rgb.data(), img.rgb.size(), stride))
     throw ImageError("the WebP image could not be decoded", "invalid_image");
-  if (f.has_alpha) blend_on_white(img);
+  if (rgba) blend_on_white(img);
   return img;
 }
 
