@@ -100,6 +100,10 @@ struct Wire {
   int vanish_at = -1;   // from this write on nothing arrives, and no failure is told
   bool cut = false;
   bool held = false;    // what arrives is not shown before release()
+  int lie_at = -1;      // this write is told with another frame number, or with another length when `lie_bytes`
+  bool lie_bytes = false;
+  uint32_t flood = 0;   // the queue that is told of so many writes without a frame, each time it is asked
+  uint64_t flooded = 0;
 
   // Whether memory can still be written with `key`.
   bool takes(uint32_t key) {
@@ -164,7 +168,8 @@ class StandCable : public Cable {
         failed_ = "the cable is gone";
       } else {
         ++written_;
-        to->second->come_.push_back({seq, bytes});
+        const bool lie = n == wire_.lie_at;
+        to->second->come_.push_back({seq + (lie && !wire_.lie_bytes), bytes - (lie && wire_.lie_bytes ? 4096 : 0)});
         if (!wire_.held) to->second->tell();
       }
     }
@@ -183,6 +188,11 @@ class StandCable : public Cable {
     if (!wire_.held) {
       arrivals->insert(arrivals->end(), come_.begin(), come_.end());
       come_.clear();
+    }
+    if (wire_.flood == end_.queue) {
+      arrivals->insert(arrivals->end(), 16, Arrival{0, 0});
+      wire_.flooded += 16;
+      tell();
     }
     return true;
   }
@@ -521,6 +531,57 @@ void test_header_before_bytes() {
   expect(p.l0->stats().connections == 1, "order: on one connection");
 }
 
+// The bytes in a slot are taken for a frame only when the card told that frame's number and length with them.
+void test_other_bytes_than_the_frames() {
+  for (const bool length : {false, true}) {
+    Pair p;
+    p.wire.lie_at = 2;
+    p.wire.lie_bytes = length;
+    p.front_cfg.chunk_rows = 256;
+    p.start();
+    expect(p.in_use(), "other bytes: the cable is in use");
+    const Result r = p.front->generate(prompt_of(1500, 3), 12);
+    expect(r.code == Code::kPeerLost, std::string("other bytes: the connection ends (") + code_name(r.code) + ")");
+    expect(r.tokens.empty(), "other bytes: with no token from them");
+    expect(has(p.l1->stats().last_failure, "other bytes"),
+           "other bytes: for that reason (" + p.l1->stats().last_failure + ")");
+  }
+}
+
+// A slot is written again only when its last bytes were read: of more frames than slots the rest waits.
+void test_a_slot_waits_until_it_is_read() {
+  Pair p;
+  p.front_cfg.chunk_rows = 2048;
+  p.start();
+  expect(p.in_use(), "slots: the cable is in use");
+  p.wire.hold(true);
+  std::thread release([&] {
+    expect(until([&] { return p.wire.written() >= 16; }, 1000), "slots: all 16 are used");
+    std::this_thread::sleep_for(Ms(200));
+    expect(p.wire.written() == 16,
+           "slots: no write into one that is not read, " + std::to_string(p.wire.written()) + " writes");
+    p.wire.hold(false);
+  });
+  p.answers("slots", 2000);  // 32 fragments
+  release.join();
+}
+
+// A neighbor that writes and never sends the frames: no more than the slots can be under way, so the link ends it.
+void test_writes_without_frames() {
+  Pair p;
+  p.start();
+  expect(p.in_use(), "no frames: the cable is in use");
+  {
+    std::lock_guard lk(p.wire.mu);
+    p.wire.flood = p.wire.queues.rbegin()->first;
+    p.wire.queues.rbegin()->second->tell();
+  }
+  const bool ended = until([&] { return p.l1->stats().connections > 1; });
+  std::lock_guard lk(p.wire.mu);
+  std::printf("  %llu writes without a frame\n", (unsigned long long)p.wire.flooded);
+  expect(ended, "no frames: the connection ends");
+}
+
 // A frame that says its bytes came by the cable where no cable was agreed ends the connection.
 void test_cable_frame_without_a_cable() {
   Pair p;
@@ -587,6 +648,9 @@ int main(int argc, char** argv) {
       {"a_late_answer_leaves_tls", test_a_late_answer_leaves_tls},
       {"a_pulled_cable_falls_back", test_a_pulled_cable_falls_back},
       {"header_before_bytes", test_header_before_bytes},
+      {"other_bytes_than_the_frames", test_other_bytes_than_the_frames},
+      {"a_slot_waits_until_it_is_read", test_a_slot_waits_until_it_is_read},
+      {"writes_without_frames", test_writes_without_frames},
       {"cable_frame_without_a_cable", test_cable_frame_without_a_cable},
       {"the_ends_text", test_the_ends_text},
       {"no_such_card_here", test_no_such_card_here},
