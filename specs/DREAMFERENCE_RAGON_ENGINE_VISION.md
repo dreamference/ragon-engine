@@ -183,12 +183,13 @@ Size vision once per process before choosing slots. The estimator currently char
 
 | Picture | Most the decoding holds | Charged by default | Charged with `MallocLargeCache=0` |
 |---|---|---|---|
-| Progressive JPEG, 59,970 x 2,001 | 1,032 | 1,596 | 1,035 |
-| Lossless WebP, 16,383 x 7,324 | 903 | 1,621 | 905 |
-| Lossy WebP of that size with a lossless alpha | 1,162, of which 149 never written | 1,766 | 1,014 |
-| Lossy WebP, 8,192 x 8,192, 4,096 groups of tables | 769, of which 141 never written | 1,014 | 628 |
+| Progressive JPEG, 59,970 x 2,001 | 1,034 | 1,595 | 1,034 |
+| Lossless WebP, 16,383 x 7,324 | 1,018, while it is resized | 1,736 | 1,020 |
+| Lossy WebP of that size with a lossless alpha | 1,277, of which 149 never written | 1,879 | 1,127 |
+| The same in a file of 20 MiB | 1,297, of which 149 never written | 1,870 | 1,147 |
+| Lossy WebP, 8,192 x 8,192, 4,096 groups of tables | 832, of which 141 never written | 1,125 | 691 |
 
-There is no larger charge that would do: the four in one process leave 1,980 MiB, and 24 blocks of growing size left 24 GiB. `malloc_zone_pressure_relief` gives nothing back. Only `MallocLargeCache=0` in the environment a program starts with does, so `mac_returns_freed_blocks` (`src/serve/host_memory.cpp`) starts the program again with it and measures, on a block of 64 MiB, that it works: Apple does not document the setting. `metal_plan_pictures` takes that answer and refuses pictures without it. A start that turns pictures on (step 9) calls it first in `main`; a server without pictures keeps the default. A picture took up to a fifth longer with it (0.35 to 0.63 s).
+There is no larger charge that would do: the first three and the last in one process leave 3,136 MiB, and 24 blocks of growing size left 24 GiB. `malloc_zone_pressure_relief` gives nothing back. Only `MallocLargeCache=0` in the environment a program starts with does, so `mac_returns_freed_blocks` (`src/serve/host_memory.cpp`) starts the program again with it and measures, on a block of 64 MiB, that it works: Apple does not document the setting. `metal_plan_pictures` takes that answer and refuses pictures without it. A start that turns pictures on (step 9) calls it first in `main`; a server without pictures keeps the default. A picture took up to a fifth longer with it (0.35 to 0.63 s).
 
 **At most 4,096 blocks with code tables of their own in a WebP** (`kMaxWebpCodeBlocks`), on every backend. Without a limit a file of 300 KB can ask for 65,536 groups of tables and 2.6 GB. libwebp's encoder makes the blocks of a picture larger until there are at most 2,600 (`MAX_HUFF_IMAGE_SIZE`, versions 0.5.0 to 1.6.0; 16 MiB of histograms before, 2,614 blocks), whatever its settings, and the same for a lossy picture's alpha. So 4,096 refuses none of its files, leaves half as much again to other encoders, and costs 158 MiB. An idle 128 GiB Mac would have room for some 17,000 beside four conversations. `src/serve/webp_codes.hpp` counts the blocks before libwebp is called. Their size follows the transforms, whose images it passes over without keeping a pixel. More blocks are a 400, `invalid_image`, that says to save the file again as PNG, JPEG or a plain WebP; a file damaged before that point gets the answer libwebp's refusal gets. The groups are no more than the blocks, or 1,000 if that is more, from libwebp 1.0.1 on; older ones go by the highest number a block names, and the build refuses a libwebp before 1.1.
 

@@ -441,7 +441,7 @@ int main() {
   }
 
   {  // Pictures: what they take beyond the weights, whose files the plan has counted with the tower in them. Once a server:
-     // 1,098 MiB of tower scratch, 160 of its output, 1,397 of one picture's decoding, and 12,288 bytes of patches a token
+     // 1,098 MiB of tower scratch, 160 of its output, 1,396 of one picture's decoding, and 12,288 bytes of patches a token
      // of context.
     const auto with = [&](int gib, long avail, int& ctx, std::string& warning, size_t copied = 0) {
       const uint64_t memsize = uint64_t(gib) << 30;
