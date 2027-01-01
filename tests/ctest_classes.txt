@@ -109,6 +109,7 @@ host layers_selftest
 host left
 host link
 host link_cable
+host link_cable_verbs
 host link_certificate
 host stage_link_service
 host load_memory_ckpts

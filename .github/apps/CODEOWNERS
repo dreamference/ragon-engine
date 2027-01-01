@@ -25,6 +25,8 @@
 /src/link/cable.hpp                     @dreamference/engine
 /src/link/cable.cpp                     @dreamference/engine
 /tests/link_cable_tests.cpp             @dreamference/engine
+/tests/link_cable_verbs_tests.cpp       @dreamference/engine
+/tests/standin_verbs.cpp                @dreamference/engine
 /runs/5453.sh                           @dreamference/engine
 /runs/5453_pair.sh                      @dreamference/engine
 /bench/link_cable_bench.cpp             @dreamference/engine
