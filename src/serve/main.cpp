@@ -2713,9 +2713,12 @@ class Handler : public proxygen::RequestHandler {
           : parser(r, t), items(std::move(c), std::move(e)) {}
     };
     auto st = std::make_shared<State>(req.reasoning, req.tools, req.custom_tools, event);
-    auto response_obj = [=](const std::string& status) {
-      return json{{"id", st->id}, {"object", "response"}, {"created_at", created}, {"status", status},
-                  {"model", model}, {"output", st->items.output()}, {"tools", json::array()}};
+    auto response_obj = [st, created, model, notice = req.image_notice](const std::string& status) {
+      json r = {{"id", st->id}, {"object", "response"}, {"created_at", created}, {"status", status},
+                {"model", model}, {"output", st->items.output()}, {"tools", json::array()}};
+      // Clients replay output items on later turns. Keep the notice in response metadata.
+      if (!notice.empty()) r["warning"] = notice;
+      return r;
     };
     auto deliver = [=](const OutputParser::Delta& d) { st->items.deliver(d); };
 
@@ -2735,7 +2738,6 @@ class Handler : public proxygen::RequestHandler {
       return;
     }
 
-    if (!req.image_notice.empty()) st->items.commentary(req.image_notice);
     job.sink.text = [=](const std::string& piece) {
       deliver(st->parser.push(piece));
     };

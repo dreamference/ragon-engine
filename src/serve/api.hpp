@@ -390,7 +390,6 @@ class ResponseItems {
   ResponseItems(std::vector<std::string> custom_tools, Emit emit)
       : custom_tools_(std::move(custom_tools)), emit_(std::move(emit)) {}
   void deliver(const OutputParser::Delta& d);
-  void commentary(const std::string& text);  // a separate visible notice before the generated output
   void close();                                // the open reasoning or message item is done (the end of the answer)
   const json& output() const { return output_; }  // the items that are done, in order
   // Function calls to a name here go out with its `namespace` (Request::tool_namespaces).

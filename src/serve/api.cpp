@@ -1404,19 +1404,6 @@ bool ResponseItems::custom(const std::string& name) const {
   return std::find(custom_tools_.begin(), custom_tools_.end(), name) != custom_tools_.end();
 }
 
-void ResponseItems::commentary(const std::string& text) {
-  const size_t index = output_.size();
-  json item = {{"type", "message"}, {"id", new_id("msg_")}, {"role", "assistant"}, {"phase", "commentary"},
-               {"status", "in_progress"}, {"content", json::array()}};
-  emit_("response.output_item.added", {{"output_index", index}, {"item", item}});
-  emit_("response.output_text.delta",
-        {{"item_id", item["id"]}, {"output_index", index}, {"content_index", 0}, {"delta", text}});
-  item["status"] = "completed";
-  item["content"].push_back({{"type", "output_text"}, {"text", text}, {"annotations", json::array()}});
-  output_.push_back(item);
-  emit_("response.output_item.done", {{"output_index", index}, {"item", item}});
-}
-
 void ResponseItems::close_reasoning() {
   if (!reasoning_open_) return;
   reasoning_open_ = false;

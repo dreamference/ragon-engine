@@ -177,9 +177,9 @@ def test_long_screenshot_history(vision, count, omitted):
     assert out.get("warning") == (notice if omitted else None)
     if count == 200:
         body = {"input": [{"role": "user", "content": [{"type": "input_image", "image_url": RED}] * count},
-                          {"role": "user", "content": "Summarize the conversation."}],
+                          {"role": "user", "content": "Summarize the conversation in one short sentence."}],
                 "client_metadata": {"request_kind": "compaction"}, "reasoning": {"effort": "none"},
-                "max_output_tokens": 1, "stream": True}
+                "max_output_tokens": 128, "stream": True}
         status, events = vision.stream("/v1/responses", body)
         assert status == 200 and events[-1]["event"] == "response.completed", events[-1:]
-        assert any(e["event"] == "response.output_text.delta" and e["data"]["delta"] == notice for e in events)
+        assert events[-1]["data"]["response"]["warning"] == notice

@@ -904,6 +904,7 @@ void test_picture_history() {
       }
       expected_parts += '\n';
     }
+    const std::string notice = "Omitted " + std::to_string(omitted) + " older images from this request.";
     const bool compact = count == 200;
     input.push_back({{"role", "user"}, {"content", compact ? "Summarize the conversation." : "Continue."}});
     json body = {{"input", input}, {"reasoning", {{"effort", "none"}}},
@@ -915,7 +916,7 @@ void test_picture_history() {
     if (ok) {
       const auto& items = out["output"];
       const auto state = json::parse(items.back().at("content").at(0).at("text").get<std::string>(), nullptr, false);
-      ok = state.contains("urls") && state["urls"] == kept && items.size() == (omitted ? 2 : 1);
+      ok = state.contains("urls") && state["urls"] == kept && items.size() == 1;
       const std::string prompt = state.value("prompt", "");
       std::istringstream lines(expected_parts);
       size_t pos = 0;
@@ -924,16 +925,21 @@ void test_picture_history() {
         if (found == prompt.npos) { ok = false; break; }
         pos = found + part.size();
       }
-      if (omitted) ok = ok && items.front().value("phase", "") == "commentary" &&
-          items.front()["content"][0]["text"] == "Omitted " + std::to_string(omitted) + " older images from this request.";
+      ok = ok && (omitted ? out.value("warning", "") == notice : !out.contains("warning"));
     }
-    check(ok, std::to_string(count) + " pictures: ordered images, history text and visible notice");
+    check(ok, std::to_string(count) + " pictures: ordered images, history text and response warning");
     if (compact) {
       body["stream"] = true;
       const std::string stream = ask(server.port(), "/v1/responses", body.dump());
-      check(stream.find("event: response.completed") != stream.npos &&
-                stream.find("Omitted 144 older images from this request.") != stream.npos,
-            "streamed compaction completes with its image notice");
+      const std::string prefix = "event: response.completed\ndata: ";
+      const auto at = stream.find(prefix);
+      json completed;
+      if (at != stream.npos) {
+        const auto start = at + prefix.size();
+        completed = json::parse(stream.substr(start, stream.find('\n', start) - start)).at("response");
+      }
+      check(completed.contains("warning") && completed["warning"] == notice && completed.at("output").size() == 1,
+            "streamed compaction carries the warning on its completed response");
     }
   }
 }
