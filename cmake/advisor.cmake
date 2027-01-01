@@ -131,6 +131,7 @@ if(RAGON_BACKEND STREQUAL "hip" OR CMAKE_CUDA_COMPILER)
   add_test(NAME advisor_packed_gpu COMMAND ragon-packed-gpu-tests)
 endif()
 # One wait for each outage, against a link whose events come in a fixed order.
+find_package(Python3 REQUIRED COMPONENTS Interpreter)  # a build without CUDA has not looked for it yet
 set(_outage_wait ${CMAKE_CURRENT_BINARY_DIR}/outage_wait.hpp)
 add_custom_command(OUTPUT ${_outage_wait}
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/route_text.py --outage-wait
