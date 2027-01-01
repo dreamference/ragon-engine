@@ -321,6 +321,23 @@ struct Job {
   bool fork = false;                        // a choice past the first: it starts from choice 0's snapshot at P
 };
 
+// Choice i > 0 of a request (chat and completions), queued behind its first: the same prompt, n = 1, its own seed, one
+// cancel flag. It keeps the pictures' rows: choice 0's snapshot may be gone when it starts, then it reads the prompt itself.
+std::shared_ptr<Job> add_choice(Job& first, int i) {
+  auto c = std::make_shared<Job>();
+  c->req = first.req;
+  c->req.n = 1;
+  c->req.sampling.seed = choice_seed(first.req.sampling.seed, i);
+  c->prompt = first.prompt;
+  c->images = first.images;
+  c->picture_rows = first.picture_rows;
+  c->route = first.route;
+  c->cancelled = first.cancelled;
+  c->fork = true;
+  first.forks.push_back(c);
+  return c;
+}
+
 struct Specials {
   int think_end = -1, im_start = -1, im_end = -1, newline = -1, blank_line = -1;
   bool stray_think_end = false;  // --stray-think-end: a stray "</think>" ends the answer
@@ -1225,22 +1242,8 @@ void handle_generate(Server& S, int fd, const HttpRequest& hr, const std::string
         grammar = std::move(g);
       }
 #endif
-    // Choices 1..n-1 (chat and completions): the same prompt, n = 1, their own seed and constraint, one cancel flag.
-    for (int i = 0; i < job->req.n; ++i) {
-      std::shared_ptr<Job> c = job;
-      if (i > 0) {
-        c = std::make_shared<Job>();
-        c->req = job->req;
-        c->req.n = 1;
-        c->req.sampling.seed = choice_seed(job->req.sampling.seed, i);
-        c->prompt = job->prompt;
-        c->images = job->images;
-        c->picture_rows = job->picture_rows;  // its start may be gone by then: it reads the prompt itself
-        c->route = route;
-        c->cancelled = job->cancelled;
-        c->fork = true;
-        job->forks.push_back(c);
-      }
+    for (int i = 0; i < job->req.n; ++i) {  // every choice has its own constraint
+      const std::shared_ptr<Job> c = i ? add_choice(*job, i) : job;
 #ifdef RAGON_HAS_GRAMMAR
       if (grammar) c->constraint = std::make_shared<GrammarConstraint>(*grammar, S.grammar_vocab->words());
 #endif
