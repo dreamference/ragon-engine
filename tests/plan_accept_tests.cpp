@@ -389,15 +389,16 @@ bool costs() {
   t.E = 2;
   t.parent = {-1, 0, 1, 0}, t.token = {0, 0, 0, 1}, t.children = {{1, 3}, {2}, {}, {}};
   const std::vector<int> argmax(4, 0);
-  const Cost path = cost([] {
+  std::vector<int> grown, sampled, greedy;
+  const Cost path = cost([&] {
     std::vector<int> v{0};
     v.push_back(1), v.push_back(2);
+    grown = std::move(v);  // kept: Clang leaves out the allocations of a vector that nobody reads
   });
   int next = -1;
-  std::vector<int> sampled, greedy;
   ok &= at_most("tree, sampled", cost([&] { sampled = accept_tree_sampled(t, rows, q, rng, next); }), path);
   ok &= at_most("tree, greedy", cost([&] { greedy = accept_tree_greedy(t, argmax.data(), next); }), path);
-  ok &= sampled == std::vector{0, 1, 2} && greedy == sampled && next == 0;
+  ok &= grown == std::vector{0, 1, 2} && sampled == grown && greedy == grown && next == 0;
 
   constexpr int N = 65536;
   std::vector<float> logits(N, 1.f);
