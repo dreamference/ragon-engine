@@ -623,16 +623,17 @@ class MacChain(unittest.TestCase):
                     read_fd, write_fd = os.pipe()
                     with os.fdopen(read_fd) as errors, os.fdopen(write_fd, "wb") as writer:
                         for stage in (2, 1, 0):
+                            # Connect to the listener from this subcase. No relay or link interruption is needed.
+                            peer = {} if stage == 2 else {"peer": f"127.0.0.1:{self.relays[stage + 1].port}"}
+                            args = self.arguments(stage, **peer)
+                            if not stage and unread:
+                                self.fill(writer.fileno())  # both peers are ready, and no question has run yet
                             if stage == bad:
-                                if not stage and unread:
-                                    self.fill(writer.fileno())
-                                failed = self.run_program(self.arguments(stage), stderr=writer, failure="device", stall="2")
+                                failed = self.run_program(args, stderr=writer, failure="device", stall="2")
                                 if stage:
                                     self.assertIn("listening on port", self.listening(stage, failed, errors))
-                                    if unread:
-                                        self.fill(writer.fileno())
                             else:
-                                proc = self.start(stage)
+                                proc = self.run_program(args)
                                 if stage:
                                     self.assertIn("listening on port", self.listening(stage, proc))
                         writer.close()
