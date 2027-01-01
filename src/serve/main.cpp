@@ -2676,6 +2676,9 @@ class Handler : public proxygen::RequestHandler {
       }
 #ifdef RAGON_HAS_GRAMMAR
       constrain(job);
+#endif
+      limit_thinking(job);
+#ifdef RAGON_HAS_GRAMMAR
     } catch (const grammar::Error& e) {  // as on the chat route: stage 1's code and text
       send_json(downstream_, 400, error_body(e.what(), "invalid_request_error", e.code));
       return;
