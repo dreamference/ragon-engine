@@ -149,8 +149,9 @@ def a_stop_signal_still_saves(root):
         assert "saving the kept conversations" in log.read_text(), log.read_text()[-2000:]
 
 
-def without_a_second_start_it_serves(root):
-    """The program's file may not be run any more when it would start again: it says so in its log and serves as before."""
+def serves_without_a_second_start(root, change):
+    """`change` is made to the program's file after the program was started and before it runs: it cannot start itself
+    again, says so in its log and serves as the version it is."""
     program, log, port = root / "once", root / "once.log", free_port()
     shutil.copy2(SERVER, program)
     words = [str(program), *arguments(root, port)]
@@ -173,15 +174,31 @@ def without_a_second_start_it_serves(root):
             ended.append(True)
         return not ended
     try:
-        program.chmod(0o644)
+        change(program)
         os.kill(pid.value, signal.SIGCONT)
         wait_ready(log, running)
         complete(port)
         assert "macOS may keep charging this server" in log.read_text(), log.read_text()
+        assert f"{SETTING}=0" not in started_with(pid.value)[1], "it was started again"
     finally:
         if running():
             os.kill(pid.value, signal.SIGKILL)
             os.waitpid(pid.value, 0)
+        program.unlink()
+
+
+def a_file_that_may_not_run_is_not_started(root):
+    serves_without_a_second_start(root, lambda program: program.chmod(0o644))
+
+
+def another_version_is_not_started(root):
+    """An update puts another file at the program's path."""
+    def update(program):
+        new = root / "update"
+        new.write_text("#!/bin/sh\necho another version was started\n")
+        new.chmod(0o755)
+        new.replace(program)
+    serves_without_a_second_start(root, update)
 
 
 def main():
@@ -189,7 +206,7 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         root = tiny.write_metal_models(Path(folder).resolve(), CONTEXT, tag=(ord("~"),))
         for test in (gives_back_the_memory_of_large_requests, the_second_start_keeps_what_the_first_was_given,
-                     a_stop_signal_still_saves, without_a_second_start_it_serves):
+                     a_stop_signal_still_saves, a_file_that_may_not_run_is_not_started, another_version_is_not_started):
             start = time.monotonic()
             try:
                 test(root)
