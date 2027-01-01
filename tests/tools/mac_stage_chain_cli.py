@@ -13,6 +13,7 @@ import os
 import re
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,7 @@ SWITCH = "RAGON_ADVISOR_MAC_CHAIN"
 PROMPTS = [[95 if i == 20 else (i * (37 + 6 * k) + i * i * 5 + 11 + 17 * k) % 95 for i in range(45)] for k in range(3)]
 TOKENS = ";".join(",".join(map(str, p)) for p in PROMPTS)
 MAX_NEW = 8
+NORM = "mlp_hyper_connection.hc_norm.weight"  # a value for each of a row's
 ROW = 512  # bytes of a position between two stages of the small checkpoint: 4 streams of 64 values in BF16
 START_S = 300  # what a step may take: a busy machine needs minutes, and a hang still ends below the CTest's own limit
 CHATS = json.loads((Path(FIXTURES) / "chat.json").read_text())  # as the checkpoint's own template renders them
@@ -529,8 +531,8 @@ class MacChain(unittest.TestCase):
         self.assertEqual(self.ask()[:2], (0, self.whole))  # a new driver finds the chain whole
 
     def test_a_middle_stage_lost_for_good_is_waited_for_once(self):
-        """Inside the first of three answers. Stage 0 waits for it once, and the last stage does not stay without it."""
-        last = self.start(2, up_wait=3)
+        """Inside the first of three answers. Stage 0 waits for it once; the last stage has served and takes another one."""
+        last = self.start(2, up_wait=1)
         self.listening(2, last)
         middle = self.start(1)
         self.listening(1, middle)
@@ -546,9 +548,46 @@ class MacChain(unittest.TestCase):
         failed = [json.loads(line)["prompt_id"] for line in err.splitlines() if line.startswith('{"prompt_id"')]
         self.assertEqual(failed, ["t0", "t1", "t2"])
         self.assertEqual(err.count("stage 0: stage 1 is still away"), 1, err)
-        code, _, err = self.ends(last)
-        self.assertEqual(code, 3, err)
-        self.assertIn("stage 2: stage 1 was away for 3 s", err)
+        self.assertIsNone(last.poll(), "the last stage ended after it had served")
+        self.assertIn("stage 1 listening on port", self.listening(1, self.start(1)))
+        self.assertEqual(self.ask()[:2], (0, self.whole))
+
+    def with_norm(self, name, layer, widen=1):
+        """The checkpoint with a tensor `name` of `layer`, `widen` times as wide as the one that has the row's width."""
+        folder = self.root / f"{layer}-{name}"
+        folder.mkdir()
+        for file in self.ckpt.iterdir():
+            if file.name not in ("model.safetensors", "model.safetensors.index.json"):
+                (folder / file.name).symlink_to(file)
+        data = (self.ckpt / "model.safetensors").read_bytes()
+        start = 8 + struct.unpack("<Q", data[:8])[0]
+        header, data = json.loads(data[8:start]), data[start:]
+        at = f"model.language_model.layers.{layer}."
+        begin, end = header[at + NORM]["data_offsets"]
+        values = data[begin:end] * widen
+        header[at + name] = {"dtype": "F32", "shape": [len(values) // 4], "data_offsets": [len(data), len(data) + len(values)]}
+        text = json.dumps(header).encode()
+        text += b" " * (-len(text) % 8)
+        (folder / "model.safetensors").write_bytes(struct.pack("<Q", len(text)) + text + data + values)
+        index = json.loads((self.ckpt / "model.safetensors.index.json").read_text())
+        index["weight_map"][at + name] = "model.safetensors"
+        (folder / "model.safetensors.index.json").write_text(json.dumps(index))
+        return folder
+
+    def test_the_rows_width_is_read_from_its_own_tensor(self):
+        """Another tensor of the layer ends in the same words and stands before it."""
+        ckpt = self.with_norm("another." + NORM, 16, widen=2)
+        for stage in (2, 1):
+            self.assertIn("listening on port", self.listening(stage, self.start(stage, ckpt=ckpt, up_wait=5)))
+        self.assertEqual(self.ask(ckpt=ckpt)[:2], (0, self.whole))
+
+    @unittest.skipIf(BUILT, "Metal refuses this tensor itself")
+    def test_another_row_width_than_the_loaded_one_is_refused(self):
+        last = self.start(2, ckpt=self.with_norm(NORM, 32, widen=2))
+        said = self.listening(2, last)
+        self.assertNotIn("listening on port", said, "it serves with another row width than it named")
+        self.assertEqual(last.wait(timeout=START_S), 1, said)
+        self.assertRegex(said, r"a row of the loaded model is (\d+) bytes, not the \d+ ")
 
     def test_silence_on_either_hop_ends_one_answer(self):
         for hop in (1, 2):

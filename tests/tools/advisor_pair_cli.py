@@ -1452,6 +1452,46 @@ class StageCli(unittest.TestCase):
         self.check_stream([first, *lines], 40)
         self.assertIsNone(last.poll())
 
+    def test_a_middle_stage_has_no_limit_of_its_own(self):
+        """Stage 2 of four has stage 3 behind it: only the last one ends without the stage before it."""
+        launch = self.launcher(self.stores(4, "full"), [1, 2, 3])
+        last, middle = launch(3), launch(2, "--up-wait", "1")
+        self.assertIn("stage 3 listening on port", self.listening(last))
+        self.assertIn("stage 2 listening on port", self.listening(middle))
+        with self.assertRaises(subprocess.TimeoutExpired, msg="a middle stage ended while stage 1 was away"):
+            middle.wait(timeout=2.5)
+        self.assertIn("stage 1 listening on port", self.listening(launch(1)))
+        driver = launch(0)
+        out, err = driver.communicate(timeout=15)
+        self.check_answers((driver.returncode, out, err))
+
+    def test_a_last_stage_takes_its_middle_again_after_any_time(self):
+        launch = self.launcher(self.stores(3, "full"), [1, 3])
+        last = launch(2, "--up-wait", "1")
+        self.assertIn("stage 2 listening on port", self.listening(last))
+        for restarted in (False, True):
+            middle = launch(1)
+            self.assertIn("stage 1 listening on port", self.listening(middle))
+            driver = launch(0)
+            out, err = driver.communicate(timeout=15)
+            self.check_answers((driver.returncode, out, err))
+            if not restarted:
+                middle.kill()
+                with self.assertRaises(subprocess.TimeoutExpired, msg="the last stage ended after it had served"):
+                    last.wait(timeout=2.5)
+        self.assertIsNone(last.poll())
+
+    def test_another_row_width_than_the_loaded_one_is_refused(self):
+        """The middle stage tells the next one its row's width before it loads."""
+        launch = self.launcher(self.stores(3, "full"), [1, 3], up_wait=3)
+        switches = {**PAIR_ON, "FIXTURE_ROW_BYTES": "8"}
+        self.assertIn("stage 2 listening on port", self.listening(launch(2, switches=switches)))
+        middle = launch(1, switches=switches)
+        said = self.listening(middle)
+        self.assertNotIn("listening on port", said, "it serves with another row width than it named")
+        self.assertEqual(middle.wait(timeout=10), 2, said)
+        self.assertIn("a row of the loaded model is 4 bytes, not the 8 ", said)
+
     def refused(self, launch, stage, *extra, code=2, **options):
         proc = launch(stage, *extra, **options)
         _, stderr = proc.communicate(timeout=10)

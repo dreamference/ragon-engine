@@ -38,7 +38,10 @@ class Glm53StageModel final : public StageModel {
   }
   int layers() const { return 4; }
   size_t session_bytes() const { return 16; }
-  static uint32_t row_bytes_of(const std::string&) { return 4; }
+  static uint32_t row_bytes_of(const std::string&) {  // another width than the loaded one, as after a change of the files
+    const char* other = std::getenv("FIXTURE_ROW_BYTES");
+    return other ? uint32_t(std::atoi(other)) : 4;
+  }
   uint32_t row_bytes() const override { return 4; }
   uint32_t max_rows() const override { return chunk_; }
   bool has_embed() const override { return first_ == 0; }

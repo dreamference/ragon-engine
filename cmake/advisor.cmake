@@ -130,7 +130,14 @@ if(RAGON_BACKEND STREQUAL "hip" OR CMAKE_CUDA_COMPILER)
   target_compile_definitions(ragon-advisor-packed PRIVATE $<$<TARGET_EXISTS:ragon_tokenizer>:RAGON_TOKENIZER>)
   add_test(NAME advisor_packed_gpu COMMAND ragon-packed-gpu-tests)
 endif()
-add_executable(ragon-pair-tests tests/pair_tests.cpp)
+# One wait for each outage, against a link whose events come in a fixed order.
+set(_outage_wait ${CMAKE_CURRENT_BINARY_DIR}/outage_wait.hpp)
+add_custom_command(OUTPUT ${_outage_wait}
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/route_text.py --outage-wait
+          ${CMAKE_CURRENT_SOURCE_DIR}/src/advisor/pair.cpp ${_outage_wait}
+  DEPENDS tests/route_text.py src/advisor/pair.cpp VERBATIM)
+add_executable(ragon-pair-tests tests/pair_tests.cpp ${_outage_wait})
+target_include_directories(ragon-pair-tests PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 target_include_directories(ragon-pair-tests BEFORE PRIVATE tests/device_fixture)  # a host stand-in for the runtime's errors
 target_link_libraries(ragon-pair-tests PRIVATE ragon_pair)
 add_test(NAME advisor_pair COMMAND ragon-pair-tests)

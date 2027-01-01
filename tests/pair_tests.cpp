@@ -283,6 +283,8 @@ template struct Reveal<&Link::events_>;
 template struct Reveal<&Link::pending_deadline_>;
 template struct Reveal<&Link::up_waiters_>;
 template struct Reveal<&Link::owner_count_>;
+template struct Reveal<&Link::connections_>;
+template struct Reveal<&Link::cv_>;
 
 namespace {
 
@@ -1617,6 +1619,90 @@ void test_server_attach_oom() {
 // both links and the server hold one signal, and the idle server waits on it; a link leaves a notification for each of
 // its three events by the time the event can be read; a notification left before the wait ends it, and one that comes
 // during the wait does too. A missed one leaves this test waiting for good.
+// The last stage's limit is for its start: one without a stage before it ends, one that had it stays when that is lost.
+void test_stage_wait() {
+  const OwnKey k0 = key(), k1 = key();
+  Link l1(config(1, true, k1, k0, 0));
+  Standin model(1, 1, 3);
+  StageServer server(model, l1, 4);
+  expect(!server.run(Ms(0)), "stage wait: a stage that nobody dials ends");
+  auto l0 = std::make_unique<Link>(config(0, false, k0, k1, l1.port()));
+  expect(l0->wait_up(Ms(3000)) && l1.wait_up(Ms(3000)), "stage wait: connected");
+  auto end = std::async(std::launch::async, [&] { return server.run(Ms(0)); });
+  const auto stays = [&] { return end.wait_for(Ms(500)) == std::future_status::timeout; };
+  expect(stays(), "stage wait: a connected stage stays, whatever its limit");
+  l0.reset();
+  expect(l1.stats().connections == 1 && observed([&] { return l1.epoch() == 0; }), "stage wait: the connection is lost");
+  expect(stays(), "stage wait: a stage that lost the one before it stays");
+  server.stop();
+  expect(end.get(), "stage wait: a stage told to end did not give up");
+}
+
+// OutageWait::gave_up as in pair.cpp, over a link that does `meanwhile` between the end of a wait in vain and whatever
+// its caller does next.
+namespace outage {
+namespace link {
+using ragon::link::Ms;
+struct Link {
+  uint64_t connections = 1;
+  bool up = false;
+  int waits = 0;
+  std::function<void()> meanwhile;
+  uint32_t epoch() const { return up; }
+  ragon::link::LinkStats stats() const {
+    ragon::link::LinkStats s;
+    s.connections = connections;
+    return s;
+  }
+  bool wait_up(Ms wait, uint64_t* seen = nullptr) {
+    const bool was_up = up, other = seen && std::exchange(*seen, connections) != connections;
+    if (was_up || other || wait == Ms(0)) return was_up;
+    ++waits;
+    if (meanwhile) std::exchange(meanwhile, {})();
+    return false;
+  }
+};
+}  // namespace link
+struct OutageWait {
+  bool gave_up();
+  link::Link& link_;
+  const link::Ms most_;
+  std::mutex mu_;
+  std::optional<uint64_t> given_up_;
+};
+#include "outage_wait.hpp"
+}  // namespace outage
+
+void test_outage_wait() {
+  {
+    outage::link::Link link;
+    outage::OutageWait wait{link, Ms(1000), {}, {}};
+    link.meanwhile = [&] { link.connections = 2, link.up = true; };
+    expect(wait.gave_up() && link.waits == 1, "outage: the first wait is in vain");
+    link.up = false;
+    expect(wait.gave_up() && link.waits == 2, "outage: the connection adopted as it ended has an outage of its own");
+    expect(!wait.gave_up() && link.waits == 2, "outage: each is waited for once");
+  }
+  // A connection that comes and goes before the waiting thread runs: its outage has the whole time again.
+  Link link(config(1, true, key(), key(), 0));
+  std::mutex& mu = link.*Private<std::mutex Link::*>::get();
+  const Ms most(1500);
+  ragon::advisor::OutageWait wait(link, most);
+  auto end = std::async(std::launch::async, [&] { return wait.gave_up(); });
+  expect(observed([&] {
+           std::lock_guard lock(mu);
+           return link.*Private<uint32_t Link::*>::get() == 1;
+         }), "outage: a question waits");
+  std::this_thread::sleep_for(Ms(500));
+  const auto lost = std::chrono::steady_clock::now();
+  {
+    std::lock_guard lock(mu);
+    ++(link.*Private<uint64_t Link::*>::get());
+  }
+  (link.*Private<std::condition_variable Link::*>::get()).notify_all();
+  expect(end.get() && std::chrono::steady_clock::now() - lost >= most, "outage: a connection lost during the wait starts it again");
+}
+
 void test_chain_wake() {
   const auto pending = [](EventSignal& s, bool take) {
     std::lock_guard lock(s.*Private<std::mutex EventSignal::*>::get());
@@ -8013,7 +8099,7 @@ int main(int argc, char** argv) {
                {"chain-disconnected", test_chain_disconnected}, {"server-attach-oom", test_server_attach_oom},
                {"silent-peer", test_silent_peer}, {"listen-in-use", test_listen_in_use},
                {"dial-oom", test_dial_oom}, {"open-oom", test_open_oom}, {"end-oom", test_end_oom},
-               {"chain-wake", test_chain_wake},
+               {"chain-wake", test_chain_wake}, {"stage-wait", test_stage_wait}, {"outage-wait", test_outage_wait},
 #ifndef _WIN32
                {"release-log", test_release_log},
 #endif
