@@ -102,7 +102,9 @@ MappedFile::MappedFile(const std::string& path) {
   struct stat st {};
   if (::fstat(fd_, &st) != 0) throw std::runtime_error("cannot stat " + path);
   size_ = static_cast<size_t>(st.st_size);
-  void* p = ::mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd_, 0);
+  // Shared, as the Metal text model maps its files: while a private mapping of a file exists, macOS refuses to lock some of the
+  // file's pages (EPERM), and a 64 GB Mac does not start with unlocked weights. Read-only, the two are the same otherwise.
+  void* p = ::mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd_, 0);
   if (p == MAP_FAILED) throw std::runtime_error("cannot map " + path);
   data_ = static_cast<const uint8_t*>(p);
 }
