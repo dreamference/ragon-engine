@@ -27,7 +27,7 @@ proof() {
     keygen=$(command -v ssh-keygen) || return 1
     python=$(sed -n 's/^_Python3_EXECUTABLE:INTERNAL=//p' "$build/CMakeCache.txt")
     python=${python:-python3}
-    for name in stage-wait outage-wait; do
+    for name in stage-wait stage-wait-oom outage-wait; do
         "$build/ragon-pair-tests" "$name" || failed=1
     done
     suite advisor_pair_cli "$build/ragon-pair-cli-tests" "$keygen" "$build/ragon-pair-cli-windows-tests" \

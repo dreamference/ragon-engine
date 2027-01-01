@@ -1646,6 +1646,34 @@ void test_stage_wait() {
   expect(end.get(), "stage wait: a stage told to end did not give up");
 }
 
+// An idle stage whose limit has passed needs no memory: one refused allocation on its thread does not end it. The link
+// has measured a round trip first, so a copy of its statistics would allocate.
+void test_stage_wait_oom() {
+  const OwnKey k0 = key(), k1 = key();
+  Link l1(config(1, true, k1, k0, 0)), l0(config(0, false, k0, k1, l1.port()));
+  Standin model(1, 1, 3);
+  StageServer server(model, l1, 4);
+  expect(l1.wait_up(Ms(3000)) && observed([&] { return !l1.stats().ping_rtt_ms.empty(); }),
+         "stage wait without memory: connected, a round trip measured");
+  auto end = std::async(std::launch::async, [&] {
+    g_fail_fired = 0;
+    g_fail_nth = 1;
+    g_fail_thread = std::this_thread::get_id();
+    try {
+      return std::string(server.run(Ms(0)) ? "told to end" : "gave up");
+    } catch (const std::bad_alloc&) {
+      return std::string("ended by std::bad_alloc");
+    }
+  });
+  const bool stays = end.wait_for(Ms(1000)) == std::future_status::timeout;
+  const int refused = g_fail_fired;
+  Spared::calm();
+  server.stop();
+  const std::string how = end.get();
+  expect(stays && how == "told to end", "stage wait without memory: the connected stage stays (" + how + ", " +
+                                            std::to_string(refused) + " allocations refused)");
+}
+
 // OutageWait::gave_up as in pair.cpp, over a link that does `meanwhile` between the end of a wait in vain and whatever
 // its caller does next.
 namespace outage {
@@ -8107,7 +8135,8 @@ int main(int argc, char** argv) {
                {"chain-disconnected", test_chain_disconnected}, {"server-attach-oom", test_server_attach_oom},
                {"silent-peer", test_silent_peer}, {"listen-in-use", test_listen_in_use},
                {"dial-oom", test_dial_oom}, {"open-oom", test_open_oom}, {"end-oom", test_end_oom},
-               {"chain-wake", test_chain_wake}, {"stage-wait", test_stage_wait}, {"outage-wait", test_outage_wait},
+               {"chain-wake", test_chain_wake}, {"stage-wait", test_stage_wait},
+               {"stage-wait-oom", test_stage_wait_oom}, {"outage-wait", test_outage_wait},
 #ifndef _WIN32
                {"release-log", test_release_log},
 #endif
