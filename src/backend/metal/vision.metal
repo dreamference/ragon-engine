@@ -17,6 +17,8 @@ struct LinearArgs {
   uint act, residual;  // vision.hpp's Act; whether out is added to
 };
 
+// Either GELU far below 0: 0, and NaN for minus infinity, where the CUDA tower's formulas multiply it by 0.
+inline float below(float x) { return isinf(x) ? NAN : 0.f; }
 // x times the normal distribution's Phi(x), GELU. MSL has no erf: Phi(-z) = exp(-z^2 / 2) g(1 / (1 + 0.3 z)) for z >= 0, g a
 // polynomial fitted here to a relative error of 2.2e-6 up to z = 13, past which Phi(-z) < 2^-126. Written for the tail, it
 // keeps the digits that 1 + erf(x) loses below -3.
@@ -30,12 +32,12 @@ inline float gelu_erf(float x) {
   g = g * t + 0.12127327f;
   g = g * t - 7.9665464e-05f;
   const float q = exp(-0.5f * z * z) * g;
-  return x < 0 ? (x <= -13 ? 0.f : x * q) : x * (1 - q);
+  return x < 0 ? (x <= -13 ? below(x) : x * q) : x * (1 - q);
 }
 // 0.5 x (1 + tanh(sqrt(2 / pi) (x + 0.044715 x^3))), the published approximation of it, as a logistic function: the same
 // value, and digits below -4 as well.
 inline float gelu_tanh(float x) {
-  if (x < -10) return 0;
+  if (x < -10) return below(x);
   const float z = min(x, 10.f);
   return x / (1 + exp(-2 * 0.7978845608028654f * (z + 0.044715f * z * z * z)));
 }

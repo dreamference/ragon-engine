@@ -24,6 +24,7 @@ void Queue::open(const char* source) {
   dev = MTLCreateSystemDefaultDevice();
   if (!dev) die(messages, "no Metal device", nil);
   q = [dev newCommandQueue];
+  if (!q) die(messages, "no command queue", nil);
   MTLCompileOptions* opts = [MTLCompileOptions new];
   opts.mathMode = MTLMathModeSafe;
   opts.languageVersion = MTLLanguageVersion4_0;  // tensor ops (MetalPerformancePrimitives) for prefill
@@ -119,10 +120,13 @@ void Queue::unwire(const View& v) {
   wired_bytes -= std::min(wired_bytes, size_t([v.buf length]));
 }
 
+// A message to nil does nothing and says nothing: what Metal refuses to make must stop here, or the output stays the old one.
 id<MTLComputeCommandEncoder> Queue::encoder() {
   if (!cb) cb = [q commandBuffer];
+  if (!cb) die(messages, "no command buffer", nil);
   if (!enc) {
     enc = [cb computeCommandEncoderWithDispatchType:concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
+    if (!enc) die(messages, "no encoder", nil);
     conc_enc_ = concurrent;
     first_ = true;
     overlap_ = false;
@@ -141,9 +145,16 @@ void Queue::end_encoding() {
 void Queue::flush() {
   end_encoding();
   if (!cb) return;
+  flushed.push_back(cb);  // first: a buffer that could not be recorded would run with nobody to wait for it
   [cb commit];
-  flushed.push_back(cb);
   cb = nil;
+}
+
+void Queue::abandon() {
+  end_encoding();
+  cb = nil;
+  for (id<MTLCommandBuffer> b : flushed) [b waitUntilCompleted];
+  flushed.clear();
 }
 
 void Queue::wait_for(id<MTLCommandBuffer> b) {
@@ -167,13 +178,8 @@ void Queue::copy(View src, View dst, size_t bytes) {
 }
 
 double Queue::sync() {
-  end_encoding();
-  if (!cb && flushed.empty()) return 0;
-  if (cb) {
-    [cb commit];
-    flushed.push_back(cb);
-    cb = nil;
-  }
+  flush();
+  if (flushed.empty()) return 0;
   id<MTLCommandBuffer> last = flushed.back();
   [last waitUntilCompleted];  // one queue: the buffers complete in commit order
   for (id<MTLCommandBuffer> b : flushed) {

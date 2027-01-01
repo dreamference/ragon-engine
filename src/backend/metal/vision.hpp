@@ -56,6 +56,8 @@ class VisionTower {
     WrapPages wrap = wrap_pages;   // a test's refuses
     VisionConfig config;           // the published tower, or a test's small one
   };
+  // What goes wrong here or in a stage below, a failure of the GPU included, is a std::exception, as a request's other errors
+  // are. Nothing the stage submitted runs any more when it arrives, and the tower takes the next picture.
   VisionTower(const std::string& dir, Options o);
 
   // One picture: `patches` are [gh * gw][1536] BF16 values in merge-window order (the processor's), gh and gw even. `out`
@@ -75,6 +77,8 @@ class VisionTower {
   size_t copied_bytes() const { return copied_; }
 
  private:
+  template <class F>
+  auto stage(const F& f);  // f(), with the above
   void load(const Options& o);
   vision_kernels::Linear linear(const std::string& layer, int N, int K) const;
   void norm(const std::string& layer);  // of the residual stream, into xn_

@@ -92,10 +92,24 @@ id<MTLBuffer> wrap_pages(id<MTLDevice> dev, void* pages, size_t bytes) {
                            deallocator:nil];
 }
 
+template <class F>
+auto VisionTower::stage(const F& f) {
+  try {
+    return f();
+  } catch (const DeviceFailure& e) {
+    q_.abandon();
+    throw std::runtime_error("vision: " + e.line);
+  } catch (...) {
+    q_.abandon();
+    throw;
+  }
+}
+
 VisionTower::VisionTower(const std::string& dir, Options o)
     : c_(o.config), max_patches_(uint32_t(o.max_patches)), ck_((check_vision_weights(dir, o.config), dir)) {
   if (o.max_patches < 4 || o.max_patches % 4) throw std::runtime_error("vision: max_patches must be a multiple of 4");
-  vision_kernels::open(q_);
+  q_.messages.sink = [](const std::string& line) { DeviceMessages{}.note(line); };  // with a sink a failure is thrown, not the end
+  stage([&] { vision_kernels::open(q_); });
   q_.lease = &lease_;
   load(o);
   q_.room = o.workspace;
@@ -165,21 +179,25 @@ View VisionTower::embed(const uint16_t* patches, int gh, int gw) {
   std::memcpy(rot_pos_.host<int>(), rowcol.data(), rowcol.size() * 4);
   n_ = uint32_t(n);
   for (size_t i = 0; i < wt.size(); ++i) pos_wt_.host<uint16_t>()[i] = to_bf16(wt[i]);
-  vision_kernels::linear(q_, qkv_, uint32_t(n), linear("patch_embed.proj", c_.hidden, c_.patch_dim()), x_);
-  vision_kernels::add_pos(q_, x_, t_.at("pos_embed.weight"), pos_idx_, pos_wt_, uint32_t(n), uint32_t(c_.hidden));
-  q_.sync();
-  return x_;
+  return stage([&] {
+    vision_kernels::linear(q_, qkv_, uint32_t(n), linear("patch_embed.proj", c_.hidden, c_.patch_dim()), x_);
+    vision_kernels::add_pos(q_, x_, t_.at("pos_embed.weight"), pos_idx_, pos_wt_, uint32_t(n), uint32_t(c_.hidden));
+    q_.sync();
+    return x_;
+  });
 }
 
 View VisionTower::attend(int i) {
   const std::string b = "blocks." + std::to_string(i) + ".";
   const uint32_t heads = uint32_t(c_.heads);
-  norm(b + "norm1");
-  vision_kernels::linear(q_, xn_, n_, linear(b + "attn.qkv", 3 * c_.hidden, c_.hidden), qkv_);
-  vision_kernels::rotary(q_, qkv_, rot_pos_, turns_, n_, heads);
-  vision_kernels::attention(q_, qkv_, attn_, n_, heads);
-  q_.sync();
-  return attn_;
+  return stage([&] {
+    norm(b + "norm1");
+    vision_kernels::linear(q_, xn_, n_, linear(b + "attn.qkv", 3 * c_.hidden, c_.hidden), qkv_);
+    vision_kernels::rotary(q_, qkv_, rot_pos_, turns_, n_, heads);
+    vision_kernels::attention(q_, qkv_, attn_, n_, heads);
+    q_.sync();
+    return attn_;
+  });
 }
 
 void VisionTower::norm(const std::string& layer) {
@@ -200,17 +218,21 @@ void VisionTower::mlp(const std::string& layer, uint32_t rows, int in, int inter
 View VisionTower::block(int i) {
   const std::string b = "blocks." + std::to_string(i) + ".";
   attend(i);
-  vision_kernels::linear(q_, attn_, n_, linear(b + "attn.proj", c_.hidden, c_.hidden), x_, vision_kernels::Act::none, true);
-  norm(b + "norm2");
-  mlp(b + "mlp.linear_fc", n_, c_.hidden, c_.inter, c_.hidden, vision_kernels::Act::gelu_tanh, x_, true);
-  q_.sync();
-  return x_;
+  return stage([&] {
+    vision_kernels::linear(q_, attn_, n_, linear(b + "attn.proj", c_.hidden, c_.hidden), x_, vision_kernels::Act::none, true);
+    norm(b + "norm2");
+    mlp(b + "mlp.linear_fc", n_, c_.hidden, c_.inter, c_.hidden, vision_kernels::Act::gelu_tanh, x_, true);
+    q_.sync();
+    return x_;
+  });
 }
 
 void VisionTower::merge(View out) {
-  norm("merger.norm");
-  mlp("merger.linear_fc", n_ / 4, c_.merged(), c_.merged(), c_.out, vision_kernels::Act::gelu_erf, out, false);
-  q_.sync();
+  stage([&] {
+    norm("merger.norm");
+    mlp("merger.linear_fc", n_ / 4, c_.merged(), c_.merged(), c_.out, vision_kernels::Act::gelu_erf, out, false);
+    q_.sync();
+  });
 }
 
 void VisionTower::forward(const uint16_t* patches, int gh, int gw, View out) {
