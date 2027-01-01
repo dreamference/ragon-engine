@@ -7727,9 +7727,10 @@ struct Together {
   std::unique_ptr<PrefixReuse> reuse;
   Driver driver;
   Together(uint32_t places, Drafter drafter = {}, size_t reuse_bytes = 0, std::chrono::microseconds per_run = {},
-           std::function<void()> on_run = {}, std::chrono::microseconds per_run1 = {})
+           std::function<void()> on_run = {}, std::chrono::microseconds per_run1 = {},
+           std::function<void(const StageServer&)> on_back_run = {})
       : s1(k1, k0, 0, kChunk, false, per_run1.count() ? per_run1 : per_run, reuse_bytes ? size_t(1) << 20 : 0,
-           reuse_bytes ? kReuseStride : 0, std::move(drafter), {}, decode, to_the_log, places),
+           reuse_bytes ? kReuseStride : 0, std::move(drafter), std::move(on_back_run), decode, to_the_log, places),
         dial(config(0, false, k0, k1, s1.link->port()),
              [](SSL* ssl, const void* p, int n) {
                while (g_hold_writes) {
@@ -7912,9 +7913,54 @@ void test_together_chunks_ahead() {
     const auto p = prompt_of(160, 50);
     expect(t.ask({p, 1, 0, places == 1 ? &cancel : nullptr}).get().tokens == standin::reference(kModel, p, 1),
            "chunks ahead: the answer");
-    expect(most >= 1 && most <= places, "chunks ahead: " + std::to_string(most) + " outstanding for " +
+    expect(most >= 1 && most <= 2, "chunks ahead: " + std::to_string(most) + " outstanding for " +
                                            std::to_string(places) + " places");
   }
+}
+
+// Keep the first peer ACK behind a gate. Cancel with that chunk still on the back and chunk 2 inside the front.
+void test_cancellable_prompt_overlap() {
+  std::promise<void> first_back, second_front, release;
+  auto gate = release.get_future().share();
+  std::atomic<bool> cancel{false};
+  size_t front_runs = 0, back_runs = 0, front_after = 0;
+  std::atomic<size_t> back_after{0};
+  Together t(1, {}, 0, {}, [&] { if (cancel) ++front_after; }, {}, [&](const StageServer&) {
+    if (++back_runs == 1) {
+      first_back.set_value();
+      gate.wait();
+    }
+    if (cancel) ++back_after;
+  });
+  t.model.before_tokens = [&] {
+    if (++front_runs == 2) {
+      second_front.set_value();
+      gate.wait();
+    }
+  };
+  const auto prompt = prompt_of(40 * Together::kChunk, 50);
+  auto running = t.ask({prompt, 1, 0, &cancel});
+  const bool back = first_back.get_future().wait_for(Ms(3000)) == std::future_status::ready;
+  const bool front = second_front.get_future().wait_for(Ms(3000)) == std::future_status::ready;
+  cancel = true;
+  release.set_value();
+  const Answer answer = running.get();
+  expect(front && back, "overlap: front started chunk 2 before the back acknowledged chunk 1");
+  expect(answer.code == Code::kCancelled && answer.tokens.empty(), "overlap: the prompt was cancelled");
+  cancel = false;
+  expect(t.ask({prompt, 1}).get().tokens == standin::reference(kModel, prompt, 1), "overlap: next answer is exact");
+  expect(front_after == 1 && back_after == 2,
+         "overlap: one front and two back chunk completions after cancel");
+}
+
+// Manual measurement on an established pair. Print only the prompt time, with 40 chunks and equal cost on both stages.
+void time_cancellable_prompt() {
+  Together t(1, {}, 0, Ms(20));
+  std::atomic<bool> cancel{false};
+  const auto prompt = prompt_of(40 * Together::kChunk, 50);
+  const Answer answer = t.ask({prompt, 1, 0, &cancel}).get();
+  expect(answer.tokens == standin::reference(kModel, prompt, 1), "timed prompt: reference token");
+  std::printf("prefill_ms=%.3f\n", double(answer.prefill_ms));
 }
 
 // While a long prompt is read on a stage 0 slower than its next stage, whose answers are always there, another
@@ -8134,6 +8180,10 @@ int main(int argc, char** argv) {
   void* pc[1];
   call_stack(pc, 1);  // loads its library now, not inside an allocation
   const std::string only = argc > 1 ? argv[1] : "";
+  if (only == "time-cancellable-prompt") {
+    time_cancellable_prompt();
+    return failures ? 1 : 0;
+  }
   struct Case {
     const char* name;
     void (*fn)();
@@ -8197,6 +8247,7 @@ int main(int argc, char** argv) {
                {"together", test_together}, {"together-middle", test_together_middle},
                {"together-cancel", test_together_cancel}, {"together-cancel-queued", test_together_cancel_queued},
                {"together-order", test_together_order},
+               {"cancellable-prompt-overlap", test_cancellable_prompt_overlap},
                {"together-chunks-ahead", test_together_chunks_ahead}, {"together-places", test_together_places},
                {"mailbox-lost-reply", test_mailbox_lost_reply},
                {"together-failures", test_together_failures}, {"together-reuse", test_together_reuse},
