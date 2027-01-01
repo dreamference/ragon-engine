@@ -125,14 +125,16 @@ constexpr uint64_t padded_pixels(uint64_t pad) {
 // A progressive JPEG: 3 bytes a pixel of RGB and, without chroma subsampling, 6 of coefficients. libjpeg keeps whole blocks
 // of 8 pixels, and up to 3 blocks more a side for the sampling factor.
 inline constexpr uint64_t kJpegDecodeBytes = 3 * kMaxImagePixels + 6 * padded_pixels(31);
-// A lossy WebP with a lossless alpha (libwebp 1.3.2 and 1.6.0): RGB, two alpha planes (one is never written) and the
-// alpha's 4 bytes a pixel; two images of 4 bytes for every 4 x 4 pixels; and the codes: a group for each block that
-// serve/webp_codes.hpp lets pass, of 5,004 table entries of 4 bytes and 568 bytes more. The entries count twice: where every
-// table is the largest there is, the last one reaches the end of the room for them, and libwebp takes as much again, once.
+// A lossy WebP with a lossless alpha (libwebp 1.3.2 and 1.6.0) takes 10 bytes a pixel: RGBA, which becomes RGB on white in
+// place, two alpha planes (one is never written) and 4 for the alpha's own decoding; two images of 4 bytes for every 4 x 4
+// pixels; and the codes: a group for each block that serve/webp_codes.hpp lets pass, of 5,004 table entries of 4 bytes and
+// 568 bytes more. The entries count twice: where every table is the largest there is, the last one reaches the end of the
+// room for them, and libwebp takes as much again, once.
 static_assert(kMaxWebpCodeBlocks >= 1000);  // libwebp may make as many groups for fewer blocks
-inline constexpr uint64_t kWebpDecodeBytes = 9 * kMaxImagePixels + padded_pixels(3) / 2 + kMaxWebpCodeBlocks * (2 * 5004 * 4 + 568);
+inline constexpr uint64_t kWebpDecodeBytes = 10 * kMaxImagePixels + padded_pixels(3) / 2 + kMaxWebpCodeBlocks * (2 * 5004 * 4 + 568);
 // Decoding the picture that takes the most: one of these, its file, and 16 MiB for the decoder's rows and small tables (8 MB
-// measured). A PNG takes less, and so does resizing: the RGB, 4.5 bytes a pixel of FP32 rows and the result.
+// measured). A PNG takes less, and so does resizing: the RGB in the up to 4 bytes a pixel it was decoded into, 4.5 of FP32
+// rows and the result.
 inline constexpr size_t kPictureDecodeBytes = std::max(kJpegDecodeBytes, kWebpDecodeBytes) + kMaxImageFile + (size_t(16) << 20);
 inline size_t metal_picture_patches(int context) { return size_t(context) * kImageTokenBytes; }
 
