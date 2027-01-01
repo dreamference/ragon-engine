@@ -145,6 +145,7 @@ host metal_serve_log
 host metal_share_scope
 host metal_admit_reserve
 host metal_start_plan
+gpu metal_start_plan_native metal
 host metal_start_wait
 host metal_ane
 host metal_spec_block

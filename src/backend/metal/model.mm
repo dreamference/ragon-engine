@@ -2484,12 +2484,13 @@ SlotShape Model::plan_shape(const std::string& dir, const std::string& draft_dir
   s.kv_heads = I(@"num_key_value_heads"), s.head_dim = I(@"head_dim");
   s.lin_v_heads = I(@"linear_num_value_heads"), s.lin_v_dim = I(@"linear_value_head_dim");
   s.lin_k_dim = I(@"linear_key_head_dim"), s.vocab = I(@"vocab_size");
-  s.conv_width = 2 * I(@"linear_num_key_heads") * s.lin_k_dim + s.lin_v_heads * s.lin_v_dim;
   const char* kv = std::getenv("RAGON_METAL_KV");
   s.kv8 = kv && std::string(kv) == "int8";
   NSArray* types = tc[@"layer_types"];
   for (int i = 0; i < I(@"num_hidden_layers"); ++i)
     ([types[i] isEqualToString:@"full_attention"] ? s.full_layers : s.linear_layers) += 1;
+  if (s.linear_layers)
+    s.conv_width = 2 * I(@"linear_num_key_heads") * s.lin_k_dim + s.lin_v_heads * s.lin_v_dim;
   if (!draft_dir.empty()) {
     NSDictionary* dc = read_json(draft_dir + "/config.json");
     s.draft_layers = [dc[@"num_hidden_layers"] intValue], s.draft_kv_heads = [dc[@"num_key_value_heads"] intValue];

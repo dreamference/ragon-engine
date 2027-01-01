@@ -88,6 +88,10 @@ target_compile_options(ragon-metal-kernel-tests PRIVATE -fobjc-arc -Wall -Wextra
 target_link_libraries(ragon-metal-kernel-tests PRIVATE ragon_metal)
 add_test(NAME metal_kernels COMMAND ragon-metal-kernel-tests)
 # The chat fields of a client adapter on the built server, with a drafter and without one.
+# An attention-only checkpoint must start with exactly the slots planned from its config.
+add_test(NAME metal_start_plan_native COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_start_plan_test.py
+         $<TARGET_FILE:ragon-serve> --metal)
+set_tests_properties(metal_start_plan_native PROPERTIES TIMEOUT 150 RUN_SERIAL TRUE)
 add_test(NAME metal_chat_fields COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_chat_fields_test.py
          $<TARGET_FILE:ragon-serve> $<$<BOOL:${RAGON_GRAMMAR}>:--grammar>)
 set_tests_properties(metal_chat_fields PROPERTIES TIMEOUT 240 RUN_SERIAL TRUE)

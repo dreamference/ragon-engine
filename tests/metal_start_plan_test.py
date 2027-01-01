@@ -2,7 +2,7 @@
 """The Metal server's start memory plan and refusal: a start whose reserve or context cannot fit exits 3 with its
 refusal message before opening Metal or loading weights, and a start that fits serves requests.
 
-    python3 tests/metal_start_plan_test.py SERVER [--model DIR [--draft DIR]]      (ctest: metal_start_plan)
+    python3 tests/metal_start_plan_test.py SERVER [--metal | --model DIR [--draft DIR]]      (ctest: metal_start_plan)
 """
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ def run_refused(server_bin: str, model_dir: Path, draft_dir: Path | None, extra_
 
 def run_case(server_bin: str, model_dir: Path, draft_dir: Path | None, real_model: bool) -> None:
     total_mb = host_total_mb()
-    env = {"RAGON_METAL_ANE": "0", "RAGON_METAL_PROJ": "q4"} if real_model else {"RAGON_METAL_SERVE_HOST_LOOP": "1"}
+    env = {"RAGON_METAL_ANE": "0", "RAGON_METAL_PROJ": "q4"} if real_model else {"RAGON_METAL_SERVE_HOST_LOOP": "1", "RAGON_METAL_PROJ": "fp8"}
 
     # 1. Refused on a host reserve larger than available memory.
     impossible_reserve = total_mb + 4096
@@ -110,6 +110,7 @@ def run_case(server_bin: str, model_dir: Path, draft_dir: Path | None, real_mode
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("server")
+    ap.add_argument("--metal", action="store_true", help="write the synthetic checkpoint for the native Metal loader")
     ap.add_argument("--model", type=Path)
     ap.add_argument("--draft", type=Path)
     args = ap.parse_args()
@@ -120,7 +121,7 @@ def main() -> int:
         from tiny_checkpoint import write_checkpoint
         with tempfile.TemporaryDirectory() as d:
             ckpt = Path(d)
-            write_checkpoint(ckpt, context=16384)
+            write_checkpoint(ckpt, context=16384, metal=args.metal)
             run_case(args.server, ckpt, None, real_model=False)
     print("metal start plan: ok")
     return 0
