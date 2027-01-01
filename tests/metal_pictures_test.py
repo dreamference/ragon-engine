@@ -20,6 +20,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent / "server"))
 sys.dont_write_bytecode = True
 METAL = "--metal" in sys.argv[2:]
@@ -348,7 +350,7 @@ def main():
             try:
                 test(*args)
                 print(f"{test.__name__}: ok", flush=True)
-            except (AssertionError, KeyError, OSError, subprocess.TimeoutExpired) as e:
+            except (AssertionError, KeyError, OSError, subprocess.TimeoutExpired, pytest.fail.Exception) as e:
                 failed += 1
                 print(f"{test.__name__}: FAIL {type(e).__name__} {str(e)[:1500]}", flush=True)
         run(off_reads_no_tower_and_answers_as_before, root)

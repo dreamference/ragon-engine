@@ -128,13 +128,14 @@ class Bench {
     }
     if (last.exchange(id) != id) ++read;
 #ifdef RAGON_BACKEND_METAL  // not the stand-in
-    if (buffer_.empty()) buffer_ = q_.alloc(size_t(256) * made::kHidden * 2);
+    if (buffer_.empty()) buffer_ = q_.alloc(size_t(kRows) * made::kHidden * 2);
     const auto r = vision_reference::noise(size_t(len) * made::kHidden, 1, uint32_t(id));
-    std::memset(buffer_.host<uint8_t>(), 0x42, size_t(256) * made::kHidden * 2);
+    std::memset(buffer_.host<uint8_t>(), 0x42, size_t(kRows) * made::kHidden * 2);
     std::memcpy(buffer_.host<uint16_t>(), r.data(), r.size() * 2);
 #endif
     return buffer_;
   }
+  static constexpr int kRows = 18 * 18;  // the largest picture here
   Model& m_;
   const Tokenizer& tok_;
   Queue& q_;
