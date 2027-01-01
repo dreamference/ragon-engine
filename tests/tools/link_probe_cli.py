@@ -164,10 +164,18 @@ class LinkProbe(unittest.TestCase):
     def test_a_closed_port(self):
         with socket.socket() as held:  # bound and not listening: no other program gets the port
             held.bind(("127.0.0.1", 0))
+            # A bound port without a listener may discard the connection or refuse it immediately.
+            with socket.socket() as client:
+                client.settimeout(5)
+                with self.assertRaises((TimeoutError, ConnectionRefusedError)) as failure:
+                    client.connect(held.getsockname())
             run = [PROBE, "check", "--to", f"127.0.0.1:{held.getsockname()[1]}", *self.side(0)]
             done = subprocess.run(run, capture_output=True, text=True, timeout=40)
         self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
-        self.assertRegex(done.stdout, "^link: no connection: connect: .")
+        if isinstance(failure.exception, TimeoutError):
+            self.assertEqual(done.stdout, "link: no connection: connect timed out\n")
+        else:
+            self.assertRegex(done.stdout, r"\Alink: no connection: connect: [^\r\n]+\n\Z")
 
 
 if __name__ == "__main__":
