@@ -41,6 +41,7 @@
 #include "core/model.hpp"
 #include "core/prefix_kv.hpp"
 #include "core/prefill_stop.hpp"
+#include "core/picture_rope.hpp"
 #include "core/prompt_image.hpp"
 #include "core/session_slots.hpp"
 #include "core/sampling.hpp"
@@ -318,13 +319,8 @@ class Engine {
     std::chrono::steady_clock::time_point t0;
     EngineStats stats;
     bool done() const { return next >= static_cast<int>(prompt.size()); }
-    // Images (VISION §20.3 (b)): the prompt's images, and each run of an image's ids: where it starts, how many
-    // tokens, the image (an index into images), the merged grid (rows, cols) and the RoPE position of its first row.
-    std::vector<PromptImage> images;
-    struct Span {
-      int start = 0, len = 0, image = 0, rows = 0, cols = 0, base = 0;
-    };
-    std::vector<Span> spans;
+    std::vector<PromptImage> images;  // the prompt's images (VISION §20.3 (b)) and each run of an image's ids
+    std::vector<PictureSpan> spans;
     bool has_images() const { return !spans.empty(); }
   };
   // `images`: the images whose ids the prompt holds (VISION §20.3); an image id without its image is an error.
@@ -332,10 +328,6 @@ class Engine {
                               const std::vector<PromptImage>* images = nullptr);
   bool has_vision() const { return vision_ != nullptr; }
   VisionTower* vision() { return vision_.get(); }
-  // The RoPE positions (temporal, height, width) of prompt rows [from, to) into out (3 per row), and the delta of the
-  // positions after the prompt (VISION §20.1). Public for the checks.
-  static void rope_rows(const PrefillCursor& cur, int from, int to, std::vector<int>& out);
-  static int rope_delta_after(const PrefillCursor& cur);
   bool prefill_chunk(PrefillCursor& cur, int max_tokens = 0);
   // Joint question prefill (fan-out, BATCHING P4d): the next chunk of each cursor (what prefill_chunk would run with no
   // token limit: up to its next chunk bound or the prompt's end) in one pass, or in as few passes as the chunk's row cap

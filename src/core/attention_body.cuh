@@ -13,6 +13,7 @@
 #include <cstdint>
 
 #include "core/kernels.cuh"
+#include "core/picture_rope.hpp"
 
 namespace ragon::kernels {
 namespace {
@@ -43,12 +44,11 @@ __device__ __forceinline__ size_t kv_off(const uint64_t* __restrict__ pages, int
                : h * hs + static_cast<size_t>(p) * ps;
 }
 
-// The interleaved M-RoPE sections of Qwen3.8 ([11, 11, 10], mrope_interleaved; VISION §20.1): frequency i of the 32
-// takes the height position when i % 3 == 1 and i < 3 * 11, the width position when i % 3 == 2 and i < 3 * 10, the
-// temporal one otherwise. A text token's three positions are equal, so it is plain RoPE at that position.
-constexpr int kMropeH = 11, kMropeW = 10;
+// The position that turns frequency i of the 32 (rope_axis). A text token's three positions are equal, so it is plain RoPE
+// at that position.
 __device__ __forceinline__ int mrope_pos(int i, int pt, int ph, int pw) {
-  return (i % 3 == 1 && i < 3 * kMropeH) ? ph : (i % 3 == 2 && i < 3 * kMropeW) ? pw : pt;
+  const int axis = rope_axis(i);
+  return axis == 1 ? ph : axis == 2 ? pw : pt;
 }
 
 // Row m (its RoPE positions pos, ph, pw: (temporal, height, width), all equal for text) of attn_prepare; the caches

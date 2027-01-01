@@ -45,9 +45,7 @@
 #include <nlohmann/json.hpp>
 
 #include "serve/api.hpp"
-#ifndef RAGON_API_HOST_ONLY
-#include "core/engine.hpp"
-#endif
+#include "core/picture_rope.hpp"
 #ifdef RAGON_TEST_PICTURES
 #include "serve/host_memory.hpp"
 #include "serve/image_input.hpp"
@@ -1572,11 +1570,9 @@ void test_a_crowd_enters_and_leaves() {
 
 #endif  // RAGON_TEST_PICTURES
 
-#ifndef RAGON_API_HOST_ONLY
 void test_rope_rows() {
   // [a, b, <vs>, image 2 x 3 merged (6), <ve>, c, <vs>, image 4 x 1 (4), <ve>, d]: transformers' get_rope_index gives
   // text at its running position, an image's (t, h, w) = (P, P + r, P + c), then P + max(rows, cols).
-  ragon::Engine::PrefillCursor cur;
   ragon::PromptImage i1, i2;
   i1.token = ragon::kImageTokenBase;
   i1.grid_h = 4;
@@ -1584,12 +1580,15 @@ void test_rope_rows() {
   i2.token = ragon::kImageTokenBase + 1;
   i2.grid_h = 8;
   i2.grid_w = 2;
-  cur.images = {i1, i2};
-  cur.spans.push_back({3, 6, 0, 2, 3, 3});
+  const int A = i1.token, B = i2.token;
+  const std::vector<int> prompt = {1, 2, 3, A, A, A, A, A, A, 4, 5, 3, B, B, B, B, 4, 6};
+  const std::vector<ragon::PictureSpan> spans = ragon::picture_spans(prompt, 384, {i1, i2});
   // a0 b1 vs2 | image base 3 | ve 6 c 7 vs 8 (3 + max(2, 3) = 6) | image base 9 | ve 13 d 14 (9 + max(4, 1) = 13)
-  cur.spans.push_back({12, 4, 1, 4, 1, 9});
+  expect(spans.size() == 2 && spans[0].start == 3 && spans[0].len == 6 && spans[0].base == 3 && spans[1].start == 12 &&
+             spans[1].len == 4 && spans[1].image == 1 && spans[1].rows == 4 && spans[1].cols == 1 && spans[1].base == 9,
+         "the two images' places in the prompt");
   std::vector<int> t;
-  ragon::Engine::rope_rows(cur, 0, 18, t);
+  ragon::rope_rows(spans, 0, 18, t);
   const int want[18][3] = {{0, 0, 0}, {1, 1, 1}, {2, 2, 2}, {3, 3, 3}, {3, 3, 4}, {3, 3, 5}, {3, 4, 3}, {3, 4, 4}, {3, 4, 5},
                            {6, 6, 6}, {7, 7, 7}, {8, 8, 8}, {9, 9, 9}, {9, 10, 9}, {9, 11, 9}, {9, 12, 9}, {13, 13, 13},
                            {14, 14, 14}};
@@ -1598,16 +1597,29 @@ void test_rope_rows() {
     for (int k = 0; k < 3; ++k) ok = ok && t[size_t(i) * 3 + k] == want[i][k];
   expect(ok, "M-RoPE table across two images");
   std::vector<int> part;
-  ragon::Engine::rope_rows(cur, 5, 14, part);
+  ragon::rope_rows(spans, 5, 14, part);
   ok = true;
   for (int i = 5; i < 14; ++i)
     for (int k = 0; k < 3; ++k) ok = ok && part[size_t(i - 5) * 3 + k] == want[i][k];
   expect(ok, "a chunk that starts inside an image");
   // After the prompt (18 tokens, last position 14): delta = 15 - 18 = -3.
-  expect(ragon::Engine::rope_delta_after(cur) == -3, "the delta after the prompt");
+  expect(ragon::rope_delta(spans, 18) == -3 && ragon::rope_delta(spans, 9) == -3 && ragon::rope_delta(spans, 8) == 0,
+         "the delta after the prompt, after the first image and inside it");
+  const auto refused = [&](std::vector<int> ids, const char* why) {
+    try {
+      ragon::picture_spans(ids, 384, {i1, i2});
+    } catch (const std::runtime_error& e) {
+      return std::string(e.what()).find(why) != std::string::npos;
+    }
+    return false;
+  };
+  expect(refused({1, A, A}, "2 tokens, its grid needs 6") && refused({B + 1}, "no image") && refused({384}, "vocabulary"),
+         "a short run, an unknown image and an id outside the vocabulary are refused");
+  int axes[3] = {};
+  for (int i = 0; i < 32; ++i) ++axes[ragon::rope_axis(i)];
+  expect(axes[0] == 11 && axes[1] == 11 && axes[2] == 10 && ragon::rope_axis(1) == 1 && ragon::rope_axis(2) == 2,
+         "the frequencies of the three positions, interleaved 11, 11 and 10");
 }
-
-#endif  // RAGON_API_HOST_ONLY
 
 }  // namespace
 
@@ -1655,9 +1667,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
   test_room_made_as_a_request_enters();
   test_a_crowd_enters_and_leaves();
 #endif
-#ifndef RAGON_API_HOST_ONLY
   test_rope_rows();
-#endif
   std::printf(failures ? "VISION INPUT TESTS FAILED (%d)\n" : "all vision input tests passed\n", failures);
   return failures ? 1 : 0;
 #endif

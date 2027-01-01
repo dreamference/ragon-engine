@@ -2646,41 +2646,12 @@ Engine::PrefillCursor Engine::begin_prefill(const std::vector<int>& prompt, bool
   PrefillCursor cur;
   // Images (VISION §20.3 (b)): each run of an image's ids is one image; its grid gives its RoPE positions.
   {
-    const int vocab = model_->config().vocab;
     if (images) cur.images = *images;
-    const int L0 = static_cast<int>(prompt.size());
-    int next_pos = 0;
-    for (int i = 0; i < L0;) {
-      const int t = prompt[i];
-      if (t >= 0 && t < vocab) {
-        ++i;
-        ++next_pos;
-        continue;
-      }
-      if (t < kImageTokenBase) throw std::runtime_error("prompt token " + std::to_string(t) + " is outside the vocabulary");
-      if (!vision_) throw std::runtime_error("the prompt holds an image and the vision tower is off");
-      int k = 0;
-      while (k < static_cast<int>(cur.images.size()) && cur.images[k].token != t) ++k;
-      if (k == static_cast<int>(cur.images.size())) throw std::runtime_error("the prompt holds an image id with no image");
-      const PromptImage& im = cur.images[k];
-      PrefillCursor::Span sp;
-      sp.start = i;
-      sp.image = k;
-      sp.rows = im.grid_h / 2;
-      sp.cols = im.grid_w / 2;
-      sp.base = next_pos;
-      int j = i;
-      while (j < L0 && prompt[j] == t && j - i < im.tokens()) ++j;
-      sp.len = j - i;
-      if (sp.len != im.tokens())
-        throw std::runtime_error("an image's run of ids is " + std::to_string(sp.len) + " tokens, its grid needs " +
-                                 std::to_string(im.tokens()));
-      cur.spans.push_back(sp);
-      next_pos += std::max(sp.rows, sp.cols);
-      i = j;
-    }
+    if (!vision_ && std::any_of(prompt.begin(), prompt.end(), [](int t) { return t >= kImageTokenBase; }))
+      throw std::runtime_error("the prompt holds an image and the vision tower is off");
+    cur.spans = picture_spans(prompt, model_->config().vocab, cur.images);
     // Every pass after this prompt turns at slot + delta; this prompt's own chunks read their table (chunk_begin).
-    s_->rope_delta = rope_delta_after(cur);
+    s_->rope_delta = rope_delta(cur.spans, static_cast<int>(prompt.size()));
   }
   cur.t0 = std::chrono::steady_clock::now();
   cur.session = active_session();
@@ -2791,40 +2762,9 @@ Engine::PrefillCursor Engine::begin_prefill(const std::vector<int>& prompt, bool
   cur.next = reuse;
   cur.stats.reused_tokens = reuse;
   cur.stats.prefill_tokens = L - reuse;
-  for (const PrefillCursor::Span& sp : cur.spans)
+  for (const PictureSpan& sp : cur.spans)
     cur.stats.image_tokens += std::max(0, sp.start + sp.len - std::max(sp.start, reuse));
   return cur;
-}
-
-void Engine::rope_rows(const PrefillCursor& cur, int from, int to, std::vector<int>& out) {
-  out.resize(size_t(3) * std::max(0, to - from));
-  // Text before the first span sits at its index; each span moves the text after it by max(rows, cols) - len.
-  int delta = 0;
-  size_t k = 0;
-  for (int i = from; i < to;) {
-    while (k < cur.spans.size() && cur.spans[k].start + cur.spans[k].len <= i) {
-      const PrefillCursor::Span& sp = cur.spans[k];
-      delta += std::max(sp.rows, sp.cols) - sp.len;
-      ++k;
-    }
-    int* o = out.data() + size_t(3) * (i - from);
-    if (k < cur.spans.size() && i >= cur.spans[k].start) {
-      const PrefillCursor::Span& sp = cur.spans[k];
-      const int j = i - sp.start;
-      o[0] = sp.base;
-      o[1] = sp.base + j / sp.cols;
-      o[2] = sp.base + j % sp.cols;
-    } else {
-      o[0] = o[1] = o[2] = i + delta;
-    }
-    ++i;
-  }
-}
-
-int Engine::rope_delta_after(const PrefillCursor& cur) {
-  int delta = 0;
-  for (const PrefillCursor::Span& sp : cur.spans) delta += std::max(sp.rows, sp.cols) - sp.len;
-  return delta;
 }
 
 namespace {
@@ -3100,7 +3040,7 @@ Engine::ChunkRun Engine::chunk_begin(PrefillCursor& cur, int max_tokens) {
     if (chunk_mrope_) {
       std::vector<int> keep;
       for (const PromptImage& im : cur.images) keep.push_back(im.token);
-      for (const PrefillCursor::Span& sp : cur.spans) {
+      for (const PictureSpan& sp : cur.spans) {
         const int a = std::max(sp.start, i), b = std::min(sp.start + sp.len, end);
         if (a >= b) continue;
         const gpu::bf16* emb = image_embedding(cur.images[sp.image], keep, cur.stats);
@@ -3111,7 +3051,7 @@ Engine::ChunkRun Engine::chunk_begin(PrefillCursor& cur, int max_tokens) {
         if (t >= kImageTokenBase) t = 0;
       chunk_ids = ids.data();
       std::vector<int> table;
-      rope_rows(cur, i, end, table);
+      rope_rows(cur.spans, i, end, table);
       check(gpu::memcpy_async(mrope_dev_, table.data(), table.size() * sizeof(int), gpu::kH2D, stream_),
             "rope table");
     }

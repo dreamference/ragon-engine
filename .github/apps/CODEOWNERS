@@ -346,6 +346,7 @@
 /runs/4756.sh @dreamference/engine
 /runs/6710.sh @dreamference/engine
 /src/core/vision_positions.hpp @dreamference/engine
+/src/core/picture_rope.hpp @dreamference/engine
 /src/backend/metal/vision.hpp @dreamference/engine
 /src/backend/metal/vision.mm @dreamference/engine
 /src/backend/metal/vision.metal @dreamference/engine
