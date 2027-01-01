@@ -17,6 +17,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #ifdef __linux__
+#include <malloc.h>
 #include <sys/syscall.h>
 #endif
 
@@ -1677,6 +1678,23 @@ class RawPeer {
     const NoPipe quiet;
     return SSL_write(ssl_, b.data(), int(b.size())) == int(b.size());
   }
+  // `n` frames without bytes, as fast as TLS takes them.
+  bool put_many(Header h, int n) {
+    h.epoch = epoch;
+    const NoPipe quiet;
+    for (std::vector<uint8_t> b; n > 0;) {
+      const int now = std::min(n, 4096);
+      b.resize(now * kHeaderBytes);
+      for (int i = 0; i < now; ++i) h.seq = seq_++, encode(h, b.data() + i * kHeaderBytes);
+      for (size_t at = 0; at < b.size();) {  // a write takes one TLS record
+        const int wrote = SSL_write(ssl_, b.data() + at, int(b.size() - at));
+        if (wrote <= 0) return false;
+        at += size_t(wrote);
+      }
+      n -= now;
+    }
+    return true;
+  }
   bool get(Header* h, std::vector<uint8_t>* p) {
     uint8_t head[kHeaderBytes];
     if (!read(head, sizeof(head)) || !decode(head, h)) return false;
@@ -2109,6 +2127,42 @@ void test_window_overrun() {
          "window overrun: one row more ends the connection (" + l1.stats().last_failure + ")");
 }
 
+#ifdef __linux__
+// A peer that sends PINGs and never reads: the PONGs that TLS does not take any more must not pile up in this process.
+// Either the connection ends, or the second million costs no memory (4 MiB for what else moves).
+void test_pings_without_reading() {
+  Model m;
+  OwnKey k0 = random_key(), k1 = random_key();
+  LinkConfig c1 = config(m, 1, true, k1, {k0.pub}), c0 = config(m, 0, false, k0, {k1.pub});
+  c0.ping_every = c1.ping_every = c0.dead_after = c1.dead_after = Ms(20000);
+  Link l1(c1);
+  c0.port = l1.port();
+  RawPeer p(c0, false);
+  expect(p.up() && l1.wait_up(Ms(3000)), "unread pongs: connected");
+  if (!p.up()) return;
+  constexpr int kPings = 1000000;
+  Header ping;
+  ping.kind = Kind::Ping;
+  size_t held[2] = {};
+  for (size_t& now : held) {
+    const uint64_t until = l1.stats().frames_received + kPings;
+    bool on = p.put_many(ping, kPings);
+    for (const auto t = Clock::now(); on && l1.stats().frames_received < until; std::this_thread::sleep_for(Ms(1)))
+      on = l1.epoch() == p.epoch && since_ms(t) < 20000;
+    if (!on) {
+      expect(l1.epoch() != p.epoch, "unread pongs: every PING is taken, or the connection ends");
+      std::printf("  the connection ended (%s)\n", l1.stats().last_failure.c_str());
+      return;
+    }
+    now = mallinfo2().uordblks;
+  }
+  const double grown = (double(held[1]) - double(held[0])) / (1 << 20);
+  std::printf("  in use after %d PINGs: %.1f MiB, after twice as many: %.1f MiB\n", kPings, double(held[0]) / (1 << 20),
+              double(held[1]) / (1 << 20));
+  expect(grown < 4, "unread pongs: PINGs cost no memory, " + std::to_string(grown) + " MiB for a million");
+}
+#endif
+
 // A new connection that breaks while the last one's sessions are still being closed is dropped, and the one after it
 // stays: the broken one's TLS error is not taken for its end.
 void test_broken_candidate() {
@@ -2189,6 +2243,9 @@ int main(int argc, char** argv) {
       {"violations", test_violation_scope},
       {"hello", test_hello},
       {"window_overrun", test_window_overrun},
+#ifdef __linux__
+      {"pings_unread", test_pings_without_reading},
+#endif
       {"broken_candidate", test_broken_candidate},
       {"io_oom", test_io_oom},
       {"io_oom_sustained", test_io_oom_sustained},
