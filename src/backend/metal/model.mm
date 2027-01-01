@@ -358,8 +358,10 @@ void Model::load(Queue& q, const std::string& dir, int max_ctx, int chunk, bool 
   zb_ = q.alloc(C * Hv_ * Dv_ * 4);
   ab_ = q.alloc(C * Hv_ * 4);
   bb_ = q.alloc(C * Hv_ * 4);
-  core_ = q.alloc(C * Hv_ * Dv_ * 4);
-  gated_ = q.alloc(C * std::max(Hv_ * Dv_, H_ * D_) * 4);
+  // core_ is also ob_, the attention output of H_ x D_ a row: sized for the wider of the two. Sized for the
+  // gated-delta row alone, a model with 6 heads of 256 against 8 of 128 wrote 262,144 bytes past its end each chunk.
+  core_ = q.alloc(C * std::max(Hv_ * Dv_, H_ * D_) * 4);
+  gated_ = q.alloc(C * Hv_ * Dv_ * 4);
   qg_ = qkv_;  // attention layers reuse the GDN projection buffer
   kb_ = q.alloc(C * KV_ * D_ * 4);
   vb_ = q.alloc(C * KV_ * D_ * 4);
