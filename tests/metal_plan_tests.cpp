@@ -494,7 +494,8 @@ int main() {
     } catch (const std::runtime_error& e) {
       refused = e.what();
     }
-    check(refused.find("macOS keeps the memory") != std::string::npos && q.total() == total, "pictures, freed memory kept: refused");
+    check(refused.find("could not verify that macOS releases the memory") != std::string::npos && q.total() == total,
+          "pictures, memory release unverified: refused");
     p.vision = p.picture_patches = 0;
   }
 

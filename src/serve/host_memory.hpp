@@ -143,8 +143,8 @@ inline size_t metal_picture_patches(int context) { return size_t(context) * kIma
 // ragon-serve on a Mac has no option that turns pictures on, and only tests do.
 inline void metal_plan_pictures(MemoryPlan& p, size_t copied, int context, bool freed_returned) {
   if (!freed_returned)
-    throw std::runtime_error("pictures are not read: macOS keeps the memory their decoding frees charged to this server "
-                             "(MallocLargeCache=0 has no effect), so its memory plan would not hold");
+    throw std::runtime_error("pictures are not read: the server could not verify that macOS releases the memory "
+                             "used to decode them, so it cannot guarantee room for pictures");
   p.vision = copied + kPictureTowerBytes + kPictureRowsBytes + kPictureDecodeBytes;
   p.picture_patches = metal_picture_patches(context);
 }
