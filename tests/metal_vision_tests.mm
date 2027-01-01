@@ -156,7 +156,11 @@ void test_rotary(Queue& q) {
   std::memcpy(t.host<float>(), turns.data(), turns.size() * 4);
   vision_kernels::rotary(q, qkv, at, t, n, heads);
   q.sync();
-  same(qkv.host<uint16_t>(), ref::rotate(x, heads, gw), "rotary on a 10 x 228 grid (v as it was)");
+  same(qkv.host<uint16_t>(), ref::rotate(x, heads, gw), "rotary on a 10 x 228 grid");
+  bool kept = true;
+  for (size_t p = 0; p < size_t(n); ++p)
+    kept &= !std::memcmp(qkv.host<uint16_t>() + (p * 3 + 2) * heads * 72, x.data() + (p * 3 + 2) * heads * 72, size_t(heads) * 72 * 2);
+  check(kept, "and v keeps its bits");
 }
 
 void test_attention(Queue& q) {
@@ -205,6 +209,11 @@ void test_activations(Queue& q) {
   for (size_t i = 0; i < 64; ++i) one[i * 65] = ref::bf16(1);
   const View in = upload(q, x), out = q.alloc(x.size() * 2);
   const vision_kernels::Linear l{upload(q, one), upload(q, Row(64, 0)), 64, 64};
+  vision_kernels::linear(q, in, 1024, l, out);
+  q.sync();
+  size_t moved = 0;
+  for (size_t i = 0; i < x.size(); ++i) moved += (x[i] & 0x7f80) && out.host<uint16_t>()[i] != x[i];
+  check(!moved, "an identity layer without a bias keeps the bits of every normal value");
   for (const Act act : {Act::gelu_tanh, Act::gelu_erf}) {
     vision_kernels::linear(q, in, 1024, l, out, act);
     q.sync();
