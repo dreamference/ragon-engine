@@ -811,10 +811,18 @@ void test_decoding_fits_its_room() {
   size_t at = 2;
   while (uint8_t(jpeg[at + 1]) != 0xc2) at += 2 + (uint8_t(jpeg[at + 2]) << 8 | uint8_t(jpeg[at + 3]));
   for (int c = 0; c < 3; ++c) jpeg[at + 11 + 3 * c] = 0x11;  // no chroma subsampling
+  // A WebP made as large as a file may be, which the decoder holds too, by a last chunk that libwebp passes over.
+  const auto filled = [](std::string webp) {
+    const uint32_t rest = uint32_t(ragon::kMaxImageFile - webp.size() - 8), riff = uint32_t(ragon::kMaxImageFile - 8);
+    webp += "EXIF    ";
+    webp.resize(ragon::kMaxImageFile);
+    for (int k = 0; k < 4; ++k) webp[4 + k] = char(riff >> 8 * k), webp[webp.size() - rest - 4 + k] = char(rest >> 8 * k);
+    return webp;
+  };
   for (const auto& [what, bytes] : {std::pair<const char*, std::string>{"a progressive JPEG of 59970 x 2001", jpeg},
                                     {"a lossless WebP of 16383 x 7324 with 1,856 groups of codes", webp_of_many_codes(16383, 7324, 8)},
-                                    {"a lossy WebP of that size, its alpha with the largest codes",
-                                     webp_of_many_codes(16383, 7324, 8, true)},
+                                    {"a lossy WebP of that size in a file of 20 MiB, its alpha with the largest codes",
+                                     filled(webp_of_many_codes(16383, 7324, 8, true))},
                                     {"a lossy WebP of 8192 x 8192, its alpha with the largest codes in 4,096 groups",
                                      webp_of_many_codes(8192, 8192, 7, true)}}) {
     expect(bytes.size() <= ragon::kMaxImageFile, std::string(what) + " is within the file limit: " + std::to_string(bytes.size()));
@@ -839,11 +847,20 @@ std::string decoded(const std::string& bytes, std::vector<uint8_t>& rgb) {
   return "";
 }
 
-// libwebp's own answer, which a WebP with few code tables must get: its pixels, or none for a damaged file.
+// RGBA on white, worked out apart from the decoders' integer arithmetic: what is left of white once alpha has taken its share.
+// The nearest level is never in doubt: no value lies closer than 1/510 to the middle between two.
+std::vector<uint8_t> rgba_on_white(const uint8_t* px, size_t pixels) {
+  std::vector<uint8_t> rgb(pixels * 3);
+  for (size_t i = 0; i < pixels; ++i)
+    for (size_t c = 0; c < 3; ++c) rgb[3 * i + c] = uint8_t(std::lround(255.0 - px[4 * i + 3] / 255.0 * (255 - px[4 * i + c])));
+  return rgb;
+}
+
+// libwebp's own answer, which a WebP with few code tables must get: its pixels on white, or none for a damaged file.
 std::vector<uint8_t> libwebp_rgb(const std::string& bytes) {
   int w = 0, h = 0;
-  uint8_t* px = WebPDecodeRGB(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &w, &h);
-  const std::vector<uint8_t> rgb = px ? std::vector<uint8_t>(px, px + size_t(w) * h * 3) : std::vector<uint8_t>();
+  uint8_t* px = WebPDecodeRGBA(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &w, &h);
+  const std::vector<uint8_t> rgb = px ? rgba_on_white(px, size_t(w) * h) : std::vector<uint8_t>();
   WebPFree(px);
   return rgb;
 }
@@ -954,8 +971,7 @@ void test_webp_code_tables() {
           const std::vector<uint8_t> rgba = blocky_rgba(w, h, colours, kind != 1);
           const std::string file = encode_webp(rgba, w, h, kind != 2, method, quality, kind == 1 ? 40 : 100, bits), got = decoded(file, rgb);
           bool same = got.empty() && rgb == libwebp_rgb(file);
-          if (kind == 0)
-            for (size_t i = 0; same && i < rgb.size(); ++i) same = rgb[i] == rgba[i / 3 * 4 + i % 3];
+          if (kind == 0) same = same && rgb == rgba_on_white(rgba.data(), size_t(w) * h);
           expect(same, "libwebp's encoder, " + std::to_string(w) + " x " + std::to_string(h) + ", " + std::to_string(colours) +
                            " colours, method " + std::to_string(method) + ", kind " + std::to_string(kind) + ": taken (got " + got + ")");
           if (kind == 0 && bits > 0) most = std::max(most, ((w - 1) / (1 << bits) + 1) * ((h - 1) / (1 << bits) + 1));

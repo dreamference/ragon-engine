@@ -420,16 +420,20 @@ int main() {
     constexpr uint64_t pixels = 120000000, file = 20 << 20;
     // A progressive JPEG without chroma subsampling, sides of 7,497 and 251 blocks and a bit: coefficients and RGB.
     check(kPictureDecodeBytes >= 722590848 + 359999910 + file, "decoding: a progressive JPEG of 59,970 x 2,001");
+    // A lossy WebP with a lossless alpha of 16,383 x 7,324: 4 bytes a pixel that the picture is decoded into (RGBA, blended
+    // onto white in place), 2 of alpha planes and 4 of the alpha's own decoding; the transforms and the codes beside them.
+    check(kPictureDecodeBytes >= uint64_t{10} * 16383 * 7324 + 2 * 4 * 4096 * 1831 + uint64_t{4096} * (2 * 5004 * 4 + 568) + file,
+          "decoding: a lossy WebP of 16,383 x 7,324 with a lossless alpha");
     uint64_t most = 0;
     for (uint64_t w = 1; w <= 65536; ++w) {
       const uint64_t h = std::min<uint64_t>(65536, pixels / w), wb = (w + 7) / 8, hb = (h + 7) / 8;
       // libjpeg rounds the blocks of a side up to the sampling factor, 1 to 4; 64 coefficients of 2 bytes, 3 components.
       for (uint64_t s = 1; s <= 4; ++s) most = std::max(most, 3 * w * h + 3 * 128 * ((wb + s - 1) / s * s) * ((hb + s - 1) / s * s));
-      // libwebp, at most 16,383 a side: RGB, two alpha planes and 4 bytes a pixel for a lossless alpha; two images of 4 bytes
+      // libwebp, at most 16,383 a side: RGBA, two alpha planes and 4 bytes a pixel for a lossless alpha; two images of 4 bytes
       // for every 4 x 4 pixels; 4,096 groups of 5,004 table entries of 4 bytes, those twice, and 568 bytes more.
       if (w <= 16383) {
         const uint64_t v = std::min<uint64_t>(16383, h);
-        most = std::max(most, 9 * w * v + 2 * 4 * ((w + 3) / 4) * ((v + 3) / 4) + uint64_t{4096} * (2 * 5004 * 4 + 568));
+        most = std::max(most, 10 * w * v + 2 * 4 * ((w + 3) / 4) * ((v + 3) / 4) + uint64_t{4096} * (2 * 5004 * 4 + 568));
       }
     }
     check(kPictureDecodeBytes >= most + file, "decoding: the largest of every width, with the file itself");
