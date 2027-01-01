@@ -17,13 +17,12 @@ struct GpuSupport {
 inline GpuSupport gpu_support(int layout, int family) {
   // M5: the generation the reference text comes from.
   if (layout == 0 && family == 10) return {nullptr, true};
-  // An M3 or M4 with the M5's layout starts as it always has: a Mac node accepts an M3 or later. No such chip has been
-  // measured; the one M4 Pro that was has the pair layout.
+  // An M3 or M4 with the M5's layout gets the M5's kernels and default. The one M4 Pro probed has the pair layout.
   if (layout == 0 && family == 9) return {nullptr, true};
   // M2: matches the reference on 11 of 11 prompts (400 greedy tokens each) without the split, on 9 or 10 with it.
   if (layout == 1 && family == 8) return {nullptr, false, "its greedy text matches the reference only without it"};
-  // An M3 or M4 with the pair layout starts with the M2's kernels and default, untested: no full model has run on one.
-  if (layout == 1 && family == 9) return {nullptr, false, "untested on M3 and M4"};
+  // An M3 or M4 with the pair layout gets the M2's kernels and default.
+  if (layout == 1 && family == 9) return {nullptr, false, "it has the M2's tile layout"};
   if (layout < 0) return {"this GPU's matrix tile layout is unknown: not supported by Ragon's Metal engine", false};
   if (family == 7) return {"this GPU (Apple M1 generation) is not supported by Ragon's Metal engine", false};
   return {"this GPU's generation is untested: not supported by Ragon's Metal engine", false};

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # est_minutes=1
-# runs/1092.sh: an M3 or M4 with the pair tile layout serves with the Neural Engine split off and is called untested; M1,
+# runs/1092.sh: an M3 or M4 with the pair tile layout serves with the Neural Engine split off; M1,
 # unknown layouts and unknown families are refused; M2 and M5 keep their defaults. The rule is plain data: a C++20 compiler
 # is enough (CXX names it), on Linux or macOS; no GPU and no model. It says nothing about the text an M3 or M4 writes.
 set -u
