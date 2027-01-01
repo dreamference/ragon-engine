@@ -211,6 +211,7 @@
 /tests/metal_serve_log_test.py @dreamference/engine
 /tests/metal_reopen_test.py @dreamference/engine
 /tests/metal_request_span_test.py @dreamference/engine
+/tests/test_metal_request_span_normalization.py @dreamference/engine
 /tests/metal_share_scope_test.py @dreamference/engine
 /tests/metal_chat_fields_test.py @dreamference/engine
 /tests/metal_admit_reserve_test.py @dreamference/engine

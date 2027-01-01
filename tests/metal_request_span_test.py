@@ -101,11 +101,15 @@ def transcript(root, *flags):
         metrics, unknown = r.ask("/metrics", method="GET"), r.ask("/v1/no-such-route", {})
         time.sleep(0.2)
         text = "\n".join([*answers, metrics, unknown, r.log.read_text().partition("listening on")[2]])
-        text = text.replace(str(r.port), "PORT")
+    return normalize_transcript(text, r.port), [re.findall(r'"(?:completion|output)_tokens": ?(\d+)', answer) for answer in answers]
+
+
+def normalize_transcript(text, port):
+    text = text.replace(str(port), "PORT")
     text = re.sub(r"\d+\.\d+(?= s\b| ms\b| tok/s)|\d+(?= tok/s)", "N", text)
     text = re.sub(r"(chatcmpl-|cmpl-|resp_|msg_|rs_|call_)[0-9a-f]+", r"\1ID", text)
     text = re.sub(r'(created(_at)?": ?)\d+', r"\1T", text)
-    return text, [re.findall(r'"(?:completion|output)_tokens": ?(\d+)', answer) for answer in answers]
+    return text
 
 
 def the_same_answers_metrics_and_log_with_and_without(root, writer):
