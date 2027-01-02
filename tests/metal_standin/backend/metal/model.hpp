@@ -111,7 +111,10 @@ class Model {
       write(pos0 + i, ids[i]);
       if (i + 1 == within_) slots_[cur_].snaps[size_t(within_k_)] = {pos0 + i + 1, int(ids[i]), 0};
     }
-    if (holds(cur_, pos0 + T, kSlow)) std::this_thread::sleep_for(std::chrono::seconds(1));
+    if (holds(cur_, pos0 + T, kSlow)) {
+      std::fprintf(stderr, "stand-in: slow forward\n");
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
     for (const PictureSpan& s : slots_[cur_].pictures)
       if (s.start < pos0 + T && s.end() > pos0) rows(s);  // none given: std::bad_function_call
     right(pos0 + T);
@@ -121,7 +124,7 @@ class Model {
   }
   void prefill(const uint32_t* ids, int P) {
     if (!slots_[cur_].pictures.empty()) throw std::logic_error("stand-in: a prompt with pictures read layer by layer");
-    forward(ids, P, 0, false);
+    for (int pos = 0; pos < P; pos += chunk_) forward(ids + pos, std::min(chunk_, P - pos), pos, false);
   }
   const float* logits() const { return logits_.data(); }
 

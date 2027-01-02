@@ -66,3 +66,6 @@ set_tests_properties(metal_ports PROPERTIES TIMEOUT 300)
 add_test(NAME metal_pictures_standin COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_pictures_test.py
          $<TARGET_FILE:ragon-metal-serve-standin>)
 set_tests_properties(metal_pictures_standin PROPERTIES TIMEOUT 300)
+
+add_test(NAME metal_parity COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/metal_parity_test.py
+         $<TARGET_FILE:ragon-metal-serve-standin>)
