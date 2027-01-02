@@ -72,7 +72,36 @@ def invalid_spec_blocks(root):
         assert proc.returncode == 2 and "--spec-block" in output and "listening on" not in output, output
 
 
-CASES = [abandoned_prefill, resident_prompts, equal_prompts_overlap, invalid_spec_blocks]
+def scheduler_metrics(root):
+    def metrics(server):
+        answer = server.ask("/metrics", method="GET")
+        assert status(answer) == 200
+        values = {line.split("{", 1)[0]: int(line.rsplit(" ", 1)[1])
+                  for line in answer.splitlines() if line.startswith("sglang:")}
+        return tuple(values["sglang:" + name] for name in
+                     ("generation_tokens_total", "num_running_reqs", "num_queue_reqs", "max_total_num_tokens"))
+
+    with run(root) as server, ThreadPoolExecutor(2) as pool:
+        assert metrics(server) == (0, 0, 0, 256)
+        first = pool.submit(reply, server, SLOW)
+        end = time.monotonic() + 5
+        while "stand-in: slow forward" not in server.log.read_text():
+            assert time.monotonic() < end
+            time.sleep(0.01)
+        second = pool.submit(reply, server, "x", max_tokens=1)
+        while True:
+            tokens, active, queued, capacity = metrics(server)
+            if (active, queued) == (1, 1):
+                break
+            assert not second.done() and time.monotonic() < end, (active, queued)
+        while metrics(server)[0] == 0:
+            assert not first.done() and time.monotonic() < end, "no token progress during decode"
+        assert first.result()["choices"][0]["text"] == "OK"
+        assert second.result()["choices"][0]["text"] == "O"
+        assert metrics(server) == (4, 0, 0, 256)  # O, K, EOS, then one length-limited token
+
+
+CASES = [abandoned_prefill, resident_prompts, equal_prompts_overlap, invalid_spec_blocks, scheduler_metrics]
 
 
 if __name__ == "__main__":
