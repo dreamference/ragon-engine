@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the Metal HTTP server with a generated tokenizer and its stand-in model."""
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -53,6 +54,49 @@ def resident_prompts(root):
         hits = [reply(server, prompt)["usage"]["prompt_tokens_details"]["cached_tokens"]
                 for prompt in reversed(prompts)]
         assert hits == [3000] * 4, hits
+
+
+def abandoned_turn_keeps_the_conversation(root):
+    """A client that leaves while its next turn is read costs that turn alone, as on the CUDA server."""
+    with run(root, "--chunk", "256", "--max-context", "4096") as server:
+        turn = "p" * 2000
+        reply(server, turn)
+        with server.open(COMPLETIONS, completion(turn + SLOW + "a" * 1000, stream=True)):
+            end = time.monotonic() + 5
+            while "stand-in: slow forward" not in server.log.read_text():
+                assert time.monotonic() < end, "the next turn never started"
+                time.sleep(0.01)
+        left = turn + SLOW + "a" * 1000
+        usage = reply(server, left + "again")["usage"]  # an error here: the slot claims rows that were not read
+        assert usage["prompt_tokens_details"]["cached_tokens"] >= 2000, usage
+
+
+def earlier_prompt_keeps_the_longer_turn(root):
+    """The first prompt of a longer conversation, sent again with every slot full, leaves that conversation whole."""
+    with run(root, "--sessions", "2", "--max-context", "8192") as server:
+        longer = "a" * 3000 + "OK" + "z" * 3000
+        for prompt in ("b" * 3000, "a" * 3000, longer, "a" * 3000):
+            reply(server, prompt)
+        usage = reply(server, longer + "next")["usage"]
+        assert usage["prompt_tokens_details"]["cached_tokens"] >= 6000, usage
+
+
+def replay_beside_its_busy_slot(root):
+    """With every slot full, a replay of the prompt that a slot is answering runs in the other one."""
+    prompt = SLOW + "\x03"
+    with run(root, "--sessions", "2") as server, ThreadPoolExecutor(1) as pool:
+        reply(server, "k" * 100)
+        reply(server, prompt, max_tokens=1)
+        seen = server.log.read_text().count("stand-in: slow forward")
+        first = pool.submit(reply, server, prompt, max_tokens=8)
+        end = time.monotonic() + 5
+        while server.log.read_text().count("stand-in: slow forward") == seen:
+            assert time.monotonic() < end, "the first answer never started"
+            time.sleep(0.01)
+        assert reply(server, prompt, max_tokens=8)["choices"][0]["text"] == "OK123456"
+        assert first.result()["choices"][0]["text"] == "OK123456"
+        slots = re.findall(r"finish length \| slot (\d+)", server.log.read_text())[-2:]
+        assert len(set(slots)) == 2, f"both answers ran in slot {slots}"
 
 
 def equal_prompts_overlap(root):
@@ -174,8 +218,9 @@ def entry_mac_reserve(root):
             proc.wait(timeout=10)
 
 
-CASES = [abandoned_prefill, resident_prompts, equal_prompts_overlap, invalid_spec_blocks, scheduler_metrics,
-         speculation_counters, entry_mac_reserve]
+CASES = [abandoned_prefill, abandoned_turn_keeps_the_conversation, resident_prompts,
+         earlier_prompt_keeps_the_longer_turn, replay_beside_its_busy_slot, equal_prompts_overlap, invalid_spec_blocks,
+         scheduler_metrics, speculation_counters, entry_mac_reserve]
 
 
 if __name__ == "__main__":
