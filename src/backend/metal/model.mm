@@ -1576,7 +1576,7 @@ void Model::greedy_wait(int k) {
   q_->wait_for(gcb_.at(size_t(k)));
 }
 
-void Model::prefill(const uint32_t* ids, int P) {
+bool Model::prefill(const uint32_t* ids, int P, const std::atomic<bool>* cancelled) {
   if (!pictures_.empty()) fail("prefill: a prompt with pictures is read by forward()");
   // Chunks of C_ rows; the last one takes the rest up to Ct_ rows when the rows past C_ are at least fold_min: a tail
   // that long runs the matmul, chunked-GDN and flash-attention paths as a chunk of its own would, row for row, so the
@@ -1601,9 +1601,13 @@ void Model::prefill(const uint32_t* ids, int P) {
   // stages the half weights the slice needs (a 2063-token prompt 0.39 s faster on an M5 Pro; the output moves).
   const bool ane_one = nc == 1 && ane_ne_ > 0 && 3 * cs[1] >= 2 * C_ && cs[1] <= C_;
   if (!layer_major_ || (nc == 1 && !ane_one) || wdq_.empty()) {
-    for (int c = 0; c < nc; ++c) forward(ids + cs[size_t(c)], cs[size_t(c) + 1] - cs[size_t(c)], cs[size_t(c)], false);
+    for (int c = 0; c < nc; ++c) {
+      if (cancelled && cancelled->load()) return false;
+      forward(ids + cs[size_t(c)], cs[size_t(c) + 1] - cs[size_t(c)], cs[size_t(c)], false);
+    }
+    if (cancelled && cancelled->load()) return false;
     if (tail) forward(ids + Pm, P - Pm, Pm, false);
-    return;
+    return true;
   }
   if (P > max_ctx_) fail("prefill: context exceeds max_ctx");
   sh_observe(ids, Pm, 0);  // the layer-major path does not go through forward()
@@ -1624,6 +1628,10 @@ void Model::prefill(const uint32_t* ids, int P) {
     const size_t r0 = size_t(cs[size_t(c0)]);  // the window's first row
     for (int c = c0; c < c1; ++c) {  // ids_ holds one chunk: embed and sync chunk by chunk
       const int T = cs[size_t(c) + 1] - cs[size_t(c)];
+      if (cancelled && cancelled->load()) {
+        h_ = h0;
+        return false;
+      }
       std::memcpy(ids_.host<uint32_t>(), ids + cs[size_t(c)], size_t(T) * 4);
       id<MTLComputeCommandEncoder> e = q_->encoder();
       [e setComputePipelineState:q_->pipe("embed_bf16")];
@@ -1646,6 +1654,12 @@ void Model::prefill(const uint32_t* ids, int P) {
         }
       pm_sync(e, 0);
       for (int c = c0; c < c1; ++c) {
+        if (cancelled && cancelled->load()) {
+          q_->sync();
+          for (Lin* l : lins(L)) l->dq_ready = false;
+          h_ = h0;
+          return false;
+        }
         h_ = hall_.at((size_t(cs[size_t(c)]) - r0) * row);
         layer(i, cs[size_t(c) + 1] - cs[size_t(c)], cs[size_t(c)], nullptr);
       }
@@ -1655,16 +1669,18 @@ void Model::prefill(const uint32_t* ids, int P) {
   }
   c0 -= win;  // the last window: it holds row P - 1
   h_ = h0;
+  if (cancelled && cancelled->load()) return false;
   if (has_draft()) draft_materialize(cap_hi_ - cap_lo_, cap_lo_);
   if (tail) {
     q_->sync();
     forward(ids + Pm, P - Pm, Pm, false);
-    return;
+    return true;
   }
   norm(hall_.at((size_t(P - 1) - size_t(cs[size_t(c0)])) * row), final_norm_, View{}, xn_, 1, hidden_, 1, hidden_, 0, hidden_, 0, 0);
   gemv(head_, xn_, logits_, 1, hidden_, V_, false);
   const double th = q_->sync();
   if (prof_) prof[3] += th;
+  return true;
 }
 
 

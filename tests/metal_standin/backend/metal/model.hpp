@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -122,9 +123,13 @@ class Model {
     at() = {pos0 + T, int(ids[T - 1]), 0};
     pick();
   }
-  void prefill(const uint32_t* ids, int P) {
+  bool prefill(const uint32_t* ids, int P, const std::atomic<bool>* cancelled = nullptr) {
     if (!slots_[cur_].pictures.empty()) throw std::logic_error("stand-in: a prompt with pictures read layer by layer");
-    for (int pos = 0; pos < P; pos += chunk_) forward(ids + pos, std::min(chunk_, P - pos), pos, false);
+    for (int pos = 0; pos < P; pos += chunk_) {
+      if (cancelled && cancelled->load()) return false;
+      forward(ids + pos, std::min(chunk_, P - pos), pos, false);
+    }
+    return true;
   }
   const float* logits() const { return logits_.data(); }
 

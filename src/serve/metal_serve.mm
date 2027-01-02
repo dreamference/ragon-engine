@@ -594,14 +594,18 @@ class Engine {
     m_.pictures(std::move(pictures));
     if (!reuse) m_.reset();
     if (reuse || pictured) {
-      feed(ids.data(), int(reuse), P, pre.read_to, mid, j.picture_rows);
+      feed(ids.data(), int(reuse), P, pre.read_to, *j.cancelled, mid, j.picture_rows);
     } else {
-      m_.prefill(ids.data(), mid);
-      pre.read_to = mid;
-      if (mid < P) {
+      if (m_.prefill(ids.data(), mid, j.cancelled.get())) pre.read_to = mid;
+      if (mid < P && !j.cancelled->load()) {
         save_snap(mid, reopen_);
-        feed(ids.data(), mid, P, pre.read_to);
+        feed(ids.data(), mid, P, pre.read_to, *j.cancelled);
       }
+    }
+    if (j.cancelled->load()) {
+      log_cache_break(watch_.failed(pre.look, j.prompt, pre.read_to));
+      forget(ts, 0, false);
+      return;
     }
     log_cache_break(watch_.read(pre.look, j.prompt));
     fed_ = ids;
@@ -877,9 +881,10 @@ class Engine {
   // fork's short instruction runs to its first token at once), but never inside a picture: the other request's would take
   // the tower's one buffer, and this one be read again for every chunk of it.
   // read_to follows the forwards that finished.
-  void feed(const uint32_t* ids, int from, int to, int& read_to, int at = 0, const Model::PictureRows& rows = nullptr) {
+  void feed(const uint32_t* ids, int from, int to, int& read_to, const std::atomic<bool>& cancelled,
+            int at = 0, const Model::PictureRows& rows = nullptr) {
     const int me = cs_;
-    for (int s = from; s < to;) {
+    for (int s = from; s < to && !cancelled.load();) {
       const int n = std::min(chunk_, to - s);
       if (at == s) save_snap(at, reopen_ && s > from);  // after a forward: its last row's logits are at's
       if (at > s && at < s + n)  // inside a forward: no logits row at at

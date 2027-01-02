@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -135,8 +136,9 @@ class Model {
                const PictureRows& rows = nullptr);
   // A new sequence's whole prompt (P tokens from position 0) in chunk-sized pieces, layer by layer: each layer's
   // weights are dequantized once for all chunks. Same kernels on the same inputs as forward() chunk by chunk, so
-  // the same results; RAGON_METAL_LAYER_MAJOR=0 runs the chunk loop instead. Leaves the last row's logits.
-  void prefill(const uint32_t* ids, int P);
+  // the same results; RAGON_METAL_LAYER_MAJOR=0 runs the chunk loop instead. Leaves the last row's logits on success. A cancellation
+  // returns false at a chunk boundary; the caller must discard the unfinished slot.
+  bool prefill(const uint32_t* ids, int P, const std::atomic<bool>* cancelled = nullptr);
   // Greedy decode without a CPU round trip a token: greedy_begin(id0, banned, n) puts the first id on the device;
   // each greedy_step(pos) encodes one token, picks the next id on the GPU (the largest logit outside banned, ties to
   // the lower id) into the device's id slot and commits without waiting, so the next step is encoded while this one
