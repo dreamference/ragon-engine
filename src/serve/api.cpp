@@ -641,7 +641,7 @@ OutputParser::Delta OutputParser::finish(std::string& why) {
 
 void OutputParser::FenceTracker::after_call() {
   *this = FenceTracker{};
-  indent_ = false;
+  indent_ = start_ = false;
   adjacent_ = true;
 }
 
@@ -652,6 +652,8 @@ void OutputParser::FenceTracker::feed(const std::string& text) {
       end_line();
       continue;
     }
+    if (start_ && c == kThinkEnd[think_end_]) think_end_ = (think_end_ + 1) % kThinkEnd.size();
+    else if (think_end_ || (c != ' ' && c != '\t')) start_ = false;
     if (indent_ && (c == ' ' || c == '\t')) continue;
     if (indent_) {
       indent_ = false;
@@ -684,7 +686,8 @@ void OutputParser::FenceTracker::end_line() {
       open_ = false;
     }
   }
-  indent_ = true;
+  indent_ = start_ = true;
+  think_end_ = 0;
   run_char_ = 0;
   run_len_ = 0;
   in_run_ = tail_ = info_backtick_ = false;

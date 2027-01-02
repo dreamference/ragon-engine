@@ -1043,6 +1043,11 @@ static void test_quoted_call_in_a_sentence_stays_text() {
     check(before + "<tool_call><function=ping></function></tool_call>\nSee `b`.", before + "\nSee `b`.", 1);
   }
   check(call + loose, "", 2);
+  check("Look.\n</think>" + call, "Look.\n</think>", 1);  // StrayThinkEnd sends the tag on before a call
+  const std::string fenced = "```\n</think>```\n" + call + "\n```";  // the tag is code there, and closes no fence
+  check(fenced, fenced, 0);
+  check("Look.\n</think>```\n" + call, "Look.\n</think>```\n", 1);  // nor opens one
+  check("Look.\n</thin" + call, "Look.\n</thin" + call, 0);
   check(call + " \t" + loose + "\nDone.", " \t\nDone.", 2);  // a blank between two calls is no prose
   check("Run it.\n \t<tool_call><function=ping></function>", "Run it.\n \t", 1);
 }
