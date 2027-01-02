@@ -134,13 +134,22 @@ def start_fails(root, *flags, code=3, env={}, common=FLAGS):
     return log
 
 
+def capabilities(server, images):
+    original = server.request("/model_info")
+    alias = server.request("/get_model_info")
+    assert original == alias, (original, alias)
+    code, info = original
+    assert code == 200 and info.get("is_generation") is True, original
+    assert info.get("has_image_understanding") is images, info
+
+
 def off_reads_no_tower_and_answers_as_before(root):
     """The checkpoint's tower is broken, which nobody sees; the same checkpoint does not start with pictures on."""
     bad = "model.visual.blocks.26.mlp.linear_fc2.bias"
     write_tower(root, **{bad: None})
     for flags in ([], ["--vision", "off"]):
         with running_server(root, *FLAGS, *flags, env=ENV, metal=True) as server:
-            assert "has_image_understanding" not in server.request("/model_info")[1], server.request("/model_info")
+            capabilities(server, False)
             assert "metal serve: pictures off" in server.log() and "GB)" in server.log() and "pictures 2" not in server.log(), server.log()
             look = chat(words("look"), part(RED))
             for path, body in (("/v1/chat/completions", look), ("/v1/chat/completions", {**look, "stream": True}), ("/tokenize", look),
@@ -234,7 +243,7 @@ def a_restart_gives_a_picture_another_id(root):
 
 
 def every_route_reads_pictures(server):
-    assert server.request("/model_info")[1].get("has_image_understanding") is True, server.request("/model_info")
+    capabilities(server, True)
     log = server.log()
     assert re.search(r"memory plan .*pictures 2\.9 GB", log) and log.index("pictures on") < log.index("listening on"), log
     assert "memory not locked" not in log, log  # the tower reads the text model's files too; only some Macs refuse to start then
