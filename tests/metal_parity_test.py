@@ -101,7 +101,32 @@ def scheduler_metrics(root):
         assert metrics(server) == (4, 0, 0, 256)  # O, K, EOS, then one length-limited token
 
 
-CASES = [abandoned_prefill, resident_prompts, equal_prompts_overlap, invalid_spec_blocks, scheduler_metrics]
+def speculation_counters(root):
+    def stats(server):
+        answer = server.ask("/spec_stats", method="GET")
+        assert status(answer) == 200, answer
+        return json.loads(answer.split("\r\n\r\n", 1)[1])
+
+    draft = root / "draft"
+    (draft / "sparse-head").mkdir(parents=True)
+    for flags in ([], ["--draft", str(draft), "--spec-block", "2"]):
+        with run(root, *flags) as server:
+            before = stats(server)
+            assert before["steps"] == before["drafted"] == before["accepted"] == 0
+            assert before["accept_histogram"] == [0] * 33
+            assert reply(server, "\x03", max_tokens=8)["choices"][0]["text"] == "OK123456"
+            after = stats(server)
+            steps = 4 if flags else 0  # one anchor, then pairs of verified tokens
+            assert (after["steps"], after["drafted"], after["accepted"]) == (steps, steps, steps), after
+            assert sum(after["accept_histogram"]) == after["accept_histogram"][1] == steps
+            assert after["ride_steps"] == after["batched_steps"] == after["lookup_accepted"] == 0
+            assert after["plain_rows"] == {"sampling": 0, "fanout": 0, "guard_off": 0}
+            assert all(after[k] >= 0 for k in ("draft_seconds", "verify_seconds", "commit_seconds"))
+            assert after["shadow_steps"] == [0] * 5
+
+
+CASES = [abandoned_prefill, resident_prompts, equal_prompts_overlap, invalid_spec_blocks, scheduler_metrics,
+         speculation_counters]
 
 
 if __name__ == "__main__":
