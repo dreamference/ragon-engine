@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from metal_request_span_test import COMPLETIONS, SLOW, completion, run, status, write_checkpoint
@@ -43,7 +44,20 @@ def resident_prompts(root):
         assert hits == [3000] * 4, hits
 
 
-CASES = [abandoned_prefill, resident_prompts]
+def equal_prompts_overlap(root):
+    prompt = SLOW + "\x03"
+    with run(root, "--sessions", "2") as server, ThreadPoolExecutor(1) as pool:
+        first = pool.submit(reply, server, prompt, max_tokens=8)
+        end = time.monotonic() + 5
+        while "stand-in: slow forward" not in server.log.read_text():
+            assert time.monotonic() < end, "first prompt never started"
+            time.sleep(0.01)
+        assert reply(server, prompt, max_tokens=1)["choices"][0]["text"] == "O"
+        assert not first.done(), "second request waited for the whole first answer"
+        assert first.result()["choices"][0]["text"] == "OK123456"
+
+
+CASES = [abandoned_prefill, resident_prompts, equal_prompts_overlap]
 
 
 if __name__ == "__main__":
