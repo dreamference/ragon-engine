@@ -2638,61 +2638,71 @@ void test_messages_honest_large() {
 // A peer that reads again after its socket was full keeps the connection. While it was full up to 8 of its PINGs each get
 // their answer; of more the first 7 and the newest do. The link's own PINGs wait by the same rule.
 void test_times_while_full() {
-  Model m;
-  OwnKey k0 = random_key(), k1 = random_key();
-  LinkConfig c1 = config(m, 1, true, k1, {k0.pub}), c0 = config(m, 0, false, k0, {k1.pub});
-  c1.ping_every = Ms(20);
-  c1.dead_after = Ms(20000);
-  Link l1(c1);
-  c0.port = l1.port();
-  RawPeer p(c0, false);
-  expect(p.up() && l1.wait_up(Ms(3000)), "full socket: connected");
-  if (!p.up()) return;
-  const auto sent = [&] { return l1.stats().frames_sent; };
-  const auto now = [] { return uint64_t(std::chrono::nanoseconds(Clock::now().time_since_epoch()).count()); };
-  uint32_t session = 0;
   for (const uint64_t pings : {5, 8, 100}) {
     const std::string name = "full socket, " + std::to_string(pings) + " PINGs: ";
-    // Each session's window is the peer's, and nothing is credited back: new sessions until TLS takes no more.
-    Header h;
-    h.kind = Kind::Error;
-    for (int i = 0; i < 16; ++i) {
-      h.session = ++session;
-      expect(l1.send(p.epoch, h, std::vector<uint8_t>(4u << 20), Ms(0)) == Code::kNone, name + "4 MiB are queued");
-    }
-    uint64_t at = sent(), full = now();  // full: since when nothing goes out
-    for (auto t = Clock::now(); since_ms(t) < 300; std::this_thread::sleep_for(Ms(1)))
-      if (sent() != at) at = sent(), full = now(), t = Clock::now();
-    const uint64_t got = l1.stats().frames_received;
+    Model m;
+    OwnKey k0 = random_key(), k1 = random_key();
+    LinkConfig c1 = config(m, 1, true, k1, {k0.pub}), c0 = config(m, 0, false, k0, {k1.pub});
+    c1.ping_every = Ms(0);  // one own PING per I/O turn, even when no write can advance
+    std::atomic<bool> release{false};
+    std::atomic<unsigned> retries{0};
+    Link l1(c1, [&](SSL* ssl, const void* bytes, int size) {
+      Header frame;
+      if (release || size < int(kHeaderBytes) || !decode(static_cast<const uint8_t*>(bytes), &frame) ||
+          frame.kind != Kind::Error || frame.session != 1) return SSL_write(ssl, bytes, size);
+      // The socket BIO refuses this marker until the reader releases it. Reads and the link's timers still run.
+      BIO* bio = SSL_get_wbio(ssl);
+      auto previous = BIO_get_callback_ex(bio);
+      BIO_set_callback_ex(bio, [](BIO* b, int op, const char*, size_t, int, long, int ret, size_t*) -> long {
+        if (op != BIO_CB_WRITE) return ret;
+        BIO_set_retry_write(b);
+        return -1;
+      });
+      const int n = SSL_write(ssl, bytes, size);
+      BIO_set_callback_ex(bio, previous);
+      if (SSL_get_error(ssl, n) == SSL_ERROR_WANT_WRITE) ++retries;
+      return n;
+    });
+    c0.port = l1.port();
+    RawPeer peer(c0, false);
+    expect(peer.up() && l1.wait_up(Ms(3000)), name + "connected");
+    if (!peer.up()) return;
+    Header marker;
+    marker.kind = Kind::Error;
+    marker.session = 1;
+    expect(l1.send(peer.epoch, marker, {}, Ms(0)) == Code::kNone, name + "first marker queued");
+    for (auto t = Clock::now(); retries < 12 && since_ms(t) < 3000;) std::this_thread::yield();
+    expect(retries >= 12, name + "writer retried the same marker for twelve turns");
+    const auto received = l1.stats().frames_received;
     Header ping;
     ping.kind = Kind::Ping;
     for (uint64_t i = 1; i <= pings; ++i) {
-      ping.step = session * 1000 + i;
-      p.put(ping, {});
+      ping.step = i;
+      expect(peer.put(ping, {}), name + "PING sent");
     }
-    for (const auto t = Clock::now(); l1.stats().frames_received < got + pings && since_ms(t) < 3000;)
+    for (auto t = Clock::now(); l1.stats().frames_received < received + pings && since_ms(t) < 3000;)
       std::this_thread::sleep_for(Ms(1));
-    std::this_thread::sleep_for(Ms(300));  // with the 300 ms above 30 of the link's own
-    expect(l1.stats().frames_received == got + pings && sent() == at, name + "all taken while nothing went out");
-    const uint64_t reads = now();
-    std::vector<uint64_t> answered, want;
-    for (uint64_t i = 1; i <= std::min<uint64_t>(pings, 8); ++i) want.push_back(session * 1000 + i);
-    want.back() = session * 1000 + pings;
+    expect(l1.stats().frames_received == received + pings, name + "all PINGs received behind the marker");
+    marker.session = 2;
+    expect(l1.send(peer.epoch, marker, {}, Ms(0)) == Code::kNone, name + "last marker queued");
+    release = true;
+    bool first = false, last = false;
     size_t own = 0;
-    std::vector<uint8_t> b;
-    // The link's ERRORs are read to the last byte, so the next round starts with an empty socket.
-    for (uint32_t ends = 0; (ends < 16 || answered.empty() || answered.back() != want.back()) && p.get(&h, &b);) {
-      if (h.kind == Kind::Pong) answered.push_back(h.step);
-      if (h.kind == Kind::Error && !(h.flags & flag::kMore)) ++ends;
-      if (h.kind == Kind::Ping && h.step > full && h.step < reads) ++own;
+    std::vector<uint64_t> answered, want;
+    Header h;
+    std::vector<uint8_t> payload;
+    for (auto t = Clock::now(); !last && since_ms(t) < 3000 && peer.get(&h, &payload);) {
+      if (h.kind == Kind::Error && h.session == 1) first = true;
+      if (h.kind == Kind::Error && h.session == 2) last = true;
+      if (first && h.kind == Kind::Pong) answered.push_back(h.step);
+      if (first && h.kind == Kind::Ping) ++own;
     }
-    std::string list;
-    for (uint64_t a : answered) list += " " + std::to_string(a % 1000);
-    expect(answered == want, name + "answered:" + list.substr(0, 200));
-    // The first ones stay, so the time that the socket was full shows; the last place may be a PING's made since.
-    expect(own >= 2 && own <= 8, name + std::to_string(own) + " of the link's own PINGs waited");
-    std::printf("  %llu PINGs: %zu answered, %zu own waited\n", (unsigned long long)pings, answered.size(), own);
-    expect(l1.epoch() == p.epoch && l1.stats().connections == 1, name + "the connection lives (" + l1.stats().last_failure + ")");
+    for (uint64_t i = 1; i <= std::min<uint64_t>(pings, 8); ++i) want.push_back(i);
+    want.back() = pings;
+    expect(first && last, name + "both markers delivered");
+    expect(answered == want, name + "first replies and latest reply delivered in order");
+    expect(own == 8, name + std::to_string(own) + " own PINGs delivered between markers");
+    expect(l1.epoch() == peer.epoch && l1.stats().connections == 1, name + "connection stayed up");
   }
 }
 
