@@ -522,6 +522,9 @@ class Engine {
         if (!busy_[s] && sl_[s].fed.empty() &&
             std::all_of(sl_[s].snap_pos.begin(), sl_[s].snap_pos.end(), [](int p) { return p < 0; }))
           ts = int(s);
+      // A full-prompt replay can restore its own idle slot when the pool is full.
+      // A busy source still forks and a shorter branch still preserves the source's longer history.
+      if (ts < 0 && !drive && bs >= 0 && bk >= 0 && reuse == ids.size() && !busy_[size_t(bs)]) ts = bs;
       if (ts < 0)
         for (size_t s = 0; s < sl_.size(); ++s)
           if (!busy_[s] && (ts < 0 || sl_[s].used < sl_[size_t(ts)].used)) ts = int(s);
