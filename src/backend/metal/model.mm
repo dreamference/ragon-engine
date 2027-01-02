@@ -2483,6 +2483,8 @@ int Model::speculate(uint32_t anchor, int pos, int B, const std::vector<int>& ba
   spec_s[2] += std::chrono::duration<double>(t3 - t2).count();
   ++spec_steps;
   spec_tokens += n;
+  last_verify_rows = T;
+  if (fix) lookup_accepted += a;
   return n;
 }
 

@@ -105,6 +105,7 @@
 #include "serve/session_store.hpp"
 #include "serve/host_memory.hpp"
 #include "serve/switches.hpp"
+#include "serve/spec_stats.hpp"
 #include "serve/thinking_budget.hpp"
 #include "tokenizer/tokenizer.hpp"
 #ifdef RAGON_HAS_GRAMMAR
@@ -410,6 +411,19 @@ class Engine {
     std::lock_guard<std::mutex> l(mu_);
     return {running_, long(q_.size())};
   }
+  json spec_stats() {
+    std::lock_guard<std::mutex> l(stats_mu_);
+    json j = spec_counters(spec_stats_);
+    if (spec_block_ > 0) {
+      const auto& s = spec_stats_;
+      j["drafters"]["general"] = {{"requests", draft_requests_}, {"steps", s.steps}, {"drafted", s.drafted},
+                                  {"accepted", s.accepted}, {"draft_seconds", s.draft_seconds},
+                                  {"verify_seconds", s.verify_seconds}, {"commit_seconds", s.commit_seconds}};
+      j["drafter_changes"] = {{"count", 0}, {"prefill_tokens", 0}, {"prefill_seconds", 0}};
+      j["drafter_chosen"] = {{"declared", 0}, {"inferred", 0}, {"default", draft_requests_}};
+    }
+    return j;
+  }
   void submit(std::shared_ptr<Job> j) {
     {
       std::lock_guard<std::mutex> l(mu_);
@@ -419,6 +433,25 @@ class Engine {
   }
 
  private:
+  void count_verify(int accepted, double commit_s) {
+    std::lock_guard<std::mutex> l(stats_mu_);
+    auto& s = spec_stats_;
+    ++s.steps;
+    s.drafted += m_.last_verify_rows - 1;
+    s.accepted += accepted;
+    ++s.accept_hist[size_t(accepted)];
+    s.lookup_steps = m_.lookup_steps;
+    s.lookup_accepted = m_.lookup_accepted;
+    s.tree_steps = m_.tree_steps;
+    s.tree_branch_steps = m_.tree_side;
+    for (int i = 1; i <= accepted; ++i) s.tree_off_chain += m_.spec_row(i) != i;
+    s.sparse_steps = m_.sh_sparse_steps;
+    s.sparse_fallbacks = m_.sh_fallbacks;
+    s.draft_seconds = m_.spec_s[0];
+    s.verify_seconds = m_.spec_s[1];
+    commit_seconds_ += commit_s;
+    s.commit_seconds = m_.spec_s[2] + commit_seconds_;
+  }
   void loop() {
     for (;;) {
       std::shared_ptr<Job> j;
@@ -782,7 +815,9 @@ class Engine {
             break;
           }
         }
+        const double commit_start = now_s();
         m_.spec_commit(k);
+        count_verify(n - 1, now_s() - commit_start);
         ++spec_steps;
         spec_tokens += k;
         fed_.push_back(anchor);
@@ -859,6 +894,11 @@ class Engine {
       }
     }
     const double decode_s = now_s() - td;
+    if (spec_block_ > 0) {
+      std::lock_guard<std::mutex> l(stats_mu_);
+      if (!spec) spec_stats_.plain_sampling += steps;
+      if (finish != "cancelled") ++draft_requests_;
+    }
     if (finish == "cancelled") {
       std::fprintf(stderr, "[%s] cancelled after %d tokens\n", j.route.c_str(), produced);
       return;
@@ -1088,6 +1128,10 @@ class Engine {
   std::deque<std::shared_ptr<Job>> q_;
   long running_ = 0;  // protected with the queue by mu_
   std::atomic<long> generation_tokens_{0}, evictions_{0};
+  std::mutex stats_mu_;
+  ragon::SpecStats spec_stats_;
+  long draft_requests_ = 0;
+  double commit_seconds_ = 0;  // deferred commits, outside Model::speculate's timers
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1610,6 +1654,10 @@ void answer(Server& S, int fd, const HttpRequest& hr, int refused, const std::sh
     json m = {{"id", S.model_name}, {"object", "model"}, {"created", S.started}, {"owned_by", "ragon-engine"},
               {"root", S.model_name}, {"max_model_len", max_ctx}};
     write_all(fd, json_response(200, {{"object", "list"}, {"data", json::array({m})}}));
+    return;
+  }
+  if (hr.method == "GET" && hr.path == "/spec_stats") {
+    write_all(fd, json_response(200, S.engine->spec_stats()));
     return;
   }
   if (hr.method == "GET" && hr.path == "/metrics") {

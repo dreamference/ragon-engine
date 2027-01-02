@@ -195,6 +195,9 @@ class Model {
   void spec_drop() { block_.clear(); }
   void mem_log(const char*) const {}
   void draft_load(const std::string&) { has_draft_ = true; }
+  long lookup_steps = 0, lookup_accepted = 0, tree_steps = 0, tree_side = 0, sh_sparse_steps = 0, sh_fallbacks = 0;
+  double spec_s[3] = {};
+  int last_verify_rows = 0;
   int draft_block() const { return kBlock; }
   void sparse_head_load(const std::string&) {}
   // The server calls none of these four: it runs with RAGON_METAL_SERVE_HOST_LOOP=1.
@@ -218,6 +221,7 @@ class Model {
       logits_[size_t(r) * size_t(kVocab) + size_t(id)] = 1.f;
       out[r] = last = uint32_t(id);
     }
+    last_verify_rows = B;
     return B;
   }
   void spec_commit(int k) {

@@ -263,6 +263,8 @@ class Model {
   static SlotShape plan_shape(const std::string& dir, const std::string& draft_dir, int chunk);
   double spec_s[3] = {0, 0, 0};  // host seconds in the draft, the verify and the accept (commit encoding included)
   long spec_steps = 0, spec_tokens = 0;
+  int last_verify_rows = 0;  // includes the anchor and any extra tree rows
+  long lookup_accepted = 0;
   // RAGON_METAL_PROF=1: sync after each block and add its GPU seconds to prof[0..3] = attention, GDN, MLP, head;
   // prof[4] = the GDN recurrence alone (part of prof[1]).
   double prof[5] = {0, 0, 0, 0, 0};

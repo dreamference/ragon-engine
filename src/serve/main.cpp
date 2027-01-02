@@ -191,6 +191,7 @@
 #include "serve/request_span.hpp"
 #include "serve/serve_held.hpp"
 #include "serve/step_trace.hpp"
+#include "serve/spec_stats.hpp"
 #include "serve/stop_ban.hpp"
 #include "serve/switches.hpp"
 #include "serve/thinking_budget.hpp"
@@ -259,24 +260,7 @@ struct Metrics {
 
   json spec_json() {
     std::lock_guard<std::mutex> l(mu);
-    json j = {{"steps", spec.steps}, {"drafted", spec.drafted}, {"accepted", spec.accepted},
-              {"accept_histogram", spec.accept_hist}, {"draft_seconds", spec.draft_seconds},
-              {"verify_seconds", spec.verify_seconds}, {"commit_seconds", spec.commit_seconds},
-              {"lookup_steps", spec.lookup_steps}, {"lookup_accepted", spec.lookup_accepted},
-              {"batched_steps", spec.batched_steps}, {"fanout_steps", spec.fanout_steps}, {"tree_steps", spec.tree_steps},
-              {"tree_branch_steps", spec.tree_branch_steps}, {"tree_off_chain", spec.tree_off_chain},
-              {"sparse_steps", spec.sparse_steps}, {"sparse_fallbacks", spec.sparse_fallbacks},
-              {"drafter_off_steps", spec.drafter_off_steps}, {"drafter_switches", spec.drafter_switches},
-              {"ride_steps", spec.ride_steps},
-              {"plain_rows", {{"sampling", spec.plain_sampling}, {"guard_off", spec.drafter_off_steps},
-                              {"fanout", spec.plain_fanout}}},
-              {"shadow_total_steps", spec.shadow_total_steps}, {"shadow_dflash_all", spec.shadow_dflash_all},
-              {"shadow_best", spec.shadow_best}};
-    for (int b = 0; b < 5; ++b) {
-      j["shadow_steps"].push_back(spec.shadow_steps[b]);
-      j["shadow_lookup"].push_back(spec.shadow_lookup[b]);
-      j["shadow_dflash"].push_back(spec.shadow_dflash[b]);
-    }
+    json j = spec_counters(spec);
     if (!by_drafter.empty()) {
       json per = json::object();
       for (const auto& [id, c] : by_drafter)
