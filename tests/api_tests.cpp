@@ -996,7 +996,55 @@ static void test_late_reminders_line() {
          "late instructions: moved to the leading system message (--late-reminders off, the default)");
 }
 
+static void test_quoted_call_in_a_sentence_stays_text() {
+  const json tools = json::array({{{"name", "ping"}}});
+  const std::string call = "<tool_call><function=ping></function></tool_call>";
+  const std::string loose = "<tool_call><parameter=ping></function></tool_call>";
+  auto check = [&](const std::string& answer, const std::string& expected_text, int expected_calls) {
+    for (bool stream : {false, true}) {
+      auto read = [&](const std::vector<std::string>& chunks) {
+        OutputParser p(false, tools, stream);
+        std::string text, why = "stop";
+        int calls = 0;
+        auto collect = [&](const OutputParser::Delta& delta) {
+          text += delta.content;
+          for (const auto& c : delta.tool_calls) {
+            EXPECT(c.name == "ping" && c.arguments == "{}");
+            ++calls;
+          }
+          for (const auto& piece : delta.call_pieces) {
+            EXPECT(piece.index >= 0 && piece.index < expected_calls);
+            if (!piece.name.empty()) EXPECT(piece.name == "ping");
+            if (piece.last) ++calls;
+          }
+        };
+        for (const auto& chunk : chunks) collect(p.push(chunk));
+        collect(p.finish(why));
+        EXPECT(text == expected_text && calls == expected_calls);
+        EXPECT(why == (expected_calls ? "tool_calls" : "stop"));
+      };
+      read({answer});
+      std::vector<std::string> bytes;
+      for (char c : answer) bytes.emplace_back(1, c);
+      read(bytes);
+      const auto cut = answer.find("<tool_call>") + 5;
+      read({answer.substr(0, cut), answer.substr(cut)});
+    }
+  };
+  for (const auto& quote : {"The trace reads " + call + ".", "Use `" + loose + "` here.",
+                            "The example is ``on two lines\n" + call + "``.",
+                            "The partial example is <tool_call><function=ping>" + std::string(".")})
+    check(quote, quote, 0);
+  check("The trace reads " + call + ".\n" + call, "The trace reads " + call + ".\n", 1);
+  check("```ls -la```\n" + call, "```ls -la```\n", 1);
+  check("An unmatched ` delimiter.\n" + call, "An unmatched ` delimiter.\n", 1);
+  check("An escaped \\` delimiter.\n" + call + "`", "An escaped \\` delimiter.\n`", 1);
+  check(call + loose, "", 2);
+  check("Run it.\n \t<tool_call><function=ping></function>", "Run it.\n \t", 1);
+}
+
 int main() {
+  test_quoted_call_in_a_sentence_stays_text();
   test_switches();
   test_auto_tool_grammar_line();
   test_stray_think_end_line();
