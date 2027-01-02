@@ -94,8 +94,8 @@ net::Socket connect_socket(uint16_t port, int receive_buffer = 0) {
 
 class Peer {
  public:
-  Peer(uint16_t port, const OwnKey& own = previous, const Ed25519Key& far = middle.pub, int receive_buffer = 0)
-      : tls_(own, {far}, false), fd_(connect_socket(port, receive_buffer)) {
+  Peer(uint16_t port, const OwnKey& own = previous, const Ed25519Key& trusted = middle.pub, int receive_buffer = 0)
+      : tls_(own, {trusted}, false), fd_(connect_socket(port, receive_buffer)) {
     ssl_.reset(tls_.handshake(static_cast<int>(fd_), &why_));
   }
   ~Peer() {
@@ -238,9 +238,9 @@ void no_record_option() {
 
 void record_trust() {
   Stage stage;
-  for (auto [own, far] : {std::pair{other, middle}, std::pair{previous, other}}) {
+  for (auto [own, trusted] : {std::pair{other, middle}, std::pair{previous, other}}) {
     for (auto request : {"advisor-record\n", "advisor-probe 1\n"}) {
-      Peer peer(stage.listener.port(), own, far.pub);
+      Peer peer(stage.listener.port(), own, trusted.pub);
       require(!peer.send(request) || peer.closed_without_data(), "unpinned connection returned application data");
     }
   }
