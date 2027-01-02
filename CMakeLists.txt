@@ -949,12 +949,20 @@ if(TARGET ragon-serve)
            ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_tokenizer.py)
   set_tests_properties(tiny_tokenizer PROPERTIES LABELS validate TIMEOUT 120)
   add_dependencies(validate ragon-tokenize ragon-template)
+  # Preloaded into the server: names the kernels it launches, and can fail one graph capture.
+  add_library(ragon-cuda-watch SHARED tests/cuda_watch.cpp)
+  target_include_directories(ragon-cuda-watch PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+  target_link_libraries(ragon-cuda-watch PRIVATE ${CMAKE_DL_LIBS})
+  add_dependencies(validate ragon-cuda-watch)
   add_test(NAME tiny_flags COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
+           RAGON_CUDA_WATCH=$<TARGET_FILE:ragon-cuda-watch>
            ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_flags.py)
   add_test(NAME tiny_ragon_run COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
            RAGON_RUN_BIN=$<TARGET_FILE:ragon-run>
            ${Python3_EXECUTABLE} -m pytest -q ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_ragon_run.py)
-  set_tests_properties(tiny_flags tiny_ragon_run PROPERTIES LABELS validate TIMEOUT 120 RUN_SERIAL TRUE)
+  # A case that pytest skips proves nothing: the test fails with it.
+  set_tests_properties(tiny_flags tiny_ragon_run PROPERTIES LABELS validate TIMEOUT 120 RUN_SERIAL TRUE
+                       FAIL_REGULAR_EXPRESSION "[0-9]+ skipped")
   # The product's program comes from the caller's RAGON_BIN. Without it no case runs, and "skipped" says so.
   add_test(NAME tiny_app_server COMMAND ${CMAKE_COMMAND} -E env RAGON_SERVE_BIN=$<TARGET_FILE:ragon-serve>
            ${Python3_EXECUTABLE} -m pytest -q -rs ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/tiny_app_server.py)

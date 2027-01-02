@@ -1,9 +1,11 @@
 """What ragon-serve's flags and variables change on a started server. Each start takes several that do not disturb each
 other; each is judged by an answer, a count, the step trace or what the engine says it set up.
-Run with RAGON_SERVE_BIN."""
+Run with RAGON_SERVE_BIN and RAGON_CUDA_WATCH (the library of tests/cuda_watch.cpp)."""
 
 import base64
 import json
+import os
+import re
 import struct
 import threading
 import zlib
@@ -119,15 +121,73 @@ SAID = {"--graphs": "step graphs on", "--pdl": "programmatic dependent launch on
         "--attn-bulk": "attention: bulk-copy tiles", "--prefill-bf16": "prefill: BF16 DeltaNet intermediates"}
 
 
+def watched(log, **more) -> dict:
+    """The environment of a server whose kernel launches are written to `log`."""
+    return {"LD_PRELOAD": os.environ["RAGON_CUDA_WATCH"], "CUDA_WATCH_LOG": str(log), **more}
+
+
+def launched(log) -> tuple:
+    """Whether the attention kernels that ran were the bulk-copy ones, a set: both answers in it mean that both kinds
+    ran. And whether any other kernel was launched with programmatic dependent launch: the load launches without it."""
+    kernels = [line.split(maxsplit=1) for line in log.read_text().splitlines()]
+    tiles = [re.search(r"attention_(?:mma|mma_seqs|shared|suffix)_kernelI(?:Li\d+E){3}Lb([01])E", name)
+             for _, name in kernels]
+    bulk = {found[1] == "1" for found in tiles if found}
+    return bulk, any(attributes == "1" for attributes, name in kernels if "attention_" not in name)
+
+
 @pytest.mark.parametrize("on", [False, True], ids=["default", "on"])
-def test_kernel_choices_leave_the_answers(target, on):
-    """The engine says which of these it runs, with the drafter's default tree; --draft-bf16 and
-    --attn-prefetch only have to leave the answers."""
+def test_kernel_choices_leave_the_answers(target, tmp_path, on):
+    """The engine says which of these it runs, with the drafter's default tree, and runs the kernels that --attn-bulk and
+    --pdl name; --draft-bf16 and --attn-prefetch only have to leave the answers."""
     more = [*SAID, "--draft-bf16", "--attn-prefetch", 0] if on else []
-    with serve(target, *flags(2, "--draft", target / "drafter", "--draft-head", "full", *more)) as client:
+    with serve(target, *flags(2, "--draft", target / "drafter", "--draft-head", "full", *more),
+               env=watched(tmp_path / "kernels")) as client:
         at_once(client, [cycle(1), cycle(2)], 200)
         assert client.get("/spec_stats")["accepted"] > 0
         assert {flag: text in client.log() for flag, text in SAID.items()} == dict.fromkeys(SAID, on)
+    assert launched(tmp_path / "kernels") == ({on}, on)
+
+
+def three_answers(client) -> list:
+    """The status and the text, or the error, of three requests one after the other."""
+    out = []
+    for seed in (3, 5, 6):
+        status, body = client.request("/v1/completions", {
+            "model": client.model, "prompt": prompt(cycle(seed), LENGTH, seed), "max_tokens": 160, "temperature": 0,
+            "repetition_detection": False})
+        out.append((status, body["choices"][0]["text"] if status == 200 else body))
+    return out
+
+
+THREE = [(200, walk(cycle(seed), 160)) for seed in (3, 5, 6)]
+
+
+@pytest.mark.parametrize("flag, variable", [([], "1"), (["--attn-bulk"], "0")], ids=["variable-on", "variable-off"])
+def test_the_variable_decides_over_attn_bulk(target, tmp_path, flag, variable):
+    """RAGON_ATTN_BULK wins over the flag for the kernels and for the drafts alike: the bulk-copy attention verifies
+    chains, the other one trees."""
+    bulk = variable == "1"
+    with serve(target, *flags(1, "--draft", target / "drafter", "--draft-head", "full", "--draft-off-below", 0,
+                              "--lookup", 0, *flag),
+               env=watched(tmp_path / "kernels", RAGON_ATTN_BULK=variable)) as client:
+        assert three_answers(client) == THREE
+        stats = client.get("/spec_stats")
+        assert stats["accepted"] > 0 and (stats["tree_steps"] == 0) == bulk, stats
+        assert (SAID["--attn-bulk"] in client.log()) == bulk
+    assert launched(tmp_path / "kernels")[0] == {bulk}
+
+
+def test_a_failed_graph_capture_leaves_the_answers(target, tmp_path):
+    """A launch fails while the first verify is captured, the second capture after the draft's. The step and the requests
+    after it run without graphs."""
+    with serve(target, *flags(1, "--draft", target / "drafter", "--draft-head", "full", "--draft-off-below", 0,
+                              "--lookup", 0, "--graphs"),
+               env=watched(tmp_path / "kernels", CUDA_WATCH_FAIL_CAPTURE="2")) as client:
+        answers = three_answers(client)
+        assert "step graphs off: capturing the verify failed" in client.log()
+        assert answers == THREE
+        assert client.get("/spec_stats")["accepted"] > 0
 
 
 def write_sparse_head(directory) -> None:
