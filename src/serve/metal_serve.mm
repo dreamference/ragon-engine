@@ -405,6 +405,11 @@ class Engine {
     std::fflush(stderr);
   }
   long evictions() const { return evictions_.load(); }
+  long generation_tokens() const { return generation_tokens_.load(std::memory_order_relaxed); }
+  std::pair<long, long> request_counts() {
+    std::lock_guard<std::mutex> l(mu_);
+    return {running_, long(q_.size())};
+  }
   void submit(std::shared_ptr<Job> j) {
     {
       std::lock_guard<std::mutex> l(mu_);
@@ -423,6 +428,7 @@ class Engine {
         if (stopping_) return;
         j = std::move(q_.front());
         q_.pop_front();
+        ++running_;
       }
       @autoreleasepool {
         take();
@@ -439,6 +445,8 @@ class Engine {
         }
         if (slot >= 0) busy_[size_t(slot)] = 0;
         give();
+        std::lock_guard<std::mutex> l(mu_);
+        --running_;
       }
     }
   }
@@ -652,6 +660,7 @@ class Engine {
     auto send = [&](const AnswerToken& token) -> bool {
       const int t = token.id;
       ++produced;
+      generation_tokens_.fetch_add(1, std::memory_order_relaxed);
       if (req.logprobs) j.sink.logprobs(token.top);
       if (in_think) {
         ++reasoning;
@@ -696,6 +705,7 @@ class Engine {
           throw ragon::ConstraintError("structured output: the grammar refuses token " + std::to_string(t));
       }
       if (std::find(stop_ids_.begin(), stop_ids_.end(), t) != stop_ids_.end()) {
+        generation_tokens_.fetch_add(1, std::memory_order_relaxed);  // SGLang counts the stop token
         finish = "stop";
         return false;
       }
@@ -1076,7 +1086,8 @@ class Engine {
   std::condition_variable cv_;
   bool stopping_ = false;
   std::deque<std::shared_ptr<Job>> q_;
-  std::atomic<long> evictions_{0};
+  long running_ = 0;  // protected with the queue by mu_
+  std::atomic<long> generation_tokens_{0}, evictions_{0};
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1607,6 +1618,7 @@ void answer(Server& S, int fd, const HttpRequest& hr, int refused, const std::sh
       out += std::string("# HELP ") + name + " " + help + "\n# TYPE " + name + " counter\n" + name + "{model_name=\"" +
              S.model_name + "\"} " + std::to_string(v) + "\n";
     };
+    counter("sglang:generation_tokens_total", S.engine->generation_tokens(), "Generated tokens.");
     counter("ragon:memory_refusals_total", S.memory_refusals.load(),
             "Generation requests answered 503 because host memory was below --admit-reserve-mb.");
     counter("ragon:session_evictions_total", S.engine->evictions(), "Resident sessions replaced by a new session.");
@@ -1614,6 +1626,10 @@ void answer(Server& S, int fd, const HttpRequest& hr, int refused, const std::sh
       out += std::string("# HELP ") + name + " " + help + "\n# TYPE " + name + " gauge\n" + name + "{model_name=\"" +
              S.model_name + "\"} " + std::to_string(v) + "\n";
     };
+    const auto [running, queued] = S.engine->request_counts();
+    gauge("sglang:num_running_reqs", running, "Requests being prefilled or generated.");
+    gauge("sglang:num_queue_reqs", queued, "Requests waiting for the engine.");
+    gauge("sglang:max_total_num_tokens", long(S.sessions) * max_ctx, "Total token capacity of the resident sessions.");
     gauge("ragon:sessions", S.sessions, "Resident session slots.");
     gauge("ragon:sessions_planned", S.sessions_planned,
           "Session slots this Mac's tier plans (or --sessions); more than ragon:sessions when memory was short at start.");
