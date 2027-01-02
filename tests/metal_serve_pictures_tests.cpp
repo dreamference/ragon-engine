@@ -323,6 +323,64 @@ void stopped_picture(Bench& b, Model& m) {
         "stopped_picture: resume at row 128 with identical logits and KV bytes, reused " + std::to_string(resumed.cached));
 }
 
+// A text prompt whose client leaves at any moment of the read, in both reading orders: read on from the rows prefill_rows()
+// reports, the prompt ends in the logits, K/V rows, recurrent state and drafter ring of one read at once. In layer order
+// the ring is written only behind the last window: a count inside the windows would leave the drafter without its rows, and
+// two whole reads can differ in the ring, so there the count is checked and not the ring.
+void stopped_text(const std::string& dir, bool draft, bool layer_major) {
+  using Clock = std::chrono::steady_clock;
+#ifdef RAGON_BACKEND_METAL
+  const bool real = true;
+#else
+  const bool real = false;  // the stand-in reads chunk by chunk, often before its client can leave
+#endif
+  ::setenv("RAGON_METAL_LAYER_MAJOR", layer_major ? "1" : "0", 1);
+  ::setenv("RAGON_METAL_PREFILL_WINDOW", "2", 1);
+  {
+    Queue q;
+    q.open();
+    Model m;
+    m.load(q, dir, 1024, 128);
+    if (draft) m.draft_load(dir + "/draft"), m.sparse_head_load(dir + "/sparse-head");
+    m.slots_init(1, 4, false);
+    const std::vector<int> t = text(7 * 128 + 10, 21);
+    const std::vector<uint32_t> ids(t.begin(), t.end());
+    const int n = int(ids.size());
+    const auto state = [&] {
+      const auto* logits = reinterpret_cast<const uint8_t*>(m.logits());
+      std::vector<uint8_t> v(logits, logits + sizeof(float) * size_t(m.vocab()));
+      for (const auto& b : m.kv_bytes(0, 0, n)) v.insert(v.end(), b.p, b.p + b.n);
+      m.snap_save(0, true);
+      const auto parts = m.snap_state(0, 0, false);
+      for (size_t i = 0; i < parts.size(); ++i)
+        if (!(draft && layer_major && i == 1)) v.insert(v.end(), parts[i].p, parts[i].p + parts[i].n);
+      return v;
+    };
+    m.reset(), m.prefill(ids.data(), n);
+    const auto whole = state();
+    const auto begin = Clock::now();
+    m.reset(), m.prefill(ids.data(), n);
+    const auto length = Clock::now() - begin;
+    int kept = 0, dropped = 0, other = 0;
+    for (int i = 0; i < 64; ++i) {
+      m.reset();
+      std::atomic<bool> left{false};
+      std::thread leave([&] { std::this_thread::sleep_for(length * i / 64), left = true; });
+      const int have = m.prefill_rows(ids.data(), n, &left);
+      leave.join();
+      if (have == n) continue;
+      ++(have ? kept : dropped);
+      if (!have) m.reset(), m.prefill(ids.data(), n);
+      for (int s = have ? have : n; s < n; s += 128) m.forward(ids.data() + s, std::min(128, n - s), s, false);
+      other += state() != whole || (real && draft && layer_major && have && have != 7 * 128);
+    }
+    check((!real || (layer_major ? dropped : kept)) && !other, std::string("stopped_text: ") + (draft ? "drafted, " : "") + (layer_major ? "layer" : "chunk") +
+                              " by " + (layer_major ? "layer" : "chunk") + ": " + std::to_string(kept) + " went on, " +
+                              std::to_string(dropped) + " began again, " + std::to_string(other) + " with another state");
+  }
+  ::unsetenv("RAGON_METAL_LAYER_MAJOR"), ::unsetenv("RAGON_METAL_PREFILL_WINDOW");
+}
+
 std::string png(int side) {  // as a data: URL
   const std::vector<uint8_t> rgb(size_t(side) * side * 3, 200);
   png_image im{};
@@ -455,6 +513,8 @@ int main() {
       if (slots > 1 && !draft) line(b);
       if (slots == 1) stopped_picture(b, m);
     }
+  for (const bool draft : {false, true})
+    for (const bool layer_major : {false, true}) stopped_text(dir, draft, layer_major);
   std::filesystem::remove_all(dir);
   std::printf("%d checks, %d failures\n", checks, failures);
   return failures ? 1 : 0;
