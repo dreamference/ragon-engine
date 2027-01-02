@@ -92,7 +92,7 @@ def abandoned_turn_on_drive(root):
         reply(server, "unrelated")
         usage = reply(server, left + "again")["usage"]
         assert usage["prompt_tokens_details"]["cached_tokens"] == len(turn), usage
-        assert "2000 tokens from the drive" in server.log.read_text() or "slot 0 drive" in server.log.read_text()
+        assert "2000 tokens read from the drive" in server.log.read_text()
 
 
 def earlier_prompt_keeps_the_longer_turn(root):
@@ -112,6 +112,9 @@ def earlier_prompt_keeps_the_stopped_turn(root):
         reply(server, "unrelated")
         reply(server, turn, max_tokens=1)
         leave_during_forward(server, left)
+        end = time.monotonic() + 5
+        while not re.search(r"^sglang:num_running_reqs[^\n]* 0$", server.ask("/metrics", method="GET"), re.M):
+            assert time.monotonic() < end, "stopped turn still running"
         # The stopped read has no snapshot at its last forward, but its live state goes past turn.
         reply(server, turn, max_tokens=1)
         usage = reply(server, left + "again")["usage"]

@@ -1577,6 +1577,10 @@ void Model::greedy_wait(int k) {
 }
 
 bool Model::prefill(const uint32_t* ids, int P, const std::atomic<bool>* cancelled) {
+  return prefill_rows(ids, P, cancelled) == P;
+}
+
+int Model::prefill_rows(const uint32_t* ids, int P, const std::atomic<bool>* cancelled) {
   if (!pictures_.empty()) fail("prefill: a prompt with pictures is read by forward()");
   // Chunks of C_ rows; the last one takes the rest up to Ct_ rows when the rows past C_ are at least fold_min: a tail
   // that long runs the matmul, chunked-GDN and flash-attention paths as a chunk of its own would, row for row, so the
@@ -1602,12 +1606,12 @@ bool Model::prefill(const uint32_t* ids, int P, const std::atomic<bool>* cancell
   const bool ane_one = nc == 1 && ane_ne_ > 0 && 3 * cs[1] >= 2 * C_ && cs[1] <= C_;
   if (!layer_major_ || (nc == 1 && !ane_one) || wdq_.empty()) {
     for (int c = 0; c < nc; ++c) {
-      if (cancelled && cancelled->load()) return false;
+      if (cancelled && cancelled->load()) return cs[size_t(c)];
       forward(ids + cs[size_t(c)], cs[size_t(c) + 1] - cs[size_t(c)], cs[size_t(c)], false);
     }
-    if (cancelled && cancelled->load()) return false;
+    if (tail && cancelled && cancelled->load()) return Pm;
     if (tail) forward(ids + Pm, P - Pm, Pm, false);
-    return true;
+    return P;
   }
   if (P > max_ctx_) fail("prefill: context exceeds max_ctx");
   sh_observe(ids, Pm, 0);  // the layer-major path does not go through forward()
@@ -1630,7 +1634,7 @@ bool Model::prefill(const uint32_t* ids, int P, const std::atomic<bool>* cancell
       const int T = cs[size_t(c) + 1] - cs[size_t(c)];
       if (cancelled && cancelled->load()) {
         h_ = h0;
-        return false;
+        return has_draft() ? 0 : int(r0);
       }
       std::memcpy(ids_.host<uint32_t>(), ids + cs[size_t(c)], size_t(T) * 4);
       id<MTLComputeCommandEncoder> e = q_->encoder();
@@ -1658,7 +1662,8 @@ bool Model::prefill(const uint32_t* ids, int P, const std::atomic<bool>* cancell
           q_->sync();
           for (Lin* l : lins(L)) l->dq_ready = false;
           h_ = h0;
-          return false;
+          // Layers can be at different rows. Only an untouched window still has its preceding state.
+          return !has_draft() && i == 0 && c == c0 ? int(r0) : 0;
         }
         h_ = hall_.at((size_t(cs[size_t(c)]) - r0) * row);
         layer(i, cs[size_t(c) + 1] - cs[size_t(c)], cs[size_t(c)], nullptr);
@@ -1669,18 +1674,18 @@ bool Model::prefill(const uint32_t* ids, int P, const std::atomic<bool>* cancell
   }
   c0 -= win;  // the last window: it holds row P - 1
   h_ = h0;
-  if (cancelled && cancelled->load()) return false;
   if (has_draft()) draft_materialize(cap_hi_ - cap_lo_, cap_lo_);
   if (tail) {
     q_->sync();
+    if (cancelled && cancelled->load()) return Pm;
     forward(ids + Pm, P - Pm, Pm, false);
-    return true;
+    return P;
   }
   norm(hall_.at((size_t(P - 1) - size_t(cs[size_t(c0)])) * row), final_norm_, View{}, xn_, 1, hidden_, 1, hidden_, 0, hidden_, 0, 0);
   gemv(head_, xn_, logits_, 1, hidden_, V_, false);
   const double th = q_->sync();
   if (prof_) prof[3] += th;
-  return true;
+  return P;
 }
 
 

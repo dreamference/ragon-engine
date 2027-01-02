@@ -124,12 +124,15 @@ class Model {
     pick();
   }
   bool prefill(const uint32_t* ids, int P, const std::atomic<bool>* cancelled = nullptr) {
+    return prefill_rows(ids, P, cancelled) == P;
+  }
+  int prefill_rows(const uint32_t* ids, int P, const std::atomic<bool>* cancelled) {
     if (!slots_[cur_].pictures.empty()) throw std::logic_error("stand-in: a prompt with pictures read layer by layer");
     for (int pos = 0; pos < P; pos += chunk_) {
-      if (cancelled && cancelled->load()) return false;
+      if (cancelled && cancelled->load()) return pos;
       forward(ids + pos, std::min(chunk_, P - pos), pos, false);
     }
-    return true;
+    return P;
   }
   const float* logits() const { return logits_.data(); }
 

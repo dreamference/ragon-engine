@@ -566,7 +566,8 @@ class Engine {
           ts = int(s);
       // A full-prompt replay can restore its own idle slot when the pool is full.
       // A busy source still forks and a shorter branch still preserves the source's longer history.
-      if (ts < 0 && !drive && bs >= 0 && bk >= 0 && reuse == ids.size() && !busy_[size_t(bs)]) ts = bs;
+      if (ts < 0 && !drive && bs >= 0 && bk >= 0 && reuse == ids.size() && !busy_[size_t(bs)] &&
+          sl_[size_t(bs)].read_to == int(reuse)) ts = bs;
       if (ts < 0)
         for (size_t s = 0; s < sl_.size(); ++s)
           if (!busy_[s] && (ts < 0 || sl_[s].used < sl_[size_t(ts)].used)) ts = int(s);
@@ -641,15 +642,19 @@ class Engine {
     if (reuse || pictured) {
       feed(ids.data(), int(reuse), P, pre.read_to, *j.cancelled, mid, j.picture_rows);
     } else {
-      if (m_.prefill(ids.data(), mid, j.cancelled.get())) pre.read_to = mid;
+      pre.read_to = m_.prefill_rows(ids.data(), mid, j.cancelled.get());
       if (mid < P && !j.cancelled->load()) {
         save_snap(mid, reopen_);
         feed(ids.data(), mid, P, pre.read_to, *j.cancelled);
       }
     }
+    slot.read_to = pre.read_to;
     if (j.cancelled->load()) {
+      // A finished forward has all layers, even at a chunk boundary inside a picture.
+      // Keep exactly those rows; prefill reports zero if layer-major state is incomplete.
       log_cache_break(watch_.failed(pre.look, j.prompt, pre.read_to));
-      forget(ts, 0, false);
+      forget(ts, pre.read_to, false);
+      fed_.assign(ids.begin(), ids.begin() + pre.read_to);
       return;
     }
     log_cache_break(watch_.read(pre.look, j.prompt));
@@ -997,6 +1002,7 @@ class Engine {
     std::vector<long> snap_used;
     std::vector<char> snap_full;
     std::vector<char> snap_disk;  // on the drive already (or not to be saved)
+    int read_to = 0;  // last prompt row count, excluding generated tokens; includes a stopped turn's complete rows
     long used = 0;
     uint64_t scope = 0;  // the share scope of the request whose tokens fed holds
   };
