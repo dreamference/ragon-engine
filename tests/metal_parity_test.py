@@ -32,7 +32,18 @@ def abandoned_prefill(root):
             assert elapsed < 2, f"next client waited {elapsed:.2f}s after disconnect (warm={warm})"
 
 
-CASES = [abandoned_prefill]
+def resident_prompts(root):
+    prompts = [c * 3000 for c in "abcd"]
+    with run(root, "--sessions", "4", "--max-context", "4096") as server:
+        for prompt in prompts:
+            usage = reply(server, prompt)["usage"]
+            assert usage["prompt_tokens_details"]["cached_tokens"] == 0, usage
+        hits = [reply(server, prompt)["usage"]["prompt_tokens_details"]["cached_tokens"]
+                for prompt in reversed(prompts)]
+        assert hits == [3000] * 4, hits
+
+
+CASES = [abandoned_prefill, resident_prompts]
 
 
 if __name__ == "__main__":
