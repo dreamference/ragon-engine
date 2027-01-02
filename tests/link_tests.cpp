@@ -2644,12 +2644,15 @@ void test_times_while_full() {
     OwnKey k0 = random_key(), k1 = random_key();
     LinkConfig c1 = config(m, 1, true, k1, {k0.pub}), c0 = config(m, 0, false, k0, {k1.pub});
     c1.ping_every = Ms(0);  // one own PING per I/O turn, even when no write can advance
+    c1.dead_after = Ms(20000);
     std::atomic<bool> release{false};
     std::atomic<unsigned> retries{0};
     Link l1(c1, [&](SSL* ssl, const void* bytes, int size) {
       Header frame;
-      if (release || size < int(kHeaderBytes) || !decode(static_cast<const uint8_t*>(bytes), &frame) ||
-          frame.kind != Kind::Error || frame.session != 1) return SSL_write(ssl, bytes, size);
+      const bool whole = size >= int(kHeaderBytes) && decode(static_cast<const uint8_t*>(bytes), &frame);
+      // Nobody reads yet: in 100 ms the PINGs of the turns before the marker fill the socket, and the marker stays behind.
+      if (whole && frame.kind == Kind::Ping && retries == 0) return size;
+      if (release || !whole || frame.kind != Kind::Error || frame.session != 1) return SSL_write(ssl, bytes, size);
       // The socket BIO refuses this marker until the reader releases it. Reads and the link's timers still run.
       BIO* bio = SSL_get_wbio(ssl);
       auto previous = BIO_get_callback_ex(bio);
