@@ -81,7 +81,7 @@ inline void mlp(Weights& w, const std::string& p) {
 }
 
 // The target in dir, the drafter in dir/draft, the sparse head in dir/sparse-head.
-inline void write(const std::string& dir, int context) {
+inline void write(const std::string& dir, int context, int draft_window = 256) {
   namespace fs = std::filesystem;
   fs::create_directories(dir + "/draft");
   fs::create_directories(dir + "/sparse-head");
@@ -130,7 +130,7 @@ inline void write(const std::string& dir, int context) {
   const int dheads = 4, rank = 256, groups = kHidden / 16;
   json(dir + "/draft/config.json",
        {{"hidden_size", kHidden}, {"intermediate_size", 1024}, {"num_hidden_layers", 1}, {"num_attention_heads", dheads},
-        {"num_key_value_heads", 1}, {"head_dim", ld}, {"sliding_window", 256}, {"is_causal", false}, {"rms_norm_eps", 1e-6},
+        {"num_key_value_heads", 1}, {"head_dim", ld}, {"sliding_window", draft_window}, {"is_causal", false}, {"rms_norm_eps", 1e-6},
         {"rope_theta", kTheta}, {"layer_types", {"sliding_attention"}},
         {"dflash_config", {{"block_size", 8}, {"mask_token_id", 262}, {"conv_kernel_size", 2}, {"conv_group_size", 16},
                            {"selector_rank", rank}, {"selector_top_k", 16}, {"target_layer_ids", {1}}}}});
