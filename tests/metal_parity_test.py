@@ -7,8 +7,18 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
-from metal_request_span_test import COMPLETIONS, SLOW, completion, free_port, run, status, write_checkpoint
+from metal_admit_reserve_test import clean_env, request, wait_ready
+from metal_request_span_test import (
+    COMPLETIONS,
+    SLOW,
+    completion,
+    free_port,
+    run,
+    status,
+    write_checkpoint,
+)
 
 
 def reply(server, prompt, **options):
@@ -47,15 +57,27 @@ def resident_prompts(root):
 
 def equal_prompts_overlap(root):
     prompt = SLOW + "\x03"
+    started = Event()
+
+    def stream(server):
+        output = ""
+        with server.open(COMPLETIONS, completion(prompt, stream=True, max_tokens=8)) as sock, sock.makefile("rb") as lines:
+            for line in lines:
+                if line.strip() == b"data: [DONE]":
+                    return output
+                if line.startswith(b"data: {"):
+                    for choice in json.loads(line[6:])["choices"]:
+                        output += choice.get("text", "")
+                    if output:
+                        started.set()
+        raise AssertionError("stream closed before its final event")
+
     with run(root, "--sessions", "2") as server, ThreadPoolExecutor(1) as pool:
-        first = pool.submit(reply, server, prompt, max_tokens=8)
-        end = time.monotonic() + 5
-        while "stand-in: slow forward" not in server.log.read_text():
-            assert time.monotonic() < end, "first prompt never started"
-            time.sleep(0.01)
+        first = pool.submit(stream, server)
+        assert started.wait(5), "first stream did not produce text"
         assert reply(server, prompt, max_tokens=1)["choices"][0]["text"] == "O"
         assert not first.done(), "second request waited for the whole first answer"
-        assert first.result()["choices"][0]["text"] == "OK123456"
+        assert first.result() == "OK123456"
 
 
 def invalid_spec_blocks(root):
@@ -90,7 +112,7 @@ def scheduler_metrics(root):
             time.sleep(0.01)
         second = pool.submit(reply, server, "x", max_tokens=1)
         while True:
-            tokens, active, queued, capacity = metrics(server)
+            _, active, queued, _ = metrics(server)
             if (active, queued) == (1, 1):
                 break
             assert not second.done() and time.monotonic() < end, (active, queued)
@@ -125,8 +147,35 @@ def speculation_counters(root):
             assert after["shadow_steps"] == [0] * 5
 
 
+def entry_mac_reserve(root):
+    port = free_port()
+    available = root / "available"
+    available.write_text("22282")
+    env = clean_env({"RAGON_STANDIN_HOST_MB": "22282 65536", "RAGON_STANDIN_AVAILABLE_MB": str(available),
+                     "RAGON_METAL_SERVE_HOST_LOOP": "1"})
+    log = root / "reserve.log"
+    args = [sys.argv[1], "--model", str(root / "model"), "--port", str(port),
+            "--max-context", "256", "--start-wait-seconds", "0"]
+    with log.open("w") as out, subprocess.Popen(args, stdout=out, stderr=out, env=env) as proc:
+        try:
+            startup = wait_ready(proc, log)
+            assert "kept free 16384 MB; requests refused below 16384 MB" in startup, startup
+            code, _, info = request(port, "GET", "/model_info")
+            assert code == 200 and json.loads(info)["sessions"] == 2, info
+            for mb, expect in ((22282, 200), (16383, 503), (16384, 200)):
+                available.write_text(str(mb))
+                code, headers, body = request(port, "POST", COMPLETIONS, completion("x"))
+                assert code == expect, (mb, code, body)
+                if expect == 503:
+                    assert int(headers["Retry-After"]) > 0 and json.loads(body)["error"]["code"] == "host_memory_low"
+                print(f"64 GiB stand-in: {mb} MiB available, HTTP {code}")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+
+
 CASES = [abandoned_prefill, resident_prompts, equal_prompts_overlap, invalid_spec_blocks, scheduler_metrics,
-         speculation_counters]
+         speculation_counters, entry_mac_reserve]
 
 
 if __name__ == "__main__":
