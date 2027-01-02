@@ -1784,7 +1784,6 @@ void Engine::speculate_batch(std::span<SeqStep> seqs) {
   // for a comparison.
   static const bool keep_trees = env_flag("RAGON_CASCADE_TREES"), graph_verify = env_flag("RAGON_CASCADE_GRAPH");
   const bool cascade = cascade_batch(plans), trees = !cascade || keep_trees || n <= kCascadeTreesUpTo;
-  BatchGraphs* bg = graph ? &batch_graphs_[order] : nullptr;
   if (graph) {  // the positions every graph of this step reads
     for (int i = 0; i < n; ++i) pin_->seq_pos[i] = plans[i].s->pos;
     check(gpu::memcpy_async(pos_dev_, pin_->seq_pos, n * sizeof(int), gpu::kH2D, stream_), "positions");
@@ -1813,10 +1812,12 @@ void Engine::speculate_batch(std::span<SeqStep> seqs) {
       const bool si = sparse_head_sync(*plans[i].s) && !(batch_full && plans[i].p->temperature <= 0.f);
       sparse |= si ? 1u << i : 0u;
     }
-    if (graph)
-      run_graph(sparse ? bg->draft_sparse[sparse] : bg->draft, "draft", [&] { draft_batch_launch(drafting, B, sparse); });
-    else
+    if (graph) {
+      BatchGraphs& bg = batch_graphs_[order];
+      run_graph(sparse ? bg.draft_sparse[sparse] : bg.draft, "draft", [&] { draft_batch_launch(drafting, B, sparse); });
+    } else {
       draft_batch_launch(drafting, B, sparse);
+    }
     for (int i = 0; i < nd; ++i) {
       const bool si = (sparse >> i) & 1u;
       plans[i].s->sh_last_sparse = si;
@@ -1925,7 +1926,8 @@ void Engine::speculate_batch(std::span<SeqStep> seqs) {
   if (graph && !(cascade && !any_tree && !graph_verify)) {
     std::vector<int> ks(n);  // each sequence's top K, and whether it is a tree (a full one: its rows are fixed)
     for (int i = 0; i < n; ++i) ks[i] = 2 * plans[i].K + (plans[i].tree ? 1 : 0) + (plans[i].masked ? 256 : 0);
-    run_graph(bg->verify[ks], "verify", [&] { verify_batch_launch(plans, V); });
+    // Looked up again: a failed capture of the draft has cleared batch_graphs_.
+    run_graph(batch_graphs_[order].verify[ks], "verify", [&] { verify_batch_launch(plans, V); });
   } else {
     verify_batch_launch(plans, V);
   }
