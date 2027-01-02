@@ -3,13 +3,13 @@
 # runs/5113.sh BUILD: the DGX Spark advisor's prompt kernels, at 16 and 8 bits. The projections and the attention on the
 # matrix units stay within their error bounds and refuse a wrong row, scale or slice; a token has the same bits in a
 # piece of any size and when it is written; the other kernels give the bits of their references. BUILD is a finished
-# CUDA build of this commit with the glm53 tests; it needs the GPU and about 4 GiB of its memory, no weights.
+# CUDA build of this commit with the glm53 tests; it needs the GPU and about 6 GiB of its memory, synthetic weights only.
 set -u
 build=$(cd "${1:-build}" && pwd) || exit 1
 cd "$(dirname "$0")/.." || exit 1
 head=$(git rev-parse HEAD) || exit 1
 result=FAIL
-tests='dsa dsa_matrix kda linear linear_launches_row linear_matrix moe pair_starts w8'
+tests='dsa dsa_matrix first_prompt_memory kda linear linear_launches_row linear_matrix moe pair_starts w8'
 want=$(printf 'glm53_%s\n' $tests)
 # The build must be this checkout's, clean and up to date: building it again changes nothing then.
 if grep -Fqx "CMAKE_HOME_DIRECTORY:INTERNAL=$PWD" "$build/CMakeCache.txt" && [[ -z $(git status --porcelain -uno) ]] &&
