@@ -1674,7 +1674,11 @@ int Model::prefill_rows(const uint32_t* ids, int P, const std::atomic<bool>* can
   }
   c0 -= win;  // the last window: it holds row P - 1
   h_ = h0;
-  if (has_draft()) draft_materialize(cap_hi_ - cap_lo_, cap_lo_);
+  if (has_draft()) {
+    // The capture may span several chunks. Its projections share the target's one-chunk matmul scratch.
+    const int rows = cap_hi_ - cap_lo_;
+    for (int r = 0; r < rows; r += C_) draft_materialize(std::min(C_, rows - r), cap_lo_ + r, r);
+  }
   if (tail) {
     q_->sync();
     if (cancelled && cancelled->load()) return Pm;

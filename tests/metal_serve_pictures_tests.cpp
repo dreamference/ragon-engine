@@ -354,8 +354,7 @@ void repeated_ring(const std::string& dir, bool layer_major) {
 
 // A text prompt whose client leaves at any moment of the read, in both reading orders: read on from the rows prefill_rows()
 // reports, the prompt ends in the logits, K/V rows, recurrent state and drafter ring of one read at once. In layer order
-// the ring is written only behind the last window: a count inside the windows would leave the drafter without its rows, and
-// two whole reads can differ in the ring, so there the count is checked and not the ring.
+// the ring is written only after the last window: a count inside the windows would leave the drafter without its rows.
 void stopped_text(const std::string& dir, bool draft, bool layer_major) {
   using Clock = std::chrono::steady_clock;
 #ifdef RAGON_BACKEND_METAL
@@ -381,8 +380,7 @@ void stopped_text(const std::string& dir, bool draft, bool layer_major) {
       for (const auto& b : m.kv_bytes(0, 0, n)) v.insert(v.end(), b.p, b.p + b.n);
       m.snap_save(0, true);
       const auto parts = m.snap_state(0, 0, false);
-      for (size_t i = 0; i < parts.size(); ++i)
-        if (!(draft && layer_major && i == 1)) v.insert(v.end(), parts[i].p, parts[i].p + parts[i].n);
+      for (const auto& part : parts) v.insert(v.end(), part.p, part.p + part.n);
       return v;
     };
     m.reset(), m.prefill(ids.data(), n);
