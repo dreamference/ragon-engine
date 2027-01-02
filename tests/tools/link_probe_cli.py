@@ -171,7 +171,7 @@ class LinkProbe(unittest.TestCase):
                     else:
                         self.assertIn(f" on port {port} ", first)
                         peer = subprocess.run([PROBE, "check", "--to", endpoint, *self.side(0),
-                                               "--steps", "1", "--seconds", "0", "--json"],
+                                               "--steps", "1", "--seconds", "1", "--json"],
                                               capture_output=True, text=True, timeout=40)
                         self.assertEqual(peer.returncode, 0, peer.stdout + peer.stderr)
                         self.assertIsNone(json.loads(peer.stdout)["lost"])
