@@ -56,25 +56,43 @@ def resident_prompts(root):
         assert hits == [3000] * 4, hits
 
 
+def leave_during_forward(server, prompt):
+    with server.open(COMPLETIONS, completion(prompt, stream=True)):
+        end = time.monotonic() + 5
+        while "stand-in: slow forward" not in server.log.read_text():
+            assert time.monotonic() < end, "the next turn never started"
+            time.sleep(0.01)
+
+
 def abandoned_turn_keeps_the_conversation(root):
-    for warmed, drive in ((False, False), (True, False), (True, True)):
-        flags = ("--reopen", root / "store") if drive else ()
-        with run(root, "--chunk", "256", "--max-context", "4096", *flags) as server:
-            turn = "p" * 2000 if warmed else ""
-            if warmed:
-                reply(server, turn, max_tokens=1)
-            left = turn + SLOW + "a" * 1000
-            with server.open(COMPLETIONS, completion(left, stream=True)):
-                end = time.monotonic() + 5
-                while "stand-in: slow forward" not in server.log.read_text():
-                    assert time.monotonic() < end, "the next turn never started"
-                    time.sleep(0.01)
-            if drive:
-                # Evict before retrying. Only the earlier whole prompt has a snapshot with logits.
-                reply(server, "unrelated")
-            usage = reply(server, left + "again")["usage"]
-            expected = len(turn) if drive else len(turn) + 256
-            assert usage["prompt_tokens_details"]["cached_tokens"] == expected, (expected, usage)
+    turn = "p" * 2000
+    left = turn + SLOW + "a" * 1000
+    with run(root, "--chunk", "256", "--max-context", "4096") as server:
+        reply(server, turn, max_tokens=1)
+        leave_during_forward(server, left)
+        usage = reply(server, left + "again")["usage"]
+        assert usage["prompt_tokens_details"]["cached_tokens"] == len(turn) + 256, usage
+
+
+def abandoned_cold_read(root):
+    left = SLOW + "a" * 1000
+    with run(root, "--chunk", "256", "--max-context", "4096") as server:
+        leave_during_forward(server, left)
+        usage = reply(server, left + "again")["usage"]
+        assert usage["prompt_tokens_details"]["cached_tokens"] == 256, usage
+
+
+def abandoned_turn_on_drive(root):
+    turn = "p" * 2000
+    left = turn + SLOW + "a" * 1000
+    with run(root, "--chunk", "256", "--max-context", "4096", "--reopen", root / "store") as server:
+        reply(server, turn, max_tokens=1)
+        leave_during_forward(server, left)
+        # Evict before retrying. Only the earlier whole prompt has a snapshot with logits.
+        reply(server, "unrelated")
+        usage = reply(server, left + "again")["usage"]
+        assert usage["prompt_tokens_details"]["cached_tokens"] == len(turn), usage
+        assert "2000 tokens from the drive" in server.log.read_text() or "slot 0 drive" in server.log.read_text()
 
 
 def earlier_prompt_keeps_the_longer_turn(root):
@@ -85,6 +103,19 @@ def earlier_prompt_keeps_the_longer_turn(root):
             reply(server, prompt)
         usage = reply(server, longer + "next")["usage"]
         assert usage["prompt_tokens_details"]["cached_tokens"] >= 6000, usage
+
+
+def earlier_prompt_keeps_the_stopped_turn(root):
+    turn = "p" * 2000
+    left = turn + SLOW + "a" * 1000
+    with run(root, "--sessions", "2", "--chunk", "256", "--max-context", "4096") as server:
+        reply(server, "unrelated")
+        reply(server, turn, max_tokens=1)
+        leave_during_forward(server, left)
+        # The stopped read has no snapshot at its last forward, but its live state goes past turn.
+        reply(server, turn, max_tokens=1)
+        usage = reply(server, left + "again")["usage"]
+        assert usage["prompt_tokens_details"]["cached_tokens"] == len(turn) + 256, usage
 
 
 def replay_beside_its_busy_slot(root):
@@ -224,7 +255,8 @@ def entry_mac_reserve(root):
             proc.wait(timeout=10)
 
 
-CASES = [abandoned_prefill, abandoned_turn_keeps_the_conversation, resident_prompts,
+CASES = [abandoned_prefill, abandoned_turn_keeps_the_conversation, abandoned_cold_read,
+         abandoned_turn_on_drive, resident_prompts, earlier_prompt_keeps_the_stopped_turn,
          earlier_prompt_keeps_the_longer_turn, replay_beside_its_busy_slot, equal_prompts_overlap, invalid_spec_blocks,
          scheduler_metrics, speculation_counters, entry_mac_reserve]
 
