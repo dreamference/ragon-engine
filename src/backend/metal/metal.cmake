@@ -183,6 +183,7 @@ target_compile_definitions(ragon-metal-serve-pictures-tests PRIVATE
 target_compile_options(ragon-metal-serve-pictures-tests PRIVATE -xobjective-c++ -fobjc-arc -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(ragon-metal-serve-pictures-tests PRIVATE ragon_metal ragon_api_host ragon_images)
 add_test(NAME metal_serve_pictures COMMAND ragon-metal-serve-pictures-tests)
+add_test(NAME metal_repeated_ring COMMAND ragon-metal-serve-pictures-tests --repeated-ring)
 # Whether a stage of the three-Mac advisor chain may load, from the shard headers: host only, no GPU.
 add_executable(ragon-mac-stage-tests tests/mac_stage_tests.cpp src/advisor/mac_stage.cpp)
 target_compile_features(ragon-mac-stage-tests PRIVATE cxx_std_20)

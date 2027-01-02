@@ -323,6 +323,35 @@ void stopped_picture(Bench& b, Model& m) {
         "stopped_picture: resume at row 128 with identical logits and KV bytes, reused " + std::to_string(resumed.cached));
 }
 
+#ifdef RAGON_BACKEND_METAL
+// Exercise both reading orders on a wrapped ring, across several windows and a short final chunk.
+void repeated_ring(const std::string& dir, bool layer_major) {
+  ::setenv("RAGON_METAL_LAYER_MAJOR", layer_major ? "1" : "0", 1);
+  ::setenv("RAGON_METAL_PREFILL_WINDOW", "2", 1);
+  Queue q;
+  q.open();
+  Model m;
+  m.load(q, dir, 1024, 128);
+  m.draft_load(dir + "/draft");
+  m.sparse_head_load(dir + "/sparse-head");
+  m.slots_init(1, 4, false);
+  const auto prompt = text(7 * 128 + 10, 21);
+  const std::vector<uint32_t> ids(prompt.begin(), prompt.end());
+  std::vector<uint8_t> first;
+  int different = 0;
+  for (int read = 0; read <= 8; ++read) {
+    m.reset();
+    m.prefill(ids.data(), int(ids.size()));
+    m.snap_save(0, true);
+    const auto ring = m.snap_state(0, 0, false).at(1);
+    if (!read) first.assign(ring.p, ring.p + ring.n);
+    else if (!std::equal(first.begin(), first.end(), ring.p, ring.p + ring.n)) ++different;
+  }
+  check(!first.empty() && different == 0, std::string("repeated_ring: ") + (layer_major ? "layer" : "chunk") +
+        " order, " + std::to_string(different) + " of 8 whole reads differ");
+}
+#endif
+
 // A text prompt whose client leaves at any moment of the read, in both reading orders: read on from the rows prefill_rows()
 // reports, the prompt ends in the logits, K/V rows, recurrent state and drafter ring of one read at once. In layer order
 // the ring is written only behind the last window: a count inside the windows would leave the drafter without its rows, and
@@ -491,13 +520,20 @@ void line(Bench& b) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   ::setenv("RAGON_METAL_ANE", "0", 1);
   ::setenv("RAGON_METAL_PROJ", "fp8", 1);  // with Q4, 1 to 9 of 100 equal runs on an M5 Pro gave other logits, text too
   ::setenv("RAGON_METAL_SERVE_HOST_LOOP", "1", 1);
   const std::string dir = make_temp_dir("metal-serve-pictures");
   made::write(dir, 1024);
   made::write_tokenizer(dir);
+#ifdef RAGON_BACKEND_METAL
+  if (argc == 2 && std::string(argv[1]) == "--repeated-ring") {
+    for (bool layer_major : {false, true}) repeated_ring(dir, layer_major);
+    std::filesystem::remove_all(dir);
+    return failures ? 1 : 0;
+  }
+#endif
   for (const int slots : {3, 1})
     for (const bool draft : {false, true}) {
       Queue q;
