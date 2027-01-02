@@ -140,6 +140,7 @@ class Handler : public proxygen::RequestHandler {
   void route() { generate_responses(); }
   int resolve_adapter(Request&) { return 0; }
   void choose_drafter(Job&) {}
+  void limit_thinking(Job&) {}
   std::string model_of(const Job&) { return "fake"; }
 
   Context& ctx_;
