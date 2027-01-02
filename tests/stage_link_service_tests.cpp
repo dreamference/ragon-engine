@@ -124,12 +124,21 @@ class Peer {
     return n == 0 && SSL_get_error(ssl_.get(), n) == SSL_ERROR_ZERO_RETURN;
   }
   bool closed_without_data() {
+#ifdef _WIN32
+    constexpr int reset = WSAECONNRESET;
+#else
+    constexpr int reset = ECONNRESET;
+#endif
     if (!ssl_) return true;
     char byte;
     int n = SSL_read(ssl_.get(), &byte, 1);
+    const int code = net::error();
     if (n > 0) return false;
     int err = SSL_get_error(ssl_.get(), n);
-    return err == SSL_ERROR_ZERO_RETURN || err == SSL_ERROR_SSL || (err == SSL_ERROR_SYSCALL && n == 0);
+    // A close with our request unread resets the connection; in 2 of 200 runs Windows reported that and not the alert
+    // before it. Any other error, such as a timeout, is no end.
+    return err == SSL_ERROR_ZERO_RETURN || err == SSL_ERROR_SSL ||
+           (err == SSL_ERROR_SYSCALL && (n == 0 || code == reset));
   }
   void finish_request() {
     if (ssl_) SSL_shutdown(ssl_.get());  // Send close_notify. The peer may still send its answer.
