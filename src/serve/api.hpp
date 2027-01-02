@@ -265,19 +265,13 @@ class OutputParser {
    public:
     void feed(const std::string& text);
     void after_call();
-    // An unmatched backtick is literal. Only a marker on a later line of the same paragraph
-    // can need more input to tell whether a matching backtick closes a span around it.
-    enum Position { Text, Call, Pending };
-    Position position(std::string_view candidate, bool final);
+    // At the start of a line or straight after a call, outside a fence. A code span on one line has its backtick before
+    // the marker. One that runs over lines is not followed: telling it from a lone backtick needs the text after the
+    // call, so a real call would wait for the end of the answer, or be lost to a backtick in its own argument.
+    bool call_may_open() const { return !open_ && (indent_ || adjacent_); }
 
    private:
-    void finish_ticks();
-    std::vector<size_t> unmatched_ticks_;
-    size_t ticks_ = 0;
-    bool escaped_ = false, adjacent_ = false;
-    size_t probe_at_ = 0, probe_ticks_ = 0;
-    bool probe_blank_ = false;
-
+    bool adjacent_ = false;
     void end_line();
     bool open_ = false;
     char fence_char_ = 0;

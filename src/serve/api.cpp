@@ -639,49 +639,6 @@ OutputParser::Delta OutputParser::finish(std::string& why) {
   return d;
 }
 
-// Keep possible code-span openers by delimiter width. A matching run closes its opener
-// and consumes any intervening runs as literal code.
-void OutputParser::FenceTracker::finish_ticks() {
-  if (ticks_ == 0) return;
-  auto match = std::find(unmatched_ticks_.begin(), unmatched_ticks_.end(), ticks_);
-  if (match == unmatched_ticks_.end() && escaped_) {
-    --ticks_;
-    match = std::find(unmatched_ticks_.begin(), unmatched_ticks_.end(), ticks_);
-  }
-  if (match != unmatched_ticks_.end()) unmatched_ticks_.erase(match, unmatched_ticks_.end());
-  else if (ticks_) unmatched_ticks_.push_back(ticks_);
-  ticks_ = 0;
-  escaped_ = false;
-}
-
-OutputParser::FenceTracker::Position OutputParser::FenceTracker::position(std::string_view candidate, bool final) {
-  if (open_ || (!indent_ && !adjacent_)) return Text;
-  if (unmatched_ticks_.empty() || probe_at_ == std::string_view::npos) return Call;
-  auto closes_span = [&] {
-    return probe_ticks_ && std::find(unmatched_ticks_.begin(), unmatched_ticks_.end(), probe_ticks_) != unmatched_ticks_.end();
-  };
-  // Only inspect newly arrived bytes while a possible span straddles the marker.
-  for (; probe_at_ < candidate.size(); ++probe_at_) {
-    const char c = candidate[probe_at_];
-    if (c == '`') {
-      ++probe_ticks_;
-      probe_blank_ = false;
-      continue;
-    }
-    if (closes_span()) return Text;
-    probe_ticks_ = 0;
-    if (c == '\n') {
-      if (probe_blank_) {
-        probe_at_ = std::string_view::npos;
-        return Call;
-      }
-      probe_blank_ = true;
-    } else if (c != ' ' && c != '\t' && c != '\r') probe_blank_ = false;
-  }
-  if (!final) return Pending;
-  return closes_span() ? Text : Call;
-}
-
 void OutputParser::FenceTracker::after_call() {
   *this = FenceTracker{};
   indent_ = false;
@@ -689,18 +646,8 @@ void OutputParser::FenceTracker::after_call() {
 }
 
 void OutputParser::FenceTracker::feed(const std::string& text) {
-  if (text.empty()) return;
-  adjacent_ = false;
-  probe_at_ = probe_ticks_ = 0;
-  probe_blank_ = false;
   for (char c : text) {
-    if (!open_) {
-      if (c == '`') ++ticks_;
-      else {
-        finish_ticks();
-        escaped_ = c == '\\' && !escaped_;
-      }
-    }
+    if (c != ' ' && c != '\t' && c != '\r' && c != '\n') adjacent_ = false;  // blanks between two calls are no prose
     if (c == '\n') {
       end_line();
       continue;
@@ -728,11 +675,9 @@ void OutputParser::FenceTracker::feed(const std::string& text) {
 }
 
 void OutputParser::FenceTracker::end_line() {
-  if (indent_ || open_) unmatched_ticks_.clear();
   if (run_len_ >= 3) {
     if (!open_ && (run_char_ != '`' || !info_backtick_)) {  // an opening fence may carry an info string ("```xml")
       open_ = true;
-      unmatched_ticks_.clear();
       fence_char_ = run_char_;
       fence_len_ = run_len_;
     } else if (run_char_ == fence_char_ && run_len_ >= fence_len_ && !tail_) {
@@ -817,9 +762,7 @@ OutputParser::Delta OutputParser::drain(bool final, bool stopped) {
       };
       const bool call_follows = opens(kFunctionOpen) || opens(kParameterOpen);
       const bool may_follow = !call_follows && (may_open(kFunctionOpen) || may_open(kParameterOpen));
-      const auto position = call_follows || may_follow ? fence_.position(buf_, final) : FenceTracker::Text;
-      if (position == FenceTracker::Pending) break;
-      if (position == FenceTracker::Text) {
+      if (!fence_.call_may_open() || (!call_follows && !may_follow)) {
         emit_content(d, kCallOpen);
         buf_.erase(0, kCallOpen.size());
         continue;

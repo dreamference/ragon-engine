@@ -1032,14 +1032,18 @@ static void test_quoted_call_in_a_sentence_stays_text() {
     }
   };
   for (const auto& quote : {"The trace reads " + call + ".", "Use `" + loose + "` here.",
-                            "The example is ``on two lines\n" + call + "``.",
                             "The partial example is <tool_call><function=ping>" + std::string(".")})
     check(quote, quote, 0);
   check("The trace reads " + call + ".\n" + call, "The trace reads " + call + ".\n", 1);
   check("```ls -la```\n" + call, "```ls -la```\n", 1);
   check("An unmatched ` delimiter.\n" + call, "An unmatched ` delimiter.\n", 1);
   check("An escaped \\` delimiter.\n" + call + "`", "An escaped \\` delimiter.\n`", 1);
+  for (const char* gap : {"\n", "\n\n", "\r\n\r\n"}) {  // a backtick in the call's own argument closes nothing before it
+    const std::string before = std::string("The ` key.") + gap;
+    check(before + "<tool_call><function=ping></function></tool_call>\nSee `b`.", before + "\nSee `b`.", 1);
+  }
   check(call + loose, "", 2);
+  check(call + " \t" + loose + "\nDone.", " \t\nDone.", 2);  // a blank between two calls is no prose
   check("Run it.\n \t<tool_call><function=ping></function>", "Run it.\n \t", 1);
 }
 
