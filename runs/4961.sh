@@ -28,9 +28,12 @@ proof() {
         grep -Fxq "CMAKE_HOME_DIRECTORY:INTERNAL=$root" "$build/CMakeCache.txt" || return 1
     done
     cmake --build "$host" --parallel "${JOBS:-4}" --target ragon-metal-serve-standin &&
-    cmake --build "$metal" --parallel "${JOBS:-4}" --target ragon-serve &&
+    cmake --build "$metal" --parallel "${JOBS:-4}" --target ragon-serve ragon-metal-serve-pictures-tests &&
+    passed "$host" layers &&
+    passed "$host" layers_selftest &&
     passed "$host" metal_parity &&
     passed "$host" metal_spec_block &&
+    passed "$metal" metal_serve_pictures &&
     passed "$metal" metal_pictures
 }
 result=FAIL
