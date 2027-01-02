@@ -358,6 +358,10 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : Engine(opts) 
   s_ = &sessions_[0];
   ckpt_slots_.resize(std::max(opts_.prefix_checkpoints, 0));  // each allocated when first written (save_checkpoint)
   loadprof::mark("sessions, checkpoints");
+  // Before the drafter's buffers: alloc_drafter turns the tree off for the bulk-copy attention.
+  if (const char* e = std::getenv("RAGON_ATTN_BULK")) opts_.attention_bulk = std::atoi(e) != 0;
+  kernels::set_attention_bulk(opts_.attention_bulk);
+  if (opts_.attention_bulk) std::fprintf(stderr, "attention: bulk-copy tiles\n");
   if (!opts_.draft_dir.empty()) {
     load_drafters();
     loadprof::mark("drafter weights");
@@ -397,11 +401,6 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : Engine(opts) 
 #endif
   kernels::set_pdl(pdl);
   if (pdl) std::fprintf(stderr, "programmatic dependent launch on\n");
-  bool bulk = opts_.attention_bulk;
-  if (const char* e = std::getenv("RAGON_ATTN_BULK")) bulk = std::atoi(e) != 0;
-  kernels::set_attention_bulk(bulk);
-  opts_.attention_bulk = bulk;
-  if (bulk) std::fprintf(stderr, "attention: bulk-copy tiles\n");
   int prefetch = opts_.attention_prefetch;
   if (const char* e = std::getenv("RAGON_ATTN_PREFETCH")) prefetch = std::atoi(e);
   kernels::set_attention_prefetch(prefetch);
@@ -418,7 +417,7 @@ Engine::Engine(const std::string& model_dir, EngineOptions opts) : Engine(opts) 
     for (int i = 0; i < c.layers; ++i) n_full += c.full_attention[i] ? 1 : 0;
     if (fp8) {
       if (scales.empty()) throw std::runtime_error("kv-fp8: no scales (--kv-fp8-scales / RAGON_KV_FP8_SCALES)");
-      if (bulk) throw std::runtime_error("kv-fp8: not with bulk-copy attention tiles (RAGON_ATTN_BULK)");
+      if (opts_.attention_bulk) throw std::runtime_error("kv-fp8: not with bulk-copy attention tiles (RAGON_ATTN_BULK)");
       if (kernels::attention_chunk() % 32) throw std::runtime_error("kv-fp8: the attention chunk is off the 32 grid");
       load_kv_fp8_scales(scales, n_full);
       const char* me = std::getenv("RAGON_KV_FP8_MIRROR");  // 0: M1 only (every read rounded on chip)
