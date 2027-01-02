@@ -126,6 +126,43 @@ extern "C" int setsockopt(int fd, int level, int name, const void* value, sockle
 }
 #endif
 
+struct LinkHeld {
+  size_t received = 0, out = 0, assembling = 0;
+  uint64_t waiting = 0;
+  bool empty() const { return received == 0 && out == 0 && assembling == 0 && waiting == 0; }
+};
+
+template <typename Tag>
+struct LinkAccess {
+  static inline auto read = +[](const Link&) -> size_t { return 0; };
+};
+template <typename Tag, auto member>
+struct RevealMapSize {
+  static inline const bool set = (LinkAccess<Tag>::read = +[](const Link& l) { return (l.*member).size(); }, true);
+};
+struct TagReceived {};
+struct TagOut {};
+struct TagAssembling {};
+template struct RevealMapSize<TagReceived, &Link::received_>;
+template struct RevealMapSize<TagOut, &Link::out_>;
+template struct RevealMapSize<TagAssembling, &Link::assembling_>;
+
+struct LinkLockAndWaiting {
+  static inline std::mutex Link::* mu = nullptr;
+  static inline uint64_t Link::* waiting = nullptr;
+};
+template <std::mutex Link::* mu_m, uint64_t Link::* wait_m>
+struct RevealLockAndWaiting {
+  static inline const bool set = (LinkLockAndWaiting::mu = mu_m, LinkLockAndWaiting::waiting = wait_m, true);
+};
+template struct RevealLockAndWaiting<&Link::mu_, &Link::waiting_>;
+
+LinkHeld held_in(Link& l) {
+  std::lock_guard lk(l.*LinkLockAndWaiting::mu);
+  return {LinkAccess<TagReceived>::read(l), LinkAccess<TagOut>::read(l), LinkAccess<TagAssembling>::read(l),
+          l.*LinkLockAndWaiting::waiting};
+}
+
 namespace {
 
 int failures = 0;
@@ -2373,6 +2410,231 @@ void test_sessions_churn() {
                                                            std::to_string(p.l1->stats().connections) + " connections");
 }
 
+// Every way a session or connection ends leaves the session and waiting-byte counts at zero, even after thousands of
+// conversations: finished, cancelled (crossing an empty or non-empty reply), refused, epoch aborted, and connection lost
+// with partial fragments, unread messages, due credit and unread replies.
+void test_sessions_ways_out() {
+  Model m;
+  m.row_bytes = 4096;
+  const auto calm = [](Link& l) {
+    for (const auto t = Clock::now(); !held_in(l).empty() && since_ms(t) < 5000;) std::this_thread::sleep_for(Ms(1));
+    return held_in(l).empty();
+  };
+  {
+    FrontConfig fc;
+    fc.chunk_rows = 16;
+    fc.decode_deadline = Ms(20000);
+    Pair p(m, fc, Us(0), false);
+    std::atomic<int> wrong{0};
+    std::vector<std::thread> asking;
+    for (uint32_t i = 0; i < 4; ++i)
+      asking.emplace_back([&, i] {
+        const auto prompt = prompt_of(32 + i, 10 + i);
+        const auto want = reference(m, prompt, 3);
+        for (int k = 0; k < 600; ++k) {
+          const Result r = p.front->generate(prompt, 3);
+          if (r.code != Code::kNone || r.tokens != want) ++wrong;
+        }
+      });
+    for (auto& t : asking) t.join();
+    expect(wrong == 0 && p.l1->stats().connections == 1, "ways out, 2400 finished: one connection, exact answers");
+    expect(calm(*p.l0) && calm(*p.l1), "ways out, 2400 finished: zero sessions and zero waiting bytes on both ends");
+  }
+
+  OwnKey k0 = random_key(), k1 = random_key();
+  LinkConfig c1 = config(m, 1, true, k1, {k0.pub}), c0 = config(m, 0, false, k0, {k1.pub});
+  c0.ping_every = c1.ping_every = c0.dead_after = c1.dead_after = Ms(20000);
+  c0.reconnect_min = Ms(10);
+  c0.reconnect_max = Ms(50);
+  Link l1(c1);
+  c0.port = l1.port();
+
+  // Lost connection with begun fragments, unread complete messages, due credit, and unread replies in out_.
+  {
+    RawPeer bad(c0, false);
+    expect(bad.up() && l1.wait_up(Ms(3000)), "ways out, lost peer: connected");
+    for (uint32_t s = 1; s <= 8; ++s) {
+      Header part = of_kind(Kind::Rows, flag::kMore, 1);
+      part.session = s;
+      bad.put(part, std::vector<uint8_t>(m.row_bytes, 1));
+    }
+    for (uint32_t s = 9; s <= 16; ++s) {
+      Header open = of_kind(Kind::Open);
+      open.session = s;
+      bad.put(open, std::vector<uint8_t>(48, 2));
+    }
+    for (const auto t = Clock::now(); held_in(l1).received < 16 && since_ms(t) < 3000;) std::this_thread::sleep_for(Ms(1));
+    Event e;
+    for (int i = 0; i < 4 && SmallPair::message(l1, &e, Ms(1000)); ++i) {
+      Header err = of_kind(Kind::Error);
+      err.session = e.msg.h.session;
+      l1.send(e.epoch, err, std::vector<uint8_t>(60, 5), Ms(0));
+    }
+  }
+  for (const auto t = Clock::now(); l1.epoch() != 0 && since_ms(t) < 5000;) std::this_thread::sleep_for(Ms(1));
+  expect(l1.epoch() == 0 && held_in(l1).empty(), "ways out, lost peer: drop clears received, out, assembling and waiting");
+
+  // Reconnect with a real peer link, abort an active epoch with unread messages, reconnect again, then churn 3,200
+  // mixed-exit sessions (finished, cancelled crossing 0-byte ACK or 16-byte TOKEN, refused OPEN) on one connection.
+  Link l0(c0);
+  expect(l0.wait_up(Ms(5000)) && l1.wait_up(Ms(5000)), "ways out, epoch abort: reconnected");
+  const uint32_t aborted = l1.epoch();
+  for (int i = 0; i < 12; ++i) {
+    uint32_t id = 0;
+    expect(l0.open(l0.epoch(), of_kind(Kind::Open), std::vector<uint8_t>(64, 3), &id) == Code::kNone, "ways out: queued");
+  }
+  for (const auto t = Clock::now(); held_in(l1).received < 12 && since_ms(t) < 3000;) std::this_thread::sleep_for(Ms(1));
+  l1.abort_epoch(aborted);
+  for (const auto t = Clock::now(); (l0.epoch() == 0 || l0.epoch() == aborted || l1.epoch() != l0.epoch()) && since_ms(t) < 5000;)
+    std::this_thread::sleep_for(Ms(1));
+  const uint32_t epoch = l1.epoch();
+  expect(epoch != 0 && epoch != aborted, "ways out, epoch abort: new epoch up");
+  // Drain events from earlier epochs on both unowned links before starting the new connection's churn.
+  for (Link* l : {&l0, &l1}) {
+    Event stale;
+    while (l->next(&stale, Ms(0)))
+      if (stale.type == Event::Type::kUp && stale.epoch == epoch) break;
+  }
+  expect(held_in(l0).empty() && held_in(l1).empty(), "ways out, epoch abort: counts start at zero on the new epoch");
+
+  std::atomic<bool> serve{true};
+  std::atomic<int> taken1{0};
+  std::thread stage1([&] {
+    Event e;
+    while (serve) {
+      if (!l1.next(&e, Ms(5), epoch) || e.type != Event::Type::kMessage) continue;
+      ++taken1;
+      const uint32_t id = e.msg.h.session;
+      if (e.msg.h.kind == Kind::Open && id % 3 == 0) {
+        Header err = of_kind(Kind::Error);
+        err.session = id;
+        l1.send(e.epoch, err, std::vector<uint8_t>(60, 7), Ms(5000));
+      } else if (e.msg.h.kind == Kind::Rows) {
+        const bool empty_ack = id % 6 == 1;
+        Header ans = of_kind(empty_ack ? Kind::Ack : Kind::Token, 0, empty_ack ? 0 : 1);
+        ans.session = id;
+        l1.send(e.epoch, ans, std::vector<uint8_t>(empty_ack ? 0 : kPickBytes, 4), Ms(5000));
+      }
+    }
+  });
+
+  constexpr int kRounds = 200, kBatch = 16;  // 3,200 mixed-exit sessions on one connection
+  int finished = 0, cancelled = 0, refused = 0;
+  for (int r = 0; r < kRounds; ++r) {
+    for (int i = 0; i < kBatch; ++i) {
+      uint32_t id = 0;
+      expect(l0.open(epoch, of_kind(Kind::Open), std::vector<uint8_t>(48, 1), &id) == Code::kNone, "ways out: open");
+      if (id % 3 != 0) {
+        Header rows = of_kind(Kind::Rows, 0, 1);
+        rows.session = id;
+        expect(l0.send(epoch, rows, std::vector<uint8_t>(m.row_bytes, 2), Ms(5000)) == Code::kNone, "ways out: rows");
+        if (id % 3 == 1) {
+          Header cancel = of_kind(Kind::Cancel);
+          cancel.session = id;
+          expect(l0.send(epoch, cancel, {}, Ms(5000)) == Code::kNone, "ways out: cancel");
+          ++cancelled;
+        }
+      }
+    }
+    for (int got = 0; got < kBatch;) {
+      Event e;
+      if (!l0.next(&e, Ms(5000), epoch)) break;
+      if (e.type != Event::Type::kMessage) continue;
+      ++got;
+      const uint32_t id = e.msg.h.session;
+      if (id % 3 == 0) {
+        Header cancel = of_kind(Kind::Cancel);
+        cancel.session = id;
+        expect(e.msg.h.kind == Kind::Error && l0.send(epoch, cancel, {}, Ms(5000)) == Code::kNone, "ways out: refused");
+        ++refused;
+      } else if (id % 3 == 2) {
+        Header close = of_kind(Kind::Close);
+        close.session = id;
+        expect(e.msg.h.kind == Kind::Token && l0.send(epoch, close, {}, Ms(5000)) == Code::kNone, "ways out: close");
+        ++finished;
+      }
+    }
+  }
+  const int want_taken1 = 2 * refused + 3 * (cancelled + finished);
+  for (const auto t = Clock::now(); taken1.load() < want_taken1 && since_ms(t) < 10000;)
+    std::this_thread::sleep_for(Ms(1));
+  serve = false;
+  stage1.join();
+  expect(finished + cancelled + refused == kRounds * kBatch && taken1.load() == want_taken1 && calm(l0) && calm(l1),
+         "ways out, 3200 mixed sessions: all counts return to zero on both ends");
+  expect(l0.epoch() == epoch && l1.epoch() == epoch && held_in(l0).empty() && held_in(l1).empty(),
+         "ways out, 3200 mixed sessions: same connection, received=0 out=0 assembling=0 waiting=0");
+
+  // Because zero sessions leaked, all 256 session slots still fit unread on this connection, and the 257th ends it.
+  for (size_t i = 0; i < kMostSessions; ++i) {
+    uint32_t id = 0;
+    expect(l0.open(epoch, of_kind(Kind::Open), {1}, &id) == Code::kNone, "ways out: probe open");
+  }
+  for (const auto t = Clock::now(); held_in(l1).received < kMostSessions && l1.epoch() == epoch && since_ms(t) < 5000;)
+    std::this_thread::sleep_for(Ms(1));
+  expect(l1.epoch() == epoch && held_in(l1).received == kMostSessions &&
+             held_in(l1).waiting == kMostSessions * (1 + kMessageCost),
+         "ways out: full 256-session budget fits after 3200 mixed sessions (" + l1.stats().last_failure + ")");
+  uint32_t extra = 0;
+  expect(l0.open(epoch, of_kind(Kind::Open), {1}, &extra) == Code::kNone, "ways out: 257th open queued");
+  for (const auto t = Clock::now(); l1.epoch() == epoch && since_ms(t) < 5000;) std::this_thread::sleep_for(Ms(1));
+  const std::string why = l1.stats().last_failure;
+  l0.stop();
+  for (const auto t = Clock::now(); l1.epoch() != 0 && since_ms(t) < 5000;) std::this_thread::sleep_for(Ms(1));
+  expect(why == "the peer has more than 256 sessions in the link" && held_in(l1).empty(),
+         "ways out: 257th session ends the connection and clears counts (" + why + ")");
+}
+
+// One session sending a single max_message (64 MiB) ROWS message beside seven small conversations stays far below 1 GiB.
+void test_messages_honest_large() {
+  Model m;
+  m.row_bytes = 32768;
+  OwnKey k0 = random_key(), k1 = random_key();
+  LinkConfig c1 = config(m, 1, true, k1, {k0.pub}), c0 = config(m, 0, false, k0, {k1.pub});
+  c0.ping_every = c1.ping_every = c0.dead_after = c1.dead_after = Ms(20000);
+  Link l1(c1);
+  c0.port = l1.port();
+  Link l0(c0);
+  expect(l0.wait_up(Ms(3000)) && l1.wait_up(Ms(3000)), "large honest: connected");
+  const uint32_t epoch = l0.epoch();
+  uint32_t big_id = 0;
+  expect(l0.open(epoch, of_kind(Kind::Open), {}, &big_id) == Code::kNone, "large honest: empty OPEN leaves 64 MiB window");
+  Header big = of_kind(Kind::Rows, 0, 2048);  // 2,048 x 32 KiB = 64 MiB = cfg_.max_message
+  big.session = big_id;
+  expect(l0.send(epoch, big, std::vector<uint8_t>(64ull << 20, 9), Ms(0)) == Code::kNone, "large honest: 64 MiB ROWS queued");
+  Header close = of_kind(Kind::Close);
+  close.session = big_id;
+  expect(l0.send(epoch, close, {}, Ms(0)) == Code::kNone, "large honest: CLOSE queued");
+  for (int i = 0; i < 7; ++i) {
+    uint32_t id = 0;
+    expect(l0.open(epoch, of_kind(Kind::Open), std::vector<uint8_t>(64, 1), &id) == Code::kNone, "large honest: small OPEN");
+    Header small = of_kind(Kind::Rows, 0, 1);
+    small.session = id;
+    expect(l0.send(epoch, small, std::vector<uint8_t>(m.row_bytes, 2), Ms(0)) == Code::kNone, "large honest: small ROWS");
+    Header end = of_kind(i % 2 ? Kind::Close : Kind::Cancel);
+    end.session = id;
+    expect(l0.send(epoch, end, {}, Ms(0)) == Code::kNone, "large honest: small end");
+  }
+  const uint64_t want_waiting = (64ull << 20) + 7 * (64 + uint64_t(m.row_bytes)) + 24 * kMessageCost;
+  for (const auto t = Clock::now(); held_in(l1).waiting < want_waiting && l1.epoch() == epoch && since_ms(t) < 30000;)
+    std::this_thread::sleep_for(Ms(1));
+  const LinkHeld peak = held_in(l1);
+  expect(l1.epoch() == epoch && peak.received == 8 && peak.waiting == want_waiting && peak.waiting < kMostWaiting,
+         "large honest: 64 MiB message beside 7 small conversations waits intact");
+  Event e;
+  int got = 0;
+  size_t largest = 0;
+  while (got < 24 && SmallPair::message(l1, &e, Ms(5000))) {
+    largest = std::max(largest, e.msg.payload.size());
+    ++got;
+  }
+  for (const auto t = Clock::now(); (!held_in(l0).empty() || !held_in(l1).empty()) && since_ms(t) < 5000;)
+    std::this_thread::sleep_for(Ms(1));
+  expect(got == 24 && largest == (64ull << 20) && l0.epoch() == epoch && l1.epoch() == epoch &&
+             held_in(l0).empty() && held_in(l1).empty(),
+         "large honest: all 24 messages read and counts return to zero");
+}
+
 // A peer that reads again after its socket was full keeps the connection. While it was full up to 8 of its PINGs each get
 // their answer; of more the first 7 and the newest do. The link's own PINGs wait by the same rule.
 void test_times_while_full() {
@@ -2524,6 +2786,8 @@ int main(int argc, char** argv) {
 #endif
       {"sessions_honest", test_sessions_honest},
       {"sessions_churn", test_sessions_churn},
+      {"sessions_ways_out", test_sessions_ways_out},
+      {"messages_honest_large", test_messages_honest_large},
       {"times_while_full", test_times_while_full},
       {"broken_candidate", test_broken_candidate},
       {"io_oom", test_io_oom},

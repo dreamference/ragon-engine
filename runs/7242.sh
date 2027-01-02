@@ -17,12 +17,15 @@ proof() {
     # By the file, not its name: a folder behind a link has two.
     [[ "$(sed -n 's/^CMAKE_HOME_DIRECTORY:[A-Z]*=//p' "$build/CMakeCache.txt")/runs/7242.sh" -ef runs/7242.sh ]] ||
         { echo "$build is no build of this checkout" >&2; return 1; }
-    cmake --build "$build" --parallel "${JOBS:-4}" --target ragon-link-tests ragon-link-cable-tests || return
-    for t in link:sessions_{begun,refused,credit,empty,honest,churn} link:messages_waiting link-cable:many_conversations; do
+    cmake --build "$build" --parallel "${JOBS:-4}" --target ragon-link-tests ragon-link-cable-tests ragon-pair-tests || return
+    for t in link:sessions_{begun,refused,credit,empty,honest,churn,ways_out} link:messages_{waiting,honest_large} link-cable:many_conversations; do
         out=$(cd "$build" && timeout 300 "./ragon-${t%%:*}-tests" "${t#*:}" 2>&1)
         printf '%s\n' "$out"
         grep -Eq "^${t#*:} +ok " <<<"$out" || { echo "the test ${t#*:} did not pass" >&2; return 1; }  # an unknown name runs nothing
     done
+    out=$(cd "$build" && timeout 300 ./ragon-pair-tests rapid-cancel 2>&1)
+    printf '%s\n' "$out"
+    grep -Eq "^all ok$" <<<"$out" || { echo "the test rapid-cancel did not pass" >&2; return 1; }
 }
 
 result=FAIL

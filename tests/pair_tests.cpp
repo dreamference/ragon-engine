@@ -46,6 +46,7 @@
 #include <nlohmann/json.hpp>
 
 #include "advisor/memory_guard.hpp"
+#include "advisor/packed_chain.hpp"
 #include "advisor/pair.hpp"
 #include "advisor/pair_run.hpp"
 #include "advisor/stage_output.hpp"
@@ -293,6 +294,40 @@ template struct Reveal<&Link::pending_deadline_>;
 template struct Reveal<&Link::up_waiters_>;
 template struct Reveal<&Link::owner_count_>;
 template struct Reveal<&Link::cv_>;
+
+struct PairLinkHeld {
+  size_t received = 0, out = 0, assembling = 0;
+  uint64_t waiting = 0;
+  bool empty() const { return received == 0 && out == 0 && assembling == 0 && waiting == 0; }
+};
+template <typename Tag>
+struct PairLinkMap {
+  static inline auto read = +[](const Link&) -> size_t { return 0; };
+};
+template <typename Tag, auto member>
+struct RevealPairLinkMap {
+  static inline const bool set = (PairLinkMap<Tag>::read = +[](const Link& l) { return (l.*member).size(); }, true);
+};
+struct PairTagReceived {};
+struct PairTagOut {};
+struct PairTagAssembling {};
+template struct RevealPairLinkMap<PairTagReceived, &Link::received_>;
+template struct RevealPairLinkMap<PairTagOut, &Link::out_>;
+template struct RevealPairLinkMap<PairTagAssembling, &Link::assembling_>;
+
+using LinkWaiting = uint64_t Link::*;
+LinkWaiting link_waiting();
+template <LinkWaiting member>
+struct RevealWaiting {
+  friend LinkWaiting link_waiting() { return member; }
+};
+template struct RevealWaiting<&Link::waiting_>;
+
+PairLinkHeld pair_held_in(Link& l) {
+  std::lock_guard lk(l.*Private<std::mutex Link::*>::get());
+  return {PairLinkMap<PairTagReceived>::read(l), PairLinkMap<PairTagOut>::read(l),
+          PairLinkMap<PairTagAssembling>::read(l), l.*link_waiting()};
+}
 
 namespace {
 
@@ -8177,6 +8212,151 @@ void test_together_single() {
   }
 }
 
+// Sending and cancelling more than kMostSessions requests quickly through the working callers (packed_chain's per-job
+// cancel stream, including 320 cancels while stage 1 is inside one run and 320 jittered back-to-back cancels, and the
+// four-place pair loop's reader-gone cancel) never drops an honest connection or leaks a session count.
+void test_rapid_cancel() {
+  const FaultsOnly quiet(Ms(100));
+  struct PipeBuf : std::streambuf {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<char> q;
+    bool closed = false;
+    char buf[4096]{};
+    void push(std::string_view s) {
+      std::lock_guard lk(mu);
+      q.insert(q.end(), s.begin(), s.end());
+      cv.notify_all();
+    }
+    void close() {
+      std::lock_guard lk(mu);
+      closed = true;
+      cv.notify_all();
+    }
+    int_type underflow() override {
+      if (gptr() < egptr()) return traits_type::to_int_type(*gptr());
+      std::unique_lock lk(mu);
+      cv.wait(lk, [&] { return !q.empty() || closed; });
+      if (q.empty()) return traits_type::eof();
+      const size_t n = std::min(q.size(), sizeof(buf));
+      for (size_t i = 0; i < n; ++i) buf[i] = q.front(), q.pop_front();
+      setg(buf, buf, buf + n);
+      return traits_type::to_int_type(*gptr());
+    }
+  };
+
+  {
+    const OwnKey k0 = key(), k1 = key();
+    Link l1(config(1, true, k1, k0, 0));
+    Link l0(config(0, false, k0, k1, l1.port()));
+    expect(l0.wait_up(Ms(3000)) && l1.wait_up(Ms(3000)), "rapid cancel, packed chain: connected");
+
+    std::promise<void> in_stage1_run, release_stage1_run;
+    const auto resume_stage1 = release_stage1_run.get_future().share();
+    std::atomic<bool> hold_once{true};
+    Standin m0(0, 0, 4, false);
+    Standin m1(1, 1, 4, false);
+    m1.set_on_run([&] {
+      if (hold_once.exchange(false)) {
+        in_stage1_run.set_value();
+        resume_stage1.wait();
+      }
+    });
+
+    PipeBuf p0, p1;
+    std::istream in0(&p0), in1(&p1);
+    std::ostringstream out_text;
+    packed::ChainLines lines(out_text);
+
+    std::thread back([&] { packed::serve_until_closed(m1, l1, in1); });
+    std::thread front([&] { packed::answer_jobs(m0, &l0, {}, nullptr, in0, lines, Ms(5000)); });
+
+    // Start job 0 and hold stage 1 inside its first run while 320 (> kMostSessions) requests are sent and cancelled.
+    p0.push("{\"id\":0,\"tokens\":[1,2,3,4,5,6,7,8,9,10,11,12],\"max_new\":4}\n");
+    expect(in_stage1_run.get_future().wait_for(Ms(5000)) == std::future_status::ready,
+           "rapid cancel, packed chain: stage 1 held inside one run");
+    std::string burst = "{\"cancel\":0}\n";
+    for (int id = 1; id <= 320; ++id) {
+      burst += "{\"id\":" + std::to_string(id) + ",\"tokens\":[1,2,3,4,5],\"max_new\":2}\n";
+      burst += "{\"cancel\":" + std::to_string(id) + "}\n";
+    }
+    p0.push(burst);
+    std::this_thread::sleep_for(Ms(30));
+    release_stage1_run.set_value();
+
+    // Then 320 more back-to-back requests cancelled at microsecond offsets across queueing, OPEN and chunk 0.
+    for (int id = 1001; id <= 1320; ++id) {
+      p0.push("{\"id\":" + std::to_string(id) + ",\"tokens\":[2,3,4,5,6,7,8,9],\"max_new\":2}\n");
+      if (id % 5 != 0) std::this_thread::sleep_for(std::chrono::microseconds((id % 5) * 25));
+      p0.push("{\"cancel\":" + std::to_string(id) + "}\n");
+    }
+
+    const auto final_prompt = prompt_of(9, 88);
+    nlohmann::ordered_json last_job{{"id", 9999}, {"tokens", final_prompt}, {"max_new", 4}};
+    p0.push(last_job.dump() + "\n");
+    p0.close();
+    front.join();
+    p1.close();
+    back.join();
+
+    int burst_cancelled = 0;
+    std::vector<uint32_t> final_ids;
+    std::istringstream replies(out_text.str());
+    for (std::string line; std::getline(replies, line);) {
+      if (line.empty()) continue;
+      const auto j = nlohmann::json::parse(line);
+      const int id = j.at("id").get<int>();
+      if (id >= 0 && id <= 320 && j.value("error", "") == "cancelled") ++burst_cancelled;
+      if (id == 9999 && !j.contains("error")) final_ids = j.at("ids").get<std::vector<uint32_t>>();
+    }
+    expect(burst_cancelled == 321,
+           "rapid cancel, packed chain: burst of 321 cancelled during one stage-1 run (" + std::to_string(burst_cancelled) + ")");
+    expect(final_ids == standin::reference(kModel, final_prompt, 4),
+           "rapid cancel, packed chain: final uncancelled answer matches reference");
+    expect(l0.stats().connections == 1 && l1.stats().connections == 1,
+           "rapid cancel, packed chain: one connection throughout 641 rapid cancellations");
+    expect(observed([&] { return pair_held_in(l0).empty() && pair_held_in(l1).empty(); }),
+           "rapid cancel, packed chain: zero sessions and waiting bytes left in either link");
+  }
+
+  // Four-conversation driver loop (as ragon-glm53-pair drives it with reader_gone): cancelling during a slow stage-1 run
+  // stops the queue without opening 256 sessions or dropping the connection.
+  {
+    std::atomic<bool> gone{false};
+    Together t(4, {}, 0, std::chrono::microseconds(100), {}, std::chrono::microseconds(4000));
+    std::mutex q_mu;
+    size_t next = 0;
+    constexpr size_t kJobs = 320;
+    const auto worker = [&] {
+      GenerateConfig g = gen(20);
+      g.chunk_deadline = g.decode_deadline = Ms(30000);
+      g.cancel = &gone;
+      for (;;) {
+        size_t idx = 0;
+        {
+          std::lock_guard lk(q_mu);
+          if (next >= kJobs || gone.load()) return;
+          idx = next++;
+        }
+        (void)t.driver.generate(prompt_of(16, uint32_t(90 + (idx % 7))), g);
+      }
+    };
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 4; ++i) threads.emplace_back(worker);
+    expect(observed([&] { return t.s1.model.open_count() == 4; }), "rapid cancel, 4 places: all four running on stage 1");
+    gone = true;
+    for (auto& th : threads) th.join();
+    expect(t.empty() && t.model.opened.size() <= 8, "rapid cancel, 4 places: loop stops without piling up sessions");
+    expect(t.dial.stats().connections == 1 && t.s1.link->stats().connections == 1,
+           "rapid cancel, 4 places: connection stays up");
+    const auto check_p = prompt_of(10, 99);
+    expect(t.ask({check_p, 4}).get().tokens == standin::reference(kModel, check_p, 4),
+           "rapid cancel, 4 places: next honest answer matches reference");
+    expect(observed([&] { return pair_held_in(t.dial).empty() && pair_held_in(*t.s1.link).empty(); }),
+           "rapid cancel, 4 places: zero sessions and waiting bytes left in either link");
+  }
+}
+
 int main(int argc, char** argv) {
   void* pc[1];
   call_stack(pc, 1);  // loads its library now, not inside an allocation
@@ -8253,7 +8433,8 @@ int main(int argc, char** argv) {
                {"mailbox-lost-reply", test_mailbox_lost_reply},
                {"together-failures", test_together_failures}, {"together-reuse", test_together_reuse},
                {"together-drafts-reuse", test_together_drafts_reuse},
-               {"together-single", test_together_single}};
+               {"together-single", test_together_single},
+               {"rapid-cancel", test_rapid_cancel}};
   int ran = 0;
   for (const Case& c : cases) {
     if (only.empty() || only == c.name) {
