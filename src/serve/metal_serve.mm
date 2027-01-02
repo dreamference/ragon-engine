@@ -66,6 +66,7 @@
 #include <algorithm>
 #include <bit>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <climits>
@@ -1760,7 +1761,15 @@ int main(int argc, char** argv, char** envp) try {
       else if (a == "--api-key") api_key = next();
       else if (a == "--pretokenizer") pretokenizer = next();
       else if (a == "--draft") draft_dir = next();
-      else if (a == "--spec-block") spec_block = std::atoi(next().c_str());
+      else if (a == "--spec-block") {
+        const auto value = next();
+        const auto end = value.data() + value.size();
+        const auto parsed = std::from_chars(value.data(), end, spec_block);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || spec_block < 2 || spec_block > 15) {
+          std::fprintf(stderr, "--spec-block needs an integer from 2 to 15\n");
+          return 2;
+        }
+      }
       else if (a == "--sparse-head-dir") sparse_head_dir = next();
       else if (a == "--sessions") requested_sessions = std::atoi(next().c_str());
       else if (a == "--reopen") reopen = next();
@@ -1946,6 +1955,10 @@ int main(int argc, char** argv, char** envp) try {
       m.draft_load(draft_dir);
       if (spec_block <= 0) spec_block = kSpecBlock;
       spec_block = std::min(spec_block, m.draft_block());
+      if (spec_block < 2) {
+        std::fprintf(stderr, "metal serve: drafter block must support at least two rows\n");
+        return 2;
+      }
       // the drafter's sparse head (its own "drafter head: ..." line), <draft>/sparse-head without the flag
       m.sparse_head_load(head_dir);
       std::fprintf(stderr, "metal serve: drafter %s, block %d\n", draft_dir.c_str(), spec_block);

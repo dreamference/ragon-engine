@@ -67,7 +67,7 @@ class RowMasks {
 class Model {
  public:
   static constexpr int kVocab = 384, kEnd = 257, kNoLogits = 260, kFails = 261, kNoRows = 1, kSlow = 2, kLong = 3,
-                       kBlock = 16;
+                       kBlock = 8;
   std::vector<int> eos_ids{kEnd};
 
   static SlotShape plan_shape(const std::string&, const std::string& draft_dir, int chunk) {
@@ -205,7 +205,7 @@ class Model {
   // The last token and the B-1 behind it go in, the token behind each comes out; spec_commit keeps the first k rows.
   int speculate(uint32_t last, int pos, int B, const std::vector<int>& banned, uint32_t* out, const SpecSampling*, bool defer,
                 const std::vector<uint32_t>*, RowMasks* masks) {
-    if (!has_draft_ || masks || !defer || at().tokens != pos || B < 1 || B > kBlock)
+    if (!has_draft_ || masks || !defer || at().tokens != pos || B < 2 || B > kBlock)
       throw std::logic_error("stand-in: a block that the server does not ask for");
     right(pos);
     const bool longer = last == uint32_t(kLong) || holds(cur_, pos, kLong);
