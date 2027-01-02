@@ -246,14 +246,25 @@ void no_record_option() {
 }
 
 void record_trust() {
-  Stage stage;
-  for (auto [own, trusted] : {std::pair{other, middle}, std::pair{previous, other}}) {
-    for (auto request : {"advisor-record\n", "advisor-probe 1\n"}) {
-      Peer peer(stage.listener.port(), own, trusted.pub);
-      require(!peer.send(request) || peer.closed_without_data(), "unpinned connection returned application data");
+  // A reset can take an answer away before the caller reads it, so what the listener wrote is counted as well.
+  std::atomic<int> writes{0};
+  auto counted = [&writes](SSL* ssl, const void* bytes, int size) {
+    if (size > 0) ++writes;
+    return SSL_write(ssl, bytes, size);
+  };
+  {
+    Stage stage(3, counted);
+    for (auto [own, trusted] : {std::pair{other, middle}, std::pair{previous, other}}) {
+      for (auto request : {"advisor-record\n", "advisor-probe 1\n"}) {
+        Peer peer(stage.listener.port(), own, trusted.pub);
+        require(!peer.send(request) || peer.closed_without_data(), "unpinned connection returned application data");
+      }
     }
-  }
+  }  // The listener's thread has ended.
+  require(writes == 0, "the listener wrote application data to an unpinned connection");
+  Stage stage(3, counted);
   record(stage.listener.port());
+  require(writes > 0, "the answer to a pinned peer was not counted");
 }
 
 Json identity(const LinkConfig& c) {
