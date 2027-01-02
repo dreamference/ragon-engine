@@ -10,9 +10,22 @@ target_link_libraries(ragon_stage_model PUBLIC ragon_prefix_kv Threads::Threads)
 # The CPU tests of the advisor and its link, and the GPU ones where the build has a GPU compiler. Those that something
 # keeps out of this build are still in CTest, as Skipped, so that nobody reads a green run as complete; a build that never
 # runs CTest names them when its configuration ends. tests/advisor_tests_named.py keeps the list whole.
-set(_advisor_tests advisor_admission advisor_packed_load advisor_packed_ops advisor_packed_scripts advisor_pair
+set(_advisor_tests advisor_admission advisor_packed_load advisor_packed_ops advisor_packed_scripts advisor_pair_coverage
     advisor_pair_night advisor_pair_switch link_cable link_certificate link_probe_cli stage_link_service
     ragon-packed-chain-tests ragon-packed-half-tests ragon-packed-half-tests-long shared_memory_probe windows_memory)
+# Class declarations also name each pair case for CTest, including builds missing its libraries.
+set(pair_registry "${CMAKE_CURRENT_SOURCE_DIR}/tests/ctest_classes.txt")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${pair_registry}")
+file(STRINGS "${pair_registry}" pair_entries REGEX "^host advisor_pair_case_")
+set(pair_cases)
+foreach(entry IN LISTS pair_entries)
+  string(REPLACE "host advisor_pair_case_" "" name "${entry}")
+  if(WIN32 AND name STREQUAL "release-log")
+    continue()
+  endif()
+  list(APPEND pair_cases "${name}")
+  list(APPEND _advisor_tests "advisor_pair_case_${name}")
+endforeach()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   list(APPEND _advisor_tests advisor_pair_recovery)
 endif()
@@ -154,8 +167,12 @@ add_executable(ragon-pair-tests tests/pair_tests.cpp ${_outage_wait})
 target_include_directories(ragon-pair-tests PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 target_include_directories(ragon-pair-tests BEFORE PRIVATE tests/device_fixture)  # a host stand-in for the runtime's errors
 target_link_libraries(ragon-pair-tests PRIVATE ragon_pair)
-add_test(NAME advisor_pair COMMAND ragon-pair-tests)
-set_tests_properties(advisor_pair PROPERTIES TIMEOUT 600)  # 90 s with ten side by side, 190 s with forty on 16 cores
+foreach(name IN LISTS pair_cases)
+  add_test(NAME advisor_pair_case_${name} COMMAND ragon-pair-tests "${name}")
+  set_tests_properties(advisor_pair_case_${name} PROPERTIES TIMEOUT 600)
+endforeach()
+add_test(NAME advisor_pair_coverage COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/pair_coverage.py
+         "${CMAKE_CTEST_COMMAND}" "${CMAKE_CURRENT_BINARY_DIR}" $<TARGET_FILE:ragon-pair-tests>)
 add_executable(ragon-advisor-admission-tests tests/advisor_admission_tests.cpp)
 target_link_libraries(ragon-advisor-admission-tests PRIVATE ragon_pair)
 add_test(NAME advisor_admission COMMAND ragon-advisor-admission-tests)

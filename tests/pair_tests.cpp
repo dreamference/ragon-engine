@@ -8435,6 +8435,10 @@ int main(int argc, char** argv) {
                {"together-drafts-reuse", test_together_drafts_reuse},
                {"together-single", test_together_single},
                {"rapid-cancel", test_rapid_cancel}};
+  if (only == "--list") {
+    for (const Case& c : cases) std::puts(c.name);
+    return 0;
+  }
   int ran = 0;
   for (const Case& c : cases) {
     if (only.empty() || only == c.name) {
