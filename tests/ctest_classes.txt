@@ -127,6 +127,7 @@ host advisor_pair_case_together
 host advisor_pair_case_together-cancel
 host advisor_pair_case_together-cancel-queued
 host advisor_pair_case_together-chunks-ahead
+host advisor_pair_case_together-shared-pieces
 host advisor_pair_case_together-drafts-reuse
 host advisor_pair_case_together-failures
 host advisor_pair_case_together-middle
