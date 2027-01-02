@@ -176,6 +176,7 @@ host glm53_picks_refused
 host glm53_draft_ckpt
 gpu glm53_dsa
 gpu glm53_dsa_matrix
+gpu glm53_first_prompt_memory
 host glm53_fixtures
 host glm53_judge
 gpu glm53_kda

@@ -146,7 +146,7 @@ Sums reference(const Case& c, bool ints, const std::vector<int>& rows) {
 std::vector<int> judged_rows(int M) {
   std::vector<int> r;
   for (int m = 0; m < M; ++m)
-    if (M <= 17 || m % 64 == 0 || m % 64 == 63 || m == M - 1 || m == 8) r.push_back(m);
+    if (M <= 17 || m % 32 == 0 || m % 32 == 31 || m == M - 1 || m == 8) r.push_back(m);
   return r;
 }
 
@@ -330,10 +330,10 @@ bool check_all() {
   std::mt19937 rng(13);
   bool ok = check_faults();
   int cases = 0;
-  // Rows around the two forms' blocks, a warp's 64 rows and the group of 1,024; columns around a pair, a warp's share
+  // Rows around the three forms' blocks, a warp's rows and the group of 1,024; columns around a pair, a warp's share
   // and a block; one, two and three stages of K, and an odd and an even number of them.
-  for (int M : {1, 2, 15, 16, 17, 63, 65, 255, 256, 257, 1025})
-    for (int N : {2, 30, 32, 34, 126, 128, 130, 256, 258})
+  for (int M : {1, 2, 15, 16, 17, 63, 64, 65, 255, 256, 257, 1025})
+    for (int N : {2, 30, 32, 34, 62, 64, 66, 126, 128, 130, 256, 258})
       for (int K : {64, 128, 192, 320}) ++cases, ok &= check_shape(M, N, K, false, rng);
   for (int M : {5, 40, 273}) ++cases, ok &= check_shape(M, 288, 256, true, rng);
   for (const auto [N, K] : kModelShapes)
