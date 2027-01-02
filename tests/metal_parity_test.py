@@ -57,18 +57,24 @@ def resident_prompts(root):
 
 
 def abandoned_turn_keeps_the_conversation(root):
-    """A client that leaves while its next turn is read costs that turn alone, as on the CUDA server."""
-    with run(root, "--chunk", "256", "--max-context", "4096") as server:
-        turn = "p" * 2000
-        reply(server, turn)
-        with server.open(COMPLETIONS, completion(turn + SLOW + "a" * 1000, stream=True)):
-            end = time.monotonic() + 5
-            while "stand-in: slow forward" not in server.log.read_text():
-                assert time.monotonic() < end, "the next turn never started"
-                time.sleep(0.01)
-        left = turn + SLOW + "a" * 1000
-        usage = reply(server, left + "again")["usage"]  # an error here: the slot claims rows that were not read
-        assert usage["prompt_tokens_details"]["cached_tokens"] >= 2000, usage
+    for warmed, drive in ((False, False), (True, False), (True, True)):
+        flags = ("--reopen", root / "store") if drive else ()
+        with run(root, "--chunk", "256", "--max-context", "4096", *flags) as server:
+            turn = "p" * 2000 if warmed else ""
+            if warmed:
+                reply(server, turn, max_tokens=1)
+            left = turn + SLOW + "a" * 1000
+            with server.open(COMPLETIONS, completion(left, stream=True)):
+                end = time.monotonic() + 5
+                while "stand-in: slow forward" not in server.log.read_text():
+                    assert time.monotonic() < end, "the next turn never started"
+                    time.sleep(0.01)
+            if drive:
+                # Evict before retrying. Only the earlier whole prompt has a snapshot with logits.
+                reply(server, "unrelated")
+            usage = reply(server, left + "again")["usage"]
+            expected = len(turn) if drive else len(turn) + 256
+            assert usage["prompt_tokens_details"]["cached_tokens"] == expected, (expected, usage)
 
 
 def earlier_prompt_keeps_the_longer_turn(root):

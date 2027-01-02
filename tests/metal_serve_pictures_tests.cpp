@@ -62,13 +62,25 @@ class Bench {
   }
   // on_read: called by the worker each time it asks for a picture's rows. The other choices are the server's own copies.
   std::future<Said> ask(const Chat& c, int n = 1, std::vector<std::future<Said>>* others = nullptr,
-                        std::function<void()> on_read = nullptr) {
+                        std::function<void()> on_read = nullptr, int max_tokens = 24) {
     auto job = job_of(c, std::move(on_read));
     job->req.n = n;
+    job->req.max_tokens = max_tokens;
     std::future<Said> said = listen(*job);
     for (int i = 1; i < n; ++i) others->push_back(listen(*add_choice(*job, i)));
     engine_->submit(job);
     return said;
+  }
+  // One slot: the retry submitted next starts only after the interrupted forward returns.
+  void stop_in_picture(const Chat& c) {
+    auto job = job_of(c);
+    auto rows = job->picture_rows;
+    job->picture_rows = [rows, left = job->cancelled](const ragon::PictureSpan& span) {
+      left->store(true);
+      return rows(span);
+    };
+    (void)listen(*job);
+    engine_->submit(job);
   }
   Said cold(const Chat& c) { return start(), ask(c).get(); }
   // One whose pictures hold `patches`, and whether they still do when the answer's first token comes.
@@ -289,6 +301,28 @@ void run_evicted(Bench& b, const std::string& how) {
         how + "  the same " + std::to_string(first.ids.size()) + " tokens and log-probabilities");
 }
 
+// The first 128-row forward ends inside the picture. The retry has the same chunk
+// boundaries as a fresh read, so every logits and KV byte must agree.
+void stopped_picture(Bench& b, Model& m) {
+  const Chat chat = Chat().say(text(32, 7)).picture(18, 18, 11).say(text(30, 8));
+  const auto bytes = [&] {
+    const auto* logits = reinterpret_cast<const uint8_t*>(m.logits());
+    std::vector<uint8_t> result(logits, logits + sizeof(float) * size_t(m.vocab()));
+    for (const auto& kv : m.kv_bytes(0, 0, int(chat.prompt.size()))) result.insert(result.end(), kv.p, kv.p + kv.n);
+    return result;
+  };
+  // One output token leaves logits at the last prompt row.
+  b.start();
+  b.stop_in_picture(chat);
+  const Said resumed = b.ask(chat, 1, nullptr, nullptr, 1).get();
+  const auto got = bytes();
+  b.start();
+  const Said fresh = b.ask(chat, 1, nullptr, nullptr, 1).get();
+  check(resumed.error.empty() && fresh.error.empty() && resumed.cached == 128 && fresh.cached == 0 &&
+            !fresh.ids.empty() && resumed.ids == fresh.ids && got == bytes(),
+        "stopped_picture: resume at row 128 with identical logits and KV bytes, reused " + std::to_string(resumed.cached));
+}
+
 std::string png(int side) {  // as a data: URL
   const std::vector<uint8_t> rgb(size_t(side) * side * 3, 200);
   png_image im{};
@@ -419,6 +453,7 @@ int main() {
       b.draft = draft;
       (slots > 1 ? run : run_evicted)(b, draft ? "drafted: " : "");
       if (slots > 1 && !draft) line(b);
+      if (slots == 1) stopped_picture(b, m);
     }
   std::filesystem::remove_all(dir);
   std::printf("%d checks, %d failures\n", checks, failures);
