@@ -44,6 +44,7 @@ struct Form {
   static_assert(kRowsW % 16 == 0 && kColsW % 16 == 0 && kBytesA % 1024 == 0 && kBytesB % 1024 == 0);
 };
 using Wide = Form<kWideRows, 128, 4, 2, 2, 1>;
+using Narrow = Form<64, 64, 2, 2, 4, 1>;
 using Few = Form<kFewRows, 32, 1, 2, 8, 8>;
 
 // Byte offset in a tile, as the copy engine's 128-byte swizzle lays it.
@@ -65,16 +66,17 @@ __device__ __forceinline__ void bar_wait(uint32_t bar, int parity) {
       "mbarrier.try_wait.parity.shared::cta.b64 ready, [%0], %1;\n\t"
       "@!ready bra AGAIN;\n\t}" ::"r"(bar), "r"(parity) : "memory");
 }
+// Both tiles land in the issuing block. Cluster destinations reserve over 1 GiB on first use.
 __device__ __forceinline__ void copy_rows(uint32_t dst, const CUtensorMap* map, int k, int head, int row, uint32_t bar) {
   asm volatile(
-      "cp.async.bulk.tensor.3d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4}], [%5];" ::"r"(
+      "cp.async.bulk.tensor.3d.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4}], [%5];" ::"r"(
           dst),
       "l"(reinterpret_cast<uint64_t>(map)), "r"(k), "r"(head), "r"(row), "r"(bar)
       : "memory");
 }
 __device__ __forceinline__ void copy_tile(uint32_t dst, const CUtensorMap* map, int k, int row, uint32_t bar) {
   asm volatile(
-      "cp.async.bulk.tensor.2d.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];" ::"r"(
+      "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];" ::"r"(
           dst),
       "l"(reinterpret_cast<uint64_t>(map)), "r"(k), "r"(row), "r"(bar)
       : "memory");
@@ -307,6 +309,8 @@ void run(const char* what, const gpu::bf16* x, int M, const WT& w, int N, int K,
   if (int64_t(heads.count - 1) * heads.step + heads.first + N > INT_MAX - kWideRows)
     throw std::invalid_argument("glm53 matrix projection: the heads' rows of W pass 2^31");
   if (M <= kFewRows) launch<Few>(what, x, M, w, N, K, heads, y, s);
+  // With only one wide column tile, take 64 rows per block so more blocks can read the prompt together.
+  else if (N <= Wide::BN) launch<Narrow>(what, x, M, w, N, K, heads, y, s);
   else launch<Wide>(what, x, M, w, N, K, heads, y, s);
 }
 
