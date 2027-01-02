@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Exercise the Metal HTTP server with a generated tokenizer and its stand-in model."""
 import json
+import subprocess
 import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from metal_request_span_test import COMPLETIONS, SLOW, completion, run, status, write_checkpoint
+from metal_request_span_test import COMPLETIONS, SLOW, completion, free_port, run, status, write_checkpoint
 
 
 def reply(server, prompt, **options):
@@ -57,7 +58,21 @@ def equal_prompts_overlap(root):
         assert first.result()["choices"][0]["text"] == "OK123456"
 
 
-CASES = [abandoned_prefill, resident_prompts, equal_prompts_overlap]
+def invalid_spec_blocks(root):
+    for value in ("1", "-1", "16", "2x"):
+        args = [sys.argv[1], "--model", str(root / "model"), "--port", str(free_port()),
+                "--sessions", "1", "--host-reserve-mb", "0", "--max-context", "256", "--spec-block", value]
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
+            try:
+                output, _ = proc.communicate(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                output, _ = proc.communicate(timeout=5)
+                raise AssertionError(f"server accepted --spec-block {value}: {output[-250:]}")
+        assert proc.returncode == 2 and "--spec-block" in output and "listening on" not in output, output
+
+
+CASES = [abandoned_prefill, resident_prompts, equal_prompts_overlap, invalid_spec_blocks]
 
 
 if __name__ == "__main__":
