@@ -268,15 +268,14 @@ class OutputParser {
     // At the start of a line or straight after a call, outside a fence. A code span on one line has its backtick before
     // the marker. One that runs over lines is not followed: telling it from a lone backtick needs the text after the
     // call, so a real call would wait for the end of the answer, or be lost to a backtick in its own argument.
-    bool call_may_open() const { return !open_ && ((start_ && think_end_ == 0) || adjacent_); }
+    bool call_may_open() const { return !open_ && start_ && think_end_ == 0; }
 
    private:
     void end_line();
-    // Whether the line so far holds only blanks and whole `</think>` tags (StrayThinkEnd sends one on before a call), the
-    // letters read of an unfinished tag, and whether only blanks followed a call. None of them opens or closes a fence.
+    // Whether the line, or what follows a call on it, holds only blanks and whole `</think>` tags (StrayThinkEnd sends one
+    // on before a call), and the letters read of an unfinished tag. Neither opens or closes a fence.
     bool start_ = true;
     size_t think_end_ = 0;
-    bool adjacent_ = false;
     bool open_ = false;
     char fence_char_ = 0;
     size_t fence_len_ = 0;

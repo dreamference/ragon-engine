@@ -1047,6 +1047,8 @@ static void test_quoted_call_in_a_sentence_stays_text() {
   const std::string fenced = "```\n</think>```\n" + call + "\n```";  // the tag is code there, and closes no fence
   check(fenced, fenced, 0);
   check("Look.\n</think>```\n" + call, "Look.\n</think>```\n", 1);  // nor opens one
+  check("Look.\n\r" + call, "Look.\n\r", 1);  // a lone carriage return is a blank
+  check(call + "</think>" + call, "</think>", 2);
   check("Look.\n</thin" + call, "Look.\n</thin" + call, 0);
   check(call + " \t" + loose + "\nDone.", " \t\nDone.", 2);  // a blank between two calls is no prose
   check("Run it.\n \t<tool_call><function=ping></function>", "Run it.\n \t", 1);
