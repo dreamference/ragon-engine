@@ -579,14 +579,20 @@ void Engine::set_step_graphs(bool on) {
   graphs_ = on && graphs_allowed_;
 }
 
+// A capture that failed leaves its slot empty. Destroying none is an error that stays the runtime's last one, and the next
+// launch's check would end its request with it.
+static void destroy_graph(gpu::GraphExec g) {
+  if (g) gpu::graph_exec_destroy(g);
+}
+
 void Engine::clear_graphs() {
   // A replay may still run there. A failed wait is not reported here, and the next check must not see it.
   if (commit_stream_ && gpu::stream_sync(commit_stream_) != gpu::kSuccess) (void)gpu::last_error();
   for (Session& s : sessions_) clear_session_graphs(s);
   for (auto& [order, bg] : batch_graphs_) {
-    if (bg.draft) gpu::graph_exec_destroy(bg.draft);
-    for (auto& [k, g] : bg.draft_sparse) gpu::graph_exec_destroy(g);
-    for (auto& [k, g] : bg.verify) gpu::graph_exec_destroy(g);
+    destroy_graph(bg.draft);
+    for (auto& [k, g] : bg.draft_sparse) destroy_graph(g);
+    for (auto& [k, g] : bg.verify) destroy_graph(g);
   }
   batch_graphs_.clear();
 }
@@ -594,22 +600,21 @@ void Engine::clear_graphs() {
 void Engine::clear_session_graphs(Session& s) {
   // A replay may still run there. A failed wait is not reported here, and the next check must not see it.
   if (commit_stream_ && gpu::stream_sync(commit_stream_) != gpu::kSuccess) (void)gpu::last_error();
-  if (s.draft_graph) gpu::graph_exec_destroy(s.draft_graph);
+  destroy_graph(s.draft_graph);
   s.draft_graph = nullptr;
-  if (s.draft_graph_sparse) gpu::graph_exec_destroy(s.draft_graph_sparse);
+  destroy_graph(s.draft_graph_sparse);
   s.draft_graph_sparse = nullptr;
-  for (auto& [k, g] : s.verify_graphs) gpu::graph_exec_destroy(g);
+  for (auto& [k, g] : s.verify_graphs) destroy_graph(g);
   s.verify_graphs.clear();
-  for (auto& [k, g] : s.tree_verify_graphs) gpu::graph_exec_destroy(g);
+  for (auto& [k, g] : s.tree_verify_graphs) destroy_graph(g);
   s.tree_verify_graphs.clear();
-  for (auto& [k, g] : s.masked_verify_graphs) gpu::graph_exec_destroy(g);
+  for (auto& [k, g] : s.masked_verify_graphs) destroy_graph(g);
   s.masked_verify_graphs.clear();
-  for (gpu::GraphExec g : s.commit_graphs)
-    if (g) gpu::graph_exec_destroy(g);
+  for (gpu::GraphExec g : s.commit_graphs) destroy_graph(g);
   s.commit_graphs.clear();
-  for (auto& [k, g] : s.batch_commit_graphs) gpu::graph_exec_destroy(g);
+  for (auto& [k, g] : s.batch_commit_graphs) destroy_graph(g);
   s.batch_commit_graphs.clear();
-  for (auto& [k, g] : s.state_commit_graphs) gpu::graph_exec_destroy(g);
+  for (auto& [k, g] : s.state_commit_graphs) destroy_graph(g);
   s.state_commit_graphs.clear();
 }
 
