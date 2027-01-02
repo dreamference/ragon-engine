@@ -443,7 +443,7 @@ class ResponsesRoute {
     std::string finish;
     void submit(Job job) {
       if (!finish.empty()) {
-        job.sink.text("Before the call. ");
+        job.sink.text("Before the call.\n");
         job.sink.text("<tool_call><function=write><parameter=text>quotes </tool_call> and </function></tool_call> here");
         if (finish == "stop") job.sink.text("</parameter></function></tool_call>");
         job.sink.done(finish == "unfinished" ? "stop" : finish, 2, 8, 0, 0, "");
@@ -533,7 +533,7 @@ int test_responses_finish(const std::string& finish) {
       terminal = data.at("response");
     }
   }
-  if (terminal_events != 1 || !text.starts_with("Before the call. ")) std::abort();
+  if (terminal_events != 1 || !text.starts_with("Before the call.\n")) std::abort();
 
   if (finish != "stop") {  // cut at the limit, or stopped by the model itself
     const std::string reason = finish == "length" ? "max_output_tokens" : "malformed_tool_call";
@@ -543,12 +543,12 @@ int test_responses_finish(const std::string& finish) {
               terminal.at("usage").at("output_tokens") == 8,
           "last token carries the reason and usage");
     check(completed_calls == 0, "unfinished tool call is never completed");
-    check(text == "Before the call. ", "only prose survives, got: " + text);
+    check(text == "Before the call.\n", "only prose survives, got: " + text);
   } else {
     check(terminal_event == "response.completed" && terminal.at("status") == "completed" &&
               !terminal.contains("incomplete_details"),
           "ordinary stop emits response.completed");
-    check(completed_calls == 1 && text == "Before the call. " &&
+    check(completed_calls == 1 && text == "Before the call.\n" &&
               arguments == R"({"text":"quotes </tool_call> and </function></tool_call> here"})",
           "ordinary stop delivers the complete tool call, got: " + arguments);
   }

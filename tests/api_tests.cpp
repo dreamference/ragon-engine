@@ -669,7 +669,7 @@ static void test_tool_stream() {
   // an unfinished one is text. (`<tool_call>` is one token, so no answer ends inside it.)
   const std::string marker = "<tool_call>";
   for (const std::string& body : quoting) {
-    const std::string text = call(body), before = "Prose first. ";
+    const std::string text = call(body), before = "Prose first.\n";
     const size_t end = text.size() - std::string("\n</tool_call>").size();
     for (size_t n = marker.size(); n <= text.size(); ++n) {
       OutputParser cut_at(false, tools);
@@ -764,8 +764,8 @@ static void test_tool_stream() {
   for (const Stop& stop : {Stop{"The marker is <tool_call>", "The marker is <tool_call>", 0, false},
                            Stop{"The marker is <tool_call>\n<func", "The marker is <tool_call>\n<func", 0, false},
                            Stop{"<tool_call>\n<parameter=text>\nx", "<tool_call>\n<parameter=text>\nx", 0, false},
-                           Stop{"Now. <tool_call>\n<function=wri", "Now. ", 0, true},
-                           Stop{"Now. <tool_call>\n<function=write>\n<parameter=text>\nhalf", "Now. ", 0, true},
+                           Stop{"Now.\n<tool_call>\n<function=wri", "Now.\n", 0, true},
+                           Stop{"Now.\n<tool_call>\n<function=write>\n<parameter=text>\nhalf", "Now.\n", 0, true},
                            Stop{"<tool_call>\n<parameter=write>\n<parameter=text>\nhalf", "", 0, true},
                            Stop{first + "\n<tool_call>\n<function=write>\n<parameter=text>\nhalf", "", 1, true},
                            Stop{first, "", 1, false}, Stop{"Done.", "Done.", 0, false}})

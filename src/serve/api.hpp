@@ -218,8 +218,8 @@ struct ToolCall {
 
 // Splits generated text into reasoning, content and tool calls as it streams in.
 //
-// A `<tool_call>` marker starts a call only when it is followed by `<function=` (or, the model's slip, a
-// `<parameter=` naming an offered function), and never inside a markdown code fence: an example in a fence, the
+// A `<tool_call>` marker at the start of a line or immediately after a call may open a call with `<function=` (or a
+// `<parameter=` naming an offered function), and never inside a markdown code span or fence: an example in a fence, the
 // template's own placeholder name, or a marker quoted in prose stays text (vllm#57541, vllm#58147, vllm#56658).
 // A well-formed call to a function the request did not offer goes out as a call, as SGLang sends it, so the
 // client can answer it and the turn goes on (callable()).
@@ -264,9 +264,20 @@ class OutputParser {
   class FenceTracker {
    public:
     void feed(const std::string& text);
-    bool open() const { return open_; }
+    void after_call();
+    // An unmatched backtick is literal. Only a marker on a later line of the same paragraph
+    // can need more input to tell whether a matching backtick closes a span around it.
+    enum Position { Text, Call, Pending };
+    Position position(std::string_view candidate, bool final);
 
    private:
+    void finish_ticks();
+    std::vector<size_t> unmatched_ticks_;
+    size_t ticks_ = 0;
+    bool escaped_ = false, adjacent_ = false;
+    size_t probe_at_ = 0, probe_ticks_ = 0;
+    bool probe_blank_ = false;
+
     void end_line();
     bool open_ = false;
     char fence_char_ = 0;
@@ -276,7 +287,7 @@ class OutputParser {
     bool indent_ = true;
     char run_char_ = 0;
     size_t run_len_ = 0;
-    bool in_run_ = false, tail_ = false;
+    bool in_run_ = false, tail_ = false, info_backtick_ = false;
   };
 
   // The call being streamed: what of its block has been sent.

@@ -639,8 +639,68 @@ OutputParser::Delta OutputParser::finish(std::string& why) {
   return d;
 }
 
+// Keep possible code-span openers by delimiter width. A matching run closes its opener
+// and consumes any intervening runs as literal code.
+void OutputParser::FenceTracker::finish_ticks() {
+  if (ticks_ == 0) return;
+  auto match = std::find(unmatched_ticks_.begin(), unmatched_ticks_.end(), ticks_);
+  if (match == unmatched_ticks_.end() && escaped_) {
+    --ticks_;
+    match = std::find(unmatched_ticks_.begin(), unmatched_ticks_.end(), ticks_);
+  }
+  if (match != unmatched_ticks_.end()) unmatched_ticks_.erase(match, unmatched_ticks_.end());
+  else if (ticks_) unmatched_ticks_.push_back(ticks_);
+  ticks_ = 0;
+  escaped_ = false;
+}
+
+OutputParser::FenceTracker::Position OutputParser::FenceTracker::position(std::string_view candidate, bool final) {
+  if (open_ || (!indent_ && !adjacent_)) return Text;
+  if (unmatched_ticks_.empty() || probe_at_ == std::string_view::npos) return Call;
+  auto closes_span = [&] {
+    return probe_ticks_ && std::find(unmatched_ticks_.begin(), unmatched_ticks_.end(), probe_ticks_) != unmatched_ticks_.end();
+  };
+  // Only inspect newly arrived bytes while a possible span straddles the marker.
+  for (; probe_at_ < candidate.size(); ++probe_at_) {
+    const char c = candidate[probe_at_];
+    if (c == '`') {
+      ++probe_ticks_;
+      probe_blank_ = false;
+      continue;
+    }
+    if (closes_span()) return Text;
+    probe_ticks_ = 0;
+    if (c == '\n') {
+      if (probe_blank_) {
+        probe_at_ = std::string_view::npos;
+        return Call;
+      }
+      probe_blank_ = true;
+    } else if (c != ' ' && c != '\t' && c != '\r') probe_blank_ = false;
+  }
+  if (!final) return Pending;
+  return closes_span() ? Text : Call;
+}
+
+void OutputParser::FenceTracker::after_call() {
+  *this = FenceTracker{};
+  indent_ = false;
+  adjacent_ = true;
+}
+
 void OutputParser::FenceTracker::feed(const std::string& text) {
+  if (text.empty()) return;
+  adjacent_ = false;
+  probe_at_ = probe_ticks_ = 0;
+  probe_blank_ = false;
   for (char c : text) {
+    if (!open_) {
+      if (c == '`') ++ticks_;
+      else {
+        finish_ticks();
+        escaped_ = c == '\\' && !escaped_;
+      }
+    }
     if (c == '\n') {
       end_line();
       continue;
@@ -662,14 +722,17 @@ void OutputParser::FenceTracker::feed(const std::string& text) {
       continue;
     }
     in_run_ = false;
+    if (c == '`') info_backtick_ = true;
     if (c != ' ' && c != '\t' && c != '\r') tail_ = true;
   }
 }
 
 void OutputParser::FenceTracker::end_line() {
+  if (indent_ || open_) unmatched_ticks_.clear();
   if (run_len_ >= 3) {
-    if (!open_) {  // an opening fence may carry an info string ("```xml")
+    if (!open_ && (run_char_ != '`' || !info_backtick_)) {  // an opening fence may carry an info string ("```xml")
       open_ = true;
+      unmatched_ticks_.clear();
       fence_char_ = run_char_;
       fence_len_ = run_len_;
     } else if (run_char_ == fence_char_ && run_len_ >= fence_len_ && !tail_) {
@@ -679,7 +742,7 @@ void OutputParser::FenceTracker::end_line() {
   indent_ = true;
   run_char_ = 0;
   run_len_ = 0;
-  in_run_ = tail_ = false;
+  in_run_ = tail_ = info_backtick_ = false;
 }
 
 void OutputParser::emit_content(Delta& d, const std::string& text) {
@@ -744,9 +807,6 @@ OutputParser::Delta OutputParser::drain(bool final, bool stopped) {
       }
       emit_content(d, buf_.substr(0, open));
       buf_.erase(0, open);
-      // buf_ starts with the marker. It opens a call only outside a code fence and when `<function=`
-      // follows it (after whitespace); otherwise it is quoted text, released at once rather than held
-      // until the end of the answer.
       // A block the model opened with `<parameter=` where `<function=` belongs (SWE-bench, sympy-19040: the
       // function's name written as the first parameter's) is read as a call too; parse_call decides.
       const size_t after = buf_.find_first_not_of(" \t\r\n", kCallOpen.size());
@@ -757,7 +817,9 @@ OutputParser::Delta OutputParser::drain(bool final, bool stopped) {
       };
       const bool call_follows = opens(kFunctionOpen) || opens(kParameterOpen);
       const bool may_follow = !call_follows && (may_open(kFunctionOpen) || may_open(kParameterOpen));
-      if (fence_.open() || (!call_follows && !may_follow)) {
+      const auto position = call_follows || may_follow ? fence_.position(buf_, final) : FenceTracker::Text;
+      if (position == FenceTracker::Pending) break;
+      if (position == FenceTracker::Text) {
         emit_content(d, kCallOpen);
         buf_.erase(0, kCallOpen.size());
         continue;
@@ -808,6 +870,7 @@ void OutputParser::finish_call(Delta& d, const std::string& block, const ToolCal
   else if (call.loose) d.call_pieces.push_back({calls_, call.name, call.arguments, true});  // known as a call only now
   else stream_call(d, block, true);
   call_ = {};
+  fence_.after_call();
   ++calls_;
 }
 
