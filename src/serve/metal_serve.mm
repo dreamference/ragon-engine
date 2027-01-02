@@ -1622,12 +1622,12 @@ void answer(Server& S, int fd, const HttpRequest& hr, int refused, const std::sh
     write_all(fd, head_of(200, "text/plain; version=0.0.4", long(out.size())) + out);
     return;
   }
-  if (hr.method == "GET" && hr.path == "/model_info") {
-    json info = {{"model_path", S.model_name}, {"backend", "metal"}, {"max_model_len", max_ctx},
+  if (hr.method == "GET" && (hr.path == "/model_info" || hr.path == "/get_model_info")) {
+    json info = {{"model_path", S.model_name}, {"is_generation", true}, {"has_image_understanding", bool(S.pictures)},
+                 {"backend", "metal"}, {"max_model_len", max_ctx},
                  {"context_length", max_ctx}, {"sessions", S.sessions},
                  {"sessions_planned", S.sessions_planned}, {"sessions_note", S.sessions_note},
                  {"neural_engine_channels", S.ane_channels}, {"neural_engine_note", S.ane_note}};
-    if (S.pictures) info["has_image_understanding"] = true;
     write_all(fd, json_response(200, info));
     return;
   }
