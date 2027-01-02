@@ -45,9 +45,10 @@ def flags(sessions: int, *more) -> list:
     return ["--sessions", sessions, "--batch", sessions, "--max-context", CONTEXT, "--prefix-kv-mb", 0, *more]
 
 
-def at_once(client, cases, tokens: int) -> None:
-    """Every case is asked at the same time and answered right."""
-    texts = [prompt(records, LENGTH, seed) for seed, records in enumerate(cases)]
+def at_once(client, cases, tokens: int, before: str = "") -> None:
+    """Every case is asked at the same time and answered right. `before`: for each case, see walk."""
+    befores = before or [""] * len(cases)
+    texts = [prompt(records, LENGTH, seed, befores[seed]) for seed, records in enumerate(cases)]
     ready = threading.Barrier(len(texts))
 
     def ask(text):
@@ -55,7 +56,8 @@ def at_once(client, cases, tokens: int) -> None:
         return complete(client, text, tokens)
 
     with ThreadPoolExecutor(len(texts)) as pool:
-        assert list(pool.map(ask, texts)) == [(walk(records, tokens), "length", tokens) for records in cases]
+        assert list(pool.map(ask, texts)) == [
+            (walk(records, tokens, befores[seed]), "length", tokens) for seed, records in enumerate(cases)]
 
 
 def steps(trace) -> list:
@@ -188,6 +190,28 @@ def test_a_failed_graph_capture_leaves_the_answers(target, tmp_path):
         assert "step graphs off: capturing the verify failed" in client.log()
         assert answers == THREE
         assert client.get("/spec_stats")["accepted"] > 0
+
+
+@pytest.mark.parametrize("capture, what", enumerate(("draft", "verify", "commit state", "commit"), 1))
+def test_a_failed_capture_of_a_batch_leaves_its_answers(target, tmp_path, capture, what):
+    """Two sessions draft together and one capture of their first step fails: that step and the ones after it give both
+    their answers. Every symbol names both its neighbours, so the recurrent state alone tells which way the walk goes.
+    The C library overwrites what the server frees (with its thread cache off: what goes there stays as it was), so a
+    step that still uses it does not pass by luck."""
+    ways = [cycle(3), cycle(5)]
+    before = "".join(key for way in ways for key, value in way if value == SYMBOLS[0])
+    with serve(target, *flags(2, "--draft", target / "drafter", "--draft-head", "full", "--draft-off-below", 0,
+                              "--lookup", 0, "--graphs"),
+               env=watched(tmp_path / "kernels", CUDA_WATCH_COUNT_FROM="draft_qk_rope_seqs_kernel",
+                           CUDA_WATCH_FAIL_CAPTURE=str(capture),
+                           GLIBC_TUNABLES="glibc.malloc.perturb=165:glibc.malloc.tcache_count=0",
+                           RAGON_COMMIT_STATE_BATCH="0", RAGON_COMMIT_DRAFT_BATCH="0")) as client:
+        try:
+            at_once(client, [way + [(value, key) for key, value in way] for way in ways], 400, before)
+        finally:
+            assert f"step graphs off: capturing the {what} failed" in client.log()
+        stats = client.get("/spec_stats")
+        assert stats["accepted"] > 0 and stats["batched_steps"] > 20, stats
 
 
 def write_sparse_head(directory) -> None:

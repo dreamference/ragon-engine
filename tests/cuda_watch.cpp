@@ -1,7 +1,8 @@
 // What a started ragon-serve asks of the CUDA runtime, for tests/server/tiny_flags.py. Preloaded into the server that
 // ships, unchanged, it passes every call on. Each kernel launched with a launch configuration is written once to the file
 // CUDA_WATCH_LOG: its number of launch attributes (1: programmatic dependent launch) and its name, template arguments
-// included. The first such launch inside the graph capture number CUDA_WATCH_FAIL_CAPTURE fails.
+// included. The first such launch inside the graph capture number CUDA_WATCH_FAIL_CAPTURE fails. The captures are counted
+// from the first one that launches a kernel with CUDA_WATCH_COUNT_FROM in its name, or from the first of all.
 #include <cuda_runtime.h>
 #include <dlfcn.h>
 
@@ -31,6 +32,11 @@ F* next(F*, const char* name) {
   if (!f) std::fprintf(stderr, "cuda_watch: no %s\n", name), std::abort();
   return f;
 }
+const char* const count_from = std::getenv("CUDA_WATCH_COUNT_FROM");
+int fail_capture() {
+  static const char* const nth = std::getenv("CUDA_WATCH_FAIL_CAPTURE");
+  return nth ? std::atoi(nth) : 0;
+}
 }  // namespace
 
 extern "C" {
@@ -45,10 +51,9 @@ void __cudaRegisterFunction(void** module, const char* host, char* device, const
 }
 
 cudaError_t cudaStreamBeginCapture(cudaStream_t stream, cudaStreamCaptureMode mode) {
-  static const char* const nth = std::getenv("CUDA_WATCH_FAIL_CAPTURE");
   {
     const std::lock_guard<std::mutex> l(watch().mu);
-    watch().fail = nth && ++watch().captures == std::atoi(nth);
+    if (watch().captures > 0 || !count_from) watch().fail = ++watch().captures == fail_capture();
   }
   static const auto real = next(&cudaStreamBeginCapture, "cudaStreamBeginCapture");
   return real(stream, mode);
@@ -57,6 +62,10 @@ cudaError_t cudaStreamBeginCapture(cudaStream_t stream, cudaStreamCaptureMode mo
 cudaError_t cudaLaunchKernelExC(const cudaLaunchConfig_t* config, const void* kernel, void** args) {
   {
     const std::lock_guard<std::mutex> l(watch().mu);
+    cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
+    if (count_from && watch().captures == 0 && watch().names[kernel].find(count_from) != std::string::npos &&
+        cudaStreamIsCapturing(config->stream, &capturing) == cudaSuccess && capturing == cudaStreamCaptureStatusActive)
+      watch().fail = ++watch().captures == fail_capture();
     if (std::exchange(watch().fail, false)) return cudaErrorInvalidValue;
     static std::FILE* const log = std::getenv("CUDA_WATCH_LOG") ? std::fopen(std::getenv("CUDA_WATCH_LOG"), "w") : nullptr;
     if (log && watch().seen.insert({int(config->numAttrs), kernel}).second) {
